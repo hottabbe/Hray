@@ -76,8 +76,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          flags=()
-          if [[ "$version" == *-* ]]; then flags+=(--prerelease); else flags+=(--latest); fi
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" \
               Hray-arm64.apk "Hray-${version}-arm64.apk" \
@@ -85,6 +83,6 @@ jobs:
           else
             gh release create "$GITHUB_REF_NAME" \
               Hray-arm64.apk "Hray-${version}-arm64.apk" \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --title "Hray ${version}" \
-              --generate-notes "${flags[@]}"
+              --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+              --title "Hray ${version}" --generate-notes
           fi

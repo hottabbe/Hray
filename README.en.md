@@ -97,8 +97,7 @@ Third-party components and licenses are listed in
 
 Every `v*` tag runs GitHub Actions: it verifies that the tag matches
 `versionName`, builds the minified ARM64 APK, signs it with the release key and
-publishes a GitHub Release with `Hray-arm64.apk`. Tags with a suffix (for
-example `v0.9.8-ui-test`) are marked as pre-releases.
+publishes a GitHub Release with `Hray-arm64.apk` and marks it as the latest release.
 
 ```bash
 git tag v0.9.8-ui-test

@@ -97,8 +97,7 @@ ICMP port-unreachable и настраиваемый бюджет dial. Подр�
 
 Каждый тег `v*` запускает GitHub Actions: проверяет, что тег совпадает с
 `versionName`, собирает minified ARM64 APK, подписывает его релизным ключом и
-публикует GitHub Release с артефактом `Hray-arm64.apk`. Теги с суффиксом
-(например, `v0.9.8-ui-test`) помечаются как pre-release.
+публикует GitHub Release с артефактом `Hray-arm64.apk` и делает его последним.
 
 ```bash
 git tag v0.9.8-ui-test
