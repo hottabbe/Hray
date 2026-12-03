@@ -33,8 +33,9 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 - **Xray without dumbing it down.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS are exposed as typed controls — no raw JSON editor.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
-- **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application.
+- **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
 - **Live status.** Ongoing notification with the current node, ping and speed; ping and subscription refresh work without dropping the tunnel.
+- **Updates.** Obtainium tracks GitHub releases and installs new APKs; Hray also checks for updates every 12 hours and posts a notification.
 - **Privacy.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only.
 
 <table>
@@ -56,6 +57,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 2. Tap **+** and paste a subscription URL, a `vless://` link, JSON or YAML — or scan a QR code.
 3. Pick a server and tap the power button. Allow Android to create the VPN connection.
 4. Use **Settings → Traffic settings** when needed: the Balanced, Anti-TSPU and Speed presets only change acceleration fields.
+5. For automatic updates install [Obtainium](https://github.com/ImranR98/Obtainium) and add Hray with `obtainium://add/https://github.com/hottabbe/Hray` or through **Settings → Updates**.
 
 ## Build
 

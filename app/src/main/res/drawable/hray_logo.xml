@@ -1,0 +1,24 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="31dp"
+    android:height="29dp"
+    android:viewportWidth="71"
+    android:viewportHeight="66">
+    <!-- Cropped, transparent copy of the launcher foreground (hray_mark). -->
+    <path
+        android:strokeColor="#00A8F3"
+        android:strokeWidth="14"
+        android:strokeLineCap="round"
+        android:pathData="M26,9 L9,57 M62,9 L45,57" />
+    <path
+        android:fillColor="#FFFFFF"
+        android:strokeColor="#00A8F3"
+        android:strokeWidth="2.6"
+        android:strokeLineJoin="round"
+        android:pathData="M38,17 C44,21 49,22 54,23 L54,34 C54,45 48,51 38,55 C28,51 22,45 22,34 L22,23 C27,22 32,21 38,17 Z" />
+    <path
+        android:strokeColor="#00A8F3"
+        android:strokeWidth="2.7"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M31,36 L36,41 L45,31" />
+</vector>

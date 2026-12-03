@@ -19,6 +19,7 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -76,6 +77,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
@@ -285,12 +287,11 @@ internal fun VpnScreen(
                 ) {
                     if (subpage) GlassIconButton(onClick = closeSubpage, icon = Icons.AutoMirrored.Filled.ArrowBack, description = "Назад")
                     if (!subpage && !settings) {
-                        Box(
-                            Modifier.size(30.dp).background(scheme.primary, RoundedCornerShape(10.dp)),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("H", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
-                        }
+                        Image(
+                            painter = painterResource(R.drawable.hray_logo),
+                            contentDescription = null,
+                            modifier = Modifier.size(34.dp),
+                        )
                     }
                     Text(when {
                         traffic -> "Настройки трафика"

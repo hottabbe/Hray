@@ -15,6 +15,7 @@
 -keep class dev.xrayvpn.MainActivity { *; }
 -keep class dev.xrayvpn.vpn.TunnelService { *; }
 -keep class dev.xrayvpn.storage.SubscriptionRefreshWorker { *; }
+-keep class dev.xrayvpn.update.UpdateCheckWorker { *; }
 
 # Compose lambdas are invoked through generated FunctionN implementations, but
 # composable declarations themselves are called directly; keep the annotations

@@ -59,18 +59,24 @@ internal object AppRouting {
     }
 
     @Suppress("DEPRECATION") // The int-flags overload also supports API 26–32.
-    fun launchableApps(context: Context): List<RoutingApp> {
+    fun launchableApps(context: Context, includeAll: Boolean = false): List<RoutingApp> {
         val pm = context.packageManager
-        val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
         val collator = Collator.getInstance()
-        return pm.queryIntentActivities(launcher, 0)
-            .mapNotNull { it.activityInfo?.applicationInfo }
+        val apps = if (includeAll) {
+            pm.getInstalledApplications(0)
+        } else {
+            val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            pm.queryIntentActivities(launcher, 0).mapNotNull { it.activityInfo?.applicationInfo }
+        }
+        return apps
+            .asSequence()
             .filter { it.packageName != context.packageName }
             .distinctBy { it.packageName }
             .map { app ->
                 RoutingApp(app.packageName, app.loadLabel(pm).toString().ifBlank { app.packageName })
             }
             .sortedWith(compareBy(collator) { app: RoutingApp -> app.label }.thenBy { it.packageName })
+            .toList()
     }
 }
 

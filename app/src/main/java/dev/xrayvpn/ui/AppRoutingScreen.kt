@@ -24,6 +24,8 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -94,8 +96,9 @@ internal fun UnifiedAppHubScreen(
 ) {
     val context = LocalContext.current.applicationContext
     val supported = Build.VERSION.SDK_INT >= 30
-    val installed by produceState<List<RoutingApp>?>(null, context) {
-        value = withContext(Dispatchers.IO) { AppRouting.launchableApps(context) }
+    var showAllApps by rememberSaveable { mutableStateOf(false) }
+    val installed by produceState<List<RoutingApp>?>(null, context, showAllApps) {
+        value = withContext(Dispatchers.IO) { AppRouting.launchableApps(context, includeAll = showAllApps) }
     }
     var draftRouting by remember(routing) { mutableStateOf(routing) }
     var draftTuning by remember(tuning) { mutableStateOf(tuning) }
@@ -194,6 +197,32 @@ internal fun UnifiedAppHubScreen(
                 placeholder = "Поиск приложений…",
                 modifier = Modifier.padding(top = 4.dp),
             )
+        }
+        item("app-hub-all-apps") {
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(12.dp))
+                    .clickable(role = Role.Checkbox) { showAllApps = !showAllApps }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(
+                    checked = showAllApps,
+                    onCheckedChange = { showAllApps = it },
+                    colors = CheckboxDefaults.colors(checkedColor = MaterialTheme.colorScheme.primary),
+                )
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "Показать все приложения",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                    Text(
+                        "Включая системные и приложения без значка на рабочем столе",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
         }
         item("app-hub-filter") {
             Row(

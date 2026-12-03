@@ -4,6 +4,7 @@ import android.app.Application
 import dev.xrayvpn.vpn.TunnelJournal
 import dev.xrayvpn.vpn.NativeXrayJournal
 import dev.xrayvpn.vpn.TraceLogger
+import dev.xrayvpn.update.UpdateManager
 import dev.xrayvpn.vpn.monitorTraceSystem
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,5 +19,6 @@ class HrayApplication : Application() {
         TunnelJournal.initialize(this)
         NativeXrayJournal.initialize(this)
         traceScope.monitorTraceSystem(this)
+        UpdateManager.ensureScheduled(this)
     }
 }

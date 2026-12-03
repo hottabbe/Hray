@@ -28,6 +28,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -36,6 +37,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -44,6 +46,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.xrayvpn.BuildConfig
 import dev.xrayvpn.HomeModel
+import dev.xrayvpn.update.UpdateManager
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun SettingsListScreen(
@@ -56,7 +63,19 @@ internal fun SettingsListScreen(
     openRules: () -> Unit,
 ) {
     val notifications = model.notificationSettings
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var notificationOptions by rememberSaveable { mutableStateOf(false) }
+    var autoUpdates by remember { mutableStateOf(UpdateManager.autoCheckEnabled(context)) }
+    var checkingUpdates by remember { mutableStateOf(false) }
+    var updateMessage by remember { mutableStateOf<String?>(null) }
+    val lastChecked = UpdateManager.lastCheckedAt(context)
+    val lastCheckedText = if (lastChecked == 0L) {
+        "Автоматическая проверка раз в 12 часов"
+    } else {
+        val formatted = SimpleDateFormat("d MMM, HH:mm", Locale("ru")).format(Date(lastChecked))
+        "Последняя проверка: $formatted"
+    }
     LazyColumn(
         Modifier.widthIn(max = 760.dp).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
@@ -113,6 +132,51 @@ internal fun SettingsListScreen(
                     model.saveProMode(it)
                 }
                 SettingsLink("Журнал туннеля и трейсы", "События, порог разрыва и экспорт", openJournal)
+            }
+        }
+        item("updates") {
+            SettingsCard("Обновления") {
+                SettingsToggle(
+                    "Проверять автоматически",
+                    "Раз в 12 часов через GitHub Releases",
+                    autoUpdates,
+                ) { enabled ->
+                    autoUpdates = enabled
+                    UpdateManager.setAutoCheck(context, enabled)
+                    if (enabled) UpdateManager.ensureScheduled(context)
+                }
+                SettingsLink(
+                    if (checkingUpdates) "Проверяем…" else "Проверить сейчас",
+                    updateMessage ?: lastCheckedText,
+                    onClick = {
+                        if (checkingUpdates) return@SettingsLink
+                        checkingUpdates = true
+                        scope.launch {
+                            val status = UpdateManager.check(context, notify = false)
+                            checkingUpdates = false
+                            updateMessage = when {
+                                status.error != null -> status.error
+                                status.updateAvailable -> "Доступна версия ${status.latestTag}"
+                                else -> "Установлена последняя версия"
+                            }
+                        }
+                    },
+                )
+                SettingsLink(
+                    "Обновление через Obtainium",
+                    if (UpdateManager.obtainiumInstalled(context)) {
+                        "Добавить Hray в Obtainium и обновлять автоматически"
+                    } else {
+                        "Obtainium не установлен · откроется страница релизов"
+                    },
+                    onClick = { UpdateManager.openObtainium(context) },
+                )
+                Text(
+                    "Obtainium сам проверяет GitHub и устанавливает новые APK. " +
+                        "Hray дополнительно напомнит, когда выйдет релиз.",
+                    style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
             }
         }
         item("footer") {
