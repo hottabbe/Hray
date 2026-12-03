@@ -22,7 +22,6 @@ internal data class XrayAdvancedOptions(
     val httpUpgradeEarlyData: Int = 0,
     val xhttp: XhttpSettings = XhttpSettings(),
     val mkcp: MkcpSettings = MkcpSettings(),
-    val allowSubscriptionDirect: Boolean = false,
     val useSubscriptionFragment: Boolean = true,
 ) {
     init {

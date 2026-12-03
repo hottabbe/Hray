@@ -169,10 +169,6 @@ class MainActivity : ComponentActivity() {
         TraceLogger.event(TraceLayer.APP, "connect_requested")
         model.error = null
         val traffic = model.trafficSettings
-        if (!canUseSubscriptionRouting(profile, traffic)) {
-            TraceLogger.event(TraceLayer.APP, "subscription_route_consent_required", level = TraceLevel.WARN)
-            return
-        }
         try {
             TraceLogger.measure(TraceLayer.ADAPTER, "profile_options_validate") { traffic.core.validateFor(profile) }
         } catch (_: IllegalArgumentException) {
@@ -234,12 +230,6 @@ class MainActivity : ComponentActivity() {
             )
         }
 
-    private fun canUseSubscriptionRouting(profile: VlessProfile, traffic: TrafficSettings): Boolean {
-        if (profile.subscriptionPlan?.directTags.isNullOrEmpty() || model.advancedFor(profile.id).allowSubscriptionDirect) return true
-        model.error = "В профиле есть прямые маршруты. Разреши их в настройках трафика, чтобы подключиться."
-        return false
-    }
-
     private fun chooseNode(group: ProfileGroup, profile: VlessProfile) {
         if (model.busy || model.probing || model.pendingRequest != null) return
         when (TunnelSession.status.value) {
@@ -247,7 +237,6 @@ class MainActivity : ComponentActivity() {
             TunnelStatus.Active, TunnelStatus.Blocked -> {
                 if (TunnelSession.status.value == TunnelStatus.Active && model.selected == (group.source.id to profile.id)) return
                 val traffic = HomeModel.connectedTraffic ?: return
-                if (!canUseSubscriptionRouting(profile, traffic.traffic)) return
                 TraceLogger.event(TraceLayer.APP, "switch_requested", "transport=${profile.transport.name}")
                 val config = try {
                     buildConfig(profile, traffic)

@@ -1605,7 +1605,7 @@ private fun dockSummary(
 }
 
 private fun gigabytes(bytes: Long): String =
-    String.format(Locale.getDefault(), "%.1f", bytes.coerceAtLeast(0L) / 1_000_000_000.0)
+    String.format(Locale.getDefault(), "%.1f", bytes.coerceAtLeast(0L) / 1_073_741_824.0)
 
 private fun subscriptionSummary(
     group: ProfileGroup,
@@ -1639,8 +1639,8 @@ private fun formatBytes(bytes: Long): String {
     val units = arrayOf("Б", "КБ", "МБ", "ГБ", "ТБ")
     var amount = bytes.coerceAtLeast(0L).toDouble()
     var index = 0
-    while (amount >= 1_000.0 && index < units.lastIndex) {
-        amount /= 1_000.0
+    while (amount >= 1024.0 && index < units.lastIndex) {
+        amount /= 1024.0
         index++
     }
     return String.format(Locale.getDefault(), if (index == 0) "%.0f %s" else "%.1f %s", amount, units[index])

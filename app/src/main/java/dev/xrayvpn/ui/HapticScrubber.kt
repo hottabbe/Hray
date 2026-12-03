@@ -72,6 +72,7 @@ internal fun HapticScrubber(
     modifier: Modifier = Modifier,
     formatValue: (Int) -> String = { it.toString() },
     enabled: Boolean = true,
+    manualRange: IntRange? = null,
 ) {
     var extras by remember(values) { mutableStateOf(emptyList<Int>()) }
     var manualValue by remember { mutableStateOf<Int?>(null) }
@@ -217,6 +218,7 @@ internal fun HapticScrubber(
     }
     if (manualOpen) {
         val parsed = manualText.toIntOrNull()
+        val validValue = parsed?.takeIf { manualRange == null || it in manualRange }
         AlertDialog(
             onDismissRequest = { manualOpen = false },
             title = { Text("Точное значение", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
@@ -233,12 +235,13 @@ internal fun HapticScrubber(
                             if (text.length <= 9 && text.matches(Regex("-?\\d*"))) manualText = text
                         },
                         singleLine = true,
-                        isError = manualText.isNotEmpty() && parsed == null,
+                        isError = manualText.isNotEmpty() && validValue == null,
                         shape = RoundedCornerShape(12.dp),
                     )
-                    if (manualText.isEmpty() || parsed == null) {
+                    if (validValue == null) {
                         Text(
-                            "Введите целое число",
+                            if (manualRange == null) "Введите целое число"
+                            else "Введите целое число от ${manualRange.first} до ${manualRange.last}",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.error,
                         )
@@ -247,9 +250,9 @@ internal fun HapticScrubber(
             },
             confirmButton = {
                 TextButton(
-                    enabled = parsed != null,
+                    enabled = validValue != null,
                     onClick = {
-                        val number = manualText.toIntOrNull() ?: return@TextButton
+                        val number = validValue ?: return@TextButton
                         if (number !in ticks) extras = (extras + number).distinct()
                         manualValue = number
                         haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)

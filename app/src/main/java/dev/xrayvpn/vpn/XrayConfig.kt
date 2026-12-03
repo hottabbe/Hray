@@ -28,7 +28,6 @@ internal object XrayConfig {
         options.validateFor(profile)
         require(mtu in 1280..9000) { "TUN MTU must be between 1280 and 9000 bytes" }
         val plan = profile.subscriptionPlan
-        require(plan?.directTags.isNullOrEmpty() || advanced.allowSubscriptionDirect)
         val tags = mutableMapOf<String, String>()
         plan?.nodes?.forEachIndexed { i, node ->
             tags[node.tag] = if (node.tag == plan.defaultTag) "proxy"

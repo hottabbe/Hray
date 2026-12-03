@@ -159,11 +159,6 @@ internal fun TrafficSettingsScreen(
         if (showServer) {
             item("server-routing") {
                 TrafficCard("Анализ и маршрутизация") {
-                    TrafficToggle(
-                        "Разрешить прямые правила подписок",
-                        "Трафик, совпавший с правилом direct, идёт без прокси: сайт и провайдер увидят твой обычный IP.",
-                        advanced.allowSubscriptionDirect,
-                    ) { update { draft.copy(advanced = advanced.copy(allowSubscriptionDirect = it)) } }
                     TrafficToggle("Распознавать HTTP", SNIFF_HINT, advanced.sniffHttp, core.sniffing) {
                         update { draft.copy(advanced = advanced.copy(sniffHttp = it)) }
                     }
@@ -544,13 +539,8 @@ internal fun TrafficSettingsScreen(
                         values = MTU_TICKS,
                         defaultValue = defaultMtu,
                         onValueChange = { mtu -> update { draft.copy(vpn = vpn.copy(mtu = mtu)) } },
-                        formatValue = { "$it байт" },
+                        manualRange = 1280..9000,
                     )
-                    TrafficValue(
-                        "MTU (точное значение)", vpn.mtu.toString(),
-                        "От 1280 до 9000 байт. Двойной тап по линейке возвращает $defaultMtu.",
-                        validate = { it.toIntOrNull()?.let { n -> n in 1280..9000 } == true },
-                    ) { update { draft.copy(vpn = vpn.copy(mtu = it.toInt())) } }
                     TrafficValue("IPv4-адрес VPN-интерфейса", vpn.address, "Локальный адрес виртуального интерфейса.") {
                         update { draft.copy(vpn = vpn.copy(address = it)) }
                     }
@@ -572,6 +562,7 @@ internal fun TrafficSettingsScreen(
                             }
                         },
                         formatValue = ::keepAliveLabel,
+                        manualRange = KEEPALIVE_RANGE,
                     )
                     HapticScrubber(
                         label = "Интервал keepalive",
@@ -587,33 +578,8 @@ internal fun TrafficSettingsScreen(
                             }
                         },
                         formatValue = ::keepAliveLabel,
+                        manualRange = KEEPALIVE_RANGE,
                     )
-                    TrafficValue(
-                        "Пауза до первого keepalive (точно)", core.tcpKeepAliveIdle.toString(),
-                        "В секундах; 0 — по умолчанию, −1 — выключить. Частые проверки могут расходовать батарею.",
-                        validate = ::validKeepAlive,
-                    ) {
-                        val idle = it.toInt()
-                        update {
-                            draft.copy(core = core.copy(
-                                tcpKeepAliveIdle = idle,
-                                tcpKeepAliveInterval = pairedKeepAlive(idle, core.tcpKeepAliveInterval),
-                            ))
-                        }
-                    }
-                    TrafficValue(
-                        "Интервал keepalive (точно)", core.tcpKeepAliveInterval.toString(),
-                        "В секундах; 0 — по умолчанию, −1 — выключить. Не ускоряет доставку сообщений сам по себе.",
-                        validate = ::validKeepAlive,
-                    ) {
-                        val interval = it.toInt()
-                        update {
-                            draft.copy(core = core.copy(
-                                tcpKeepAliveInterval = interval,
-                                tcpKeepAliveIdle = pairedKeepAlive(interval, core.tcpKeepAliveIdle),
-                            ))
-                        }
-                    }
                 }
             }
         }
@@ -656,11 +622,16 @@ internal fun TrafficSettingsScreen(
                         "Разрешить просроченные записи", "Использовать просроченный кэш, пока Xray обновляет ответ.",
                         dns.serveStale, dns.enabled && dns.cache,
                     ) { update { draft.copy(dns = dns.copy(serveStale = it)) } }
-                    TrafficValue(
-                        "Срок хранения просроченных записей", dns.staleTtl.toString(), "Секунды. 0 — значение ядра.",
-                        dns.enabled && dns.cache && dns.serveStale,
-                        validate = { it.toIntOrNull()?.let { n -> n in 0..86_400 } == true },
-                    ) { update { draft.copy(dns = dns.copy(staleTtl = it.toInt())) } }
+                    HapticScrubber(
+                        label = "Срок хранения просроченных записей (с)",
+                        value = dns.staleTtl,
+                        values = STALE_TTL_TICKS,
+                        defaultValue = 0,
+                        onValueChange = { ttl -> update { draft.copy(dns = dns.copy(staleTtl = ttl)) } },
+                        enabled = dns.enabled && dns.cache && dns.serveStale,
+                        formatValue = ::staleTtlLabel,
+                        manualRange = 0..86_400,
+                    )
                 }
             }
         }
@@ -681,10 +652,10 @@ internal fun TrafficSettingsScreen(
     )
 }
 
-private fun validKeepAlive(value: String): Boolean = value.toIntOrNull()?.let { it in -1..32767 } == true
-
-private val MTU_TICKS = listOf(1280, 1360, 1400, 1450, 1500)
+private val MTU_TICKS = listOf(1280, 1360, 1400, 1450, 1500, 1600, 1700, 1800, 1900, 2000, 2100)
+private val KEEPALIVE_RANGE = -1..32767
 private val KEEPALIVE_TICKS = listOf(-1, 0, 30, 60, 90, 120)
+private val STALE_TTL_TICKS = listOf(0, 30, 60, 120, 300, 600, 1800, 3600, 21_600, 43_200, 86_400)
 
 /**
  * Xray rejects "disabled" for one direction and a custom value for the other.
@@ -694,6 +665,14 @@ private fun pairedKeepAlive(value: Int, peer: Int): Int = when {
     value == -1 -> -1
     peer == -1 -> 0
     else -> peer
+}
+
+private fun staleTtlLabel(value: Int): String = when {
+    value == 0 -> "Авто"
+    value < 60 -> "$value с"
+    value % 3600 == 0 -> "${value / 3600} ч"
+    value % 60 == 0 -> "${value / 60} мин"
+    else -> "$value с"
 }
 
 private fun keepAliveLabel(value: Int): String = when (value) {

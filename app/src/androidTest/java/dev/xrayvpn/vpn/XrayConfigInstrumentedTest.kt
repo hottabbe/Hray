@@ -15,7 +15,7 @@ import org.junit.Test
 
 class XrayConfigInstrumentedTest {
     @Test
-    fun explicitDirectConsentAndScopedBootstrapKeepProviderRoutingSeparate() {
+    fun importedDirectRoutesAndScopedBootstrapKeepProviderRoutingSeparate() {
         val node = """{"address":"edge.example","port":443,
                  "id":"00000000-0000-4000-8000-000000000001","encryption":"none"}"""
         val body = """
@@ -34,8 +34,7 @@ class XrayConfigInstrumentedTest {
                {"tag":"direct","protocol":"freedom"}]}
         """.trimIndent()
         val parsed = SubscriptionParser.parse(body).single()
-        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(parsed) }
-        val native = JSONObject(XrayConfig.create(parsed, advanced = XrayAdvancedOptions(allowSubscriptionDirect = true)))
+        val native = JSONObject(XrayConfig.create(parsed))
         assertEquals("UseIP", native.proxy().getJSONObject("streamSettings").getJSONObject("sockopt").getString("domainStrategy"))
         val bootstrap = native.getJSONObject("dns").getJSONArray("servers").getJSONObject(0)
         assertEquals(CORE_DNS_BOOTSTRAP_TAG, bootstrap.getString("tag"))

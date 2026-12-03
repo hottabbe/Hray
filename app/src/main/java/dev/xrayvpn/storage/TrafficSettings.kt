@@ -97,7 +97,6 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             sniffHttp = prefs.getBoolean("sniffHttp", true),
             sniffTls = prefs.getBoolean("sniffTls", true),
             sniffQuic = prefs.getBoolean("sniffQuic", true),
-            allowSubscriptionDirect = prefs.getBoolean("allowSubscriptionDirect", false),
             webSocketHeartbeatOverride = optional("wsHeartbeatOverride"),
             mkcp = MkcpSettings(optional("mkcpMtu"), optional("mkcpTti"), optional("mkcpUplink"),
                 optional("mkcpDownlink"), optional("mkcpCwnd"), optional("mkcpWindow")),
@@ -193,7 +192,6 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("sniffHttp", advanced.sniffHttp)
             .putBoolean("sniffTls", advanced.sniffTls)
             .putBoolean("sniffQuic", advanced.sniffQuic)
-            .putBoolean("allowSubscriptionDirect", advanced.allowSubscriptionDirect)
             .putBoolean("useSubscriptionFragment", advanced.useSubscriptionFragment)
             .putBoolean("configured", true)
             .putInt("wsHeartbeatOverride", advanced.webSocketHeartbeatOverride ?: -1)
