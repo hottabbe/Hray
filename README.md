@@ -78,7 +78,7 @@ Release-сборка читает ключ из переменных окруж�
 
 ## Ядро и происхождение
 
-Hray — самостоятельное приложение, а не форк Xray-core. Ядро собрано из
+Hray — самостоятельное приложение. Ядро собрано из
 [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
 [XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
@@ -92,17 +92,6 @@ ICMP port-unreachable и настраиваемый бюджет dial. Подр�
 
 Сторонние компоненты и лицензии перечислены в
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-
-## Релизы
-
-Каждый тег `v*` запускает GitHub Actions: проверяет, что тег совпадает с
-`versionName`, собирает minified ARM64 APK, подписывает его релизным ключом и
-публикует GitHub Release с артефактом `Hray-arm64.apk` и делает его последним.
-
-```bash
-git tag v0.9.8-ui-test
-git push origin v0.9.8-ui-test
-```
 
 ## Совместимость
 

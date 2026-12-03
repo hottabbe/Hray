@@ -78,8 +78,7 @@ them the APK is left unsigned.
 
 ## Core and provenance
 
-Hray is a standalone application, not a fork of Xray-core. The engine is built
-from [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
+Hray is a standalone application. The engine is built from [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (commit `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) with embedded
 [XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
 `v1.260327.1-0.20261109052709-676eaf66f8f0` and the
@@ -92,17 +91,6 @@ checksums are in [`native/README.md`](native/README.md).
 
 Third-party components and licenses are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
-
-## Releases
-
-Every `v*` tag runs GitHub Actions: it verifies that the tag matches
-`versionName`, builds the minified ARM64 APK, signs it with the release key and
-publishes a GitHub Release with `Hray-arm64.apk` and marks it as the latest release.
-
-```bash
-git tag v0.9.8-ui-test
-git push origin v0.9.8-ui-test
-```
 
 ## Compatibility
 
