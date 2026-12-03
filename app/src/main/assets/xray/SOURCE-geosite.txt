@@ -1,0 +1,11 @@
+category-ru, extracted without entry changes from the GeoSiteList published by
+Loyalsoldier/v2ray-rules-dat, release 202611252204.
+Source and generation instructions:
+https://github.com/Loyalsoldier/v2ray-rules-dat/tree/202611252204
+Original data and checksum:
+https://github.com/Loyalsoldier/v2ray-rules-dat/releases/tag/202611252204
+Original SHA-256: ba10794ee0d5584176b574694ceb508316e9080cd8b9c3e6fd62f441e044f16e
+This extract SHA-256: e6fe65ba9c1539a744f936e248e765c6d9c00d975601b9e073e2ba5cb25976fd
+Extraction: retain the serialized GeoSiteList field 1 whose nested GeoSite
+field 1 (country_code) equals CATEGORY-RU, case-insensitively.
+See LICENSE-geosite.txt for the upstream license.

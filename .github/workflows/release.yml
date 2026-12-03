@@ -1,0 +1,88 @@
+name: Release APK
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android platform and build tools
+        run: |
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager "platforms;android-36" "build-tools;36.0.0" "platform-tools"
+
+      - name: Verify tag matches versionName
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts)
+          test -n "$version"
+          test "v$version" = "$TAG" || {
+            echo "Tag $TAG does not match versionName $version"
+            exit 1
+          }
+
+      - name: Decode release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.HRAY_KEYSTORE_B64 }}
+        run: |
+          test -n "$KEYSTORE_B64" || { echo "HRAY_KEYSTORE_B64 secret is missing"; exit 1; }
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/hray-release.jks"
+          chmod 600 "$RUNNER_TEMP/hray-release.jks"
+
+      - name: Build signed release APK
+        env:
+          HRAY_KEYSTORE: ${{ runner.temp }}/hray-release.jks
+          HRAY_KEYSTORE_PASSWORD: ${{ secrets.HRAY_KEYSTORE_PASSWORD }}
+          HRAY_KEY_PASSWORD: ${{ secrets.HRAY_KEY_PASSWORD }}
+          HRAY_KEY_ALIAS: ${{ secrets.HRAY_KEY_ALIAS }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :app:assembleRelease -PfieldAbi=arm64-v8a --console=plain
+          version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts)
+          apk="app/build/field-arm64-v8a/outputs/apk/release/app-release.apk"
+          cp "$apk" "Hray-arm64.apk"
+          cp "$apk" "Hray-${version}-arm64.apk"
+          "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c 4 Hray-arm64.apk
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs Hray-arm64.apk
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          flags=()
+          if [[ "$version" == *-* ]]; then flags+=(--prerelease); else flags+=(--latest); fi
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" \
+              Hray-arm64.apk "Hray-${version}-arm64.apk" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              Hray-arm64.apk "Hray-${version}-arm64.apk" \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --title "Hray ${version}" \
+              --generate-notes "${flags[@]}"
+          fi

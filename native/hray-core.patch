@@ -1,0 +1,634 @@
+diff -ruN a/app/proxyman/outbound/handler.go b/app/proxyman/outbound/handler.go
+--- a/app/proxyman/outbound/handler.go	2026-11-24 00:16:07.000000000 +0300
++++ b/app/proxyman/outbound/handler.go	2026-11-24 00:17:17.000000000 +0300
+@@ -324,6 +324,12 @@
+ 
+ // Start implements common.Runnable.
+ func (h *Handler) Start() error {
++	// Hray only creates this outbound from verified per-app TCP rules.
++	if h.Tag() == "hray-telegram-warm" {
++		if warm, ok := h.proxy.(interface{ StartHrayWarm(internet.Dialer) }); ok {
++			warm.StartHrayWarm(h)
++		}
++	}
+ 	return nil
+ }
+ 
+diff -ruN a/proxy/tun/hray_icmp_test.go b/proxy/tun/hray_icmp_test.go
+--- a/proxy/tun/hray_icmp_test.go	1970-01-01 03:00:00.000000000 +0300
++++ b/proxy/tun/hray_icmp_test.go	2026-11-24 01:51:18.000000000 +0300
+@@ -0,0 +1,64 @@
++package tun
++
++import (
++	"encoding/binary"
++	"testing"
++	"time"
++
++	"github.com/xtls/xray-core/common/net"
++)
++
++func TestHrayICMPPortUnreachable(t *testing.T) {
++	l := newLink()
++	got := make(chan []byte, 1)
++	l.out = func(packet []byte) { got <- packet }
++	s := newTestStack(t, l, func(net.Conn, net.Destination) {
++		t.Error("rejected UDP/443 must not be dispatched")
++	})
++	s.rejectUdp443 = true
++
++	src := [4]byte{10, 0, 0, 2}
++	dst := [4]byte{149, 154, 167, 35}
++	payload := []byte{1, 2, 3, 4, 5, 6, 7, 8}
++	pkt := make([]byte, ipv4HeaderSize+udpHeaderSize+len(payload))
++	pkt[0] = 0x45
++	binary.BigEndian.PutUint16(pkt[2:], uint16(len(pkt)))
++	pkt[8] = 64
++	pkt[9] = protoUDP
++	copy(pkt[12:16], src[:])
++	copy(pkt[16:20], dst[:])
++	binary.BigEndian.PutUint16(pkt[20:], 12345)
++	binary.BigEndian.PutUint16(pkt[22:], 443)
++	binary.BigEndian.PutUint16(pkt[24:], uint16(udpHeaderSize+len(payload)))
++	copy(pkt[28:], payload)
++	l.in <- pkt
++
++	select {
++	case out := <-got:
++		if out[0]>>4 != 4 || out[9] != protoICMPv4 {
++			t.Fatalf("unexpected outer packet: % x", out[:20])
++		}
++		if got, want := [4]byte(out[12:16]), dst; got != want {
++			t.Fatalf("icmp source = %v, want %v", got, want)
++		}
++		if got, want := [4]byte(out[16:20]), src; got != want {
++			t.Fatalf("icmp destination = %v, want %v", got, want)
++		}
++		msg := out[ipv4HeaderSize:]
++		if msg[0] != 3 || msg[1] != 3 {
++			t.Fatalf("icmp type/code = %d/%d, want 3/3", msg[0], msg[1])
++		}
++		if checksum(sum(msg, 0)) != 0 {
++			t.Fatal("bad icmp checksum")
++		}
++		quoted := msg[8:]
++		if got, want := [4]byte(quoted[12:16]), src; got != want {
++			t.Fatalf("quoted source = %v, want %v", got, want)
++		}
++		if got, want := [4]byte(quoted[16:20]), dst; got != want {
++			t.Fatalf("quoted destination = %v, want %v", got, want)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("no ICMP response")
++	}
++}
+diff -ruN a/proxy/tun/stack.go b/proxy/tun/stack.go
+--- a/proxy/tun/stack.go	2026-11-24 00:16:07.000000000 +0300
++++ b/proxy/tun/stack.go	2026-11-24 01:50:06.000000000 +0300
+@@ -16,6 +16,7 @@
+ 	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/platform"
+ )
+ 
+ // Stack interface implement ip protocol stack, bridging raw network packets and data streams
+@@ -89,6 +90,8 @@
+ 	// goes to the others
+ 	fragments      reassembly
+ 	identification [64]atomic.Uint32
++	// rejectUdp443 answers Vision's unsupported QUIC target with ICMP immediately.
++	rejectUdp443 bool
+ }
+ 
+ // NewStack builds new ip stack. Without a handler it takes no connections, only opens them
+@@ -104,6 +107,10 @@
+ 		conns:     make(map[flow]*tcpConn),
+ 		sockets:   make(map[netip.AddrPort]*udpSocket),
+ 	}
++	s.rejectUdp443 = platform.NewEnvFlag("hray.icmp.reject443").GetValue(func() string { return "" }) == "true"
++	if s.rejectUdp443 {
++		errors.LogDebug(ctx, "hray.icmp.reject443")
++	}
+ 	if t, ok := options.Tun.(segmenter); ok && t.Segments() {
+ 		s.segmenter = t
+ 		s.window = tcpLargeWindow
+@@ -396,6 +403,10 @@
+ 	if size < udpHeaderSize || size > len(u) {
+ 		return
+ 	}
++	if s.rejectUdp443 && s.handle != nil && p.proto == protoUDP && binary.BigEndian.Uint16(u[2:]) == 443 {
++		s.writeICMPPortUnreachable(p, u)
++		return
++	}
+ 	var socket *udpSocket
+ 	if s.handle == nil {
+ 		// only for a port that was opened from here
+@@ -417,6 +428,31 @@
+ 	}
+ }
+ 
++// writeICMPPortUnreachable tells the app that the QUIC target cannot work, so
++// it can move to TCP instead of retrying until its own timeout.
++func (s *stack) writeICMPPortUnreachable(p packet, u []byte) {
++	if !p.src.Is4() || !p.dst.Is4() {
++		return
++	}
++	quoted := make([]byte, ipv4HeaderSize+udpHeaderSize)
++	quoted[0] = 0x45
++	binary.BigEndian.PutUint16(quoted[2:], uint16(ipv4HeaderSize+len(u)))
++	quoted[8] = 64
++	quoted[9] = protoUDP
++	copy(quoted[12:16], p.src.AsSlice())
++	copy(quoted[16:20], p.dst.AsSlice())
++	binary.BigEndian.PutUint16(quoted[10:], checksum(sum(quoted[:ipv4HeaderSize], 0)))
++	copy(quoted[ipv4HeaderSize:], u[:udpHeaderSize])
++	msg := make([]byte, 8+len(quoted))
++	msg[0], msg[1] = 3, 3 // destination unreachable, port unreachable
++	copy(msg[8:], quoted)
++	binary.BigEndian.PutUint16(msg[2:], checksum(sum(msg, 0)))
++	var h [ipv4HeaderSize]byte
++	n := putIPHeader(h[:], protoICMPv4, p.dst, p.src)
++	_ = s.write(h[:n], msg)
++	errors.LogDebug(s.ctx, "hray.udp443.icmp")
++}
++
+ // writeUDP writes a packet with the payload from src to dst to the tun
+ func (s *stack) writeUDP(payload []byte, src net.Destination, dst net.Destination) error {
+ 	srcIP, _ := netip.AddrFromSlice(src.Address.IP())
+diff -ruN a/proxy/vless/outbound/hray_flow.go b/proxy/vless/outbound/hray_flow.go
+--- a/proxy/vless/outbound/hray_flow.go	1970-01-01 03:00:00.000000000 +0300
++++ b/proxy/vless/outbound/hray_flow.go	2026-11-24 01:27:44.000000000 +0300
+@@ -0,0 +1,86 @@
++package outbound
++
++import (
++	"context"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++// hrayLazyPeek bounds how long a silent TCP flow may delay the outer dial.
++// Client-first protocols return immediately; flows closed with no payload skip
++// the dial entirely.
++const hrayLazyPeek = 100 * time.Millisecond
++
++// hrayFlowCounter is a plain non-registered counter. Wrapping the transport
++// connection in stat.CounterConnection lets the core itself add bytes after
++// Vision switches to direct copy, including the readv/splice path.
++type hrayFlowCounter struct {
++	v atomic.Int64
++}
++
++func (c *hrayFlowCounter) Value() int64 { return c.v.Load() }
++
++func (c *hrayFlowCounter) Set(n int64) int64 { return c.v.Swap(n) }
++
++func (c *hrayFlowCounter) Add(n int64) int64 { return c.v.Add(n) }
++
++// hrayFlow emits one aggregate line per proxied flow at close. It is only
++// visible when the caller enables debug logging; it never carries payload or
++// domain names.
++type hrayFlow struct {
++	ctx     context.Context
++	start   time.Time
++	server  string
++	target  string
++	rx      *hrayFlowCounter
++	tx      *hrayFlowCounter
++	wrapped *stat.CounterConnection
++}
++
++func newHrayFlow(ctx context.Context, server, target string) *hrayFlow {
++	return &hrayFlow{
++		ctx:    ctx,
++		start:  time.Now(),
++		server: server,
++		target: target,
++		rx:     &hrayFlowCounter{},
++		tx:     &hrayFlowCounter{},
++	}
++}
++
++func (f *hrayFlow) wrap(conn stat.Connection) stat.Connection {
++	// Only downlink uses the connection counters: the core's buffered writer
++	// flushes its first block through an io.Writer fast path that drops the
++	// write counter. Uplink is counted by hrayCountingWriter instead.
++	f.wrapped = &stat.CounterConnection{
++		Connection:  conn,
++		ReadCounter: f.rx,
++	}
++	return f.wrapped
++}
++
++// hrayCountingWriter counts payload handed to the VLESS body writer, including
++// the first block that the buffered writer flushes without a stats counter.
++type hrayCountingWriter struct {
++	writer  buf.Writer
++	counter *hrayFlowCounter
++}
++
++func (w *hrayCountingWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
++	n := mb.Len()
++	err := w.writer.WriteMultiBuffer(mb)
++	if n > 0 {
++		w.counter.Add(int64(n))
++	}
++	return err
++}
++
++func (f *hrayFlow) finish() {
++	errors.LogInfo(f.ctx, "hray.flow target=", f.target, " via=", f.server,
++		" dur_ms=", time.Since(f.start).Milliseconds(),
++		" rx=", f.rx.Value(), " tx=", f.tx.Value(), hrayTCPInfo(f.wrapped))
++}
+diff -ruN a/proxy/vless/outbound/hray_flow_linux.go b/proxy/vless/outbound/hray_flow_linux.go
+--- a/proxy/vless/outbound/hray_flow_linux.go	1970-01-01 03:00:00.000000000 +0300
++++ b/proxy/vless/outbound/hray_flow_linux.go	2026-11-24 00:43:20.000000000 +0300
+@@ -0,0 +1,46 @@
++//go:build linux
++
++package outbound
++
++import (
++	"net"
++	"strconv"
++	"syscall"
++
++	"github.com/xtls/xray-core/proxy"
++	"golang.org/x/sys/unix"
++)
++
++// hrayTCPInfo describes the outer protected socket at close. Android builds
++// satisfy the linux build tag, so this covers both host tests and the AAR.
++func hrayTCPInfo(conn net.Conn) string {
++	if conn == nil {
++		return ""
++	}
++	raw, _, _ := proxy.UnwrapRawConn(conn)
++	sc, ok := raw.(syscall.Conn)
++	if !ok {
++		return ""
++	}
++	rc, err := sc.SyscallConn()
++	if err != nil {
++		return ""
++	}
++	var info *unix.TCPInfo
++	var infoErr error
++	if err := rc.Control(func(fd uintptr) {
++		info, infoErr = unix.GetsockoptTCPInfo(int(fd), unix.IPPROTO_TCP, unix.TCP_INFO)
++	}); err != nil || infoErr != nil || info == nil {
++		return ""
++	}
++	// TCP_INFO reports RTT in microseconds and delivery rate in bytes/s.
++	return " rtt_us=" + strconv.FormatUint(uint64(info.Rtt), 10) +
++		" rttvar_us=" + strconv.FormatUint(uint64(info.Rttvar), 10) +
++		" min_rtt_us=" + strconv.FormatUint(uint64(info.Min_rtt), 10) +
++		" retrans=" + strconv.FormatUint(uint64(info.Total_retrans), 10) +
++		" retrans_bytes=" + strconv.FormatUint(info.Bytes_retrans, 10) +
++		" lost=" + strconv.FormatUint(uint64(info.Lost), 10) +
++		" cwnd=" + strconv.FormatUint(uint64(info.Snd_cwnd), 10) +
++		" mss=" + strconv.FormatUint(uint64(info.Snd_mss), 10) +
++		" delivery_bps=" + strconv.FormatUint(info.Delivery_rate, 10)
++}
+diff -ruN a/proxy/vless/outbound/hray_flow_other.go b/proxy/vless/outbound/hray_flow_other.go
+--- a/proxy/vless/outbound/hray_flow_other.go	1970-01-01 03:00:00.000000000 +0300
++++ b/proxy/vless/outbound/hray_flow_other.go	2026-11-24 00:43:23.000000000 +0300
+@@ -0,0 +1,7 @@
++//go:build !linux
++
++package outbound
++
++import "net"
++
++func hrayTCPInfo(conn net.Conn) string { return "" }
+diff -ruN a/proxy/vless/outbound/hray_warm.go b/proxy/vless/outbound/hray_warm.go
+--- a/proxy/vless/outbound/hray_warm.go	1970-01-01 03:00:00.000000000 +0300
++++ b/proxy/vless/outbound/hray_warm.go	2026-11-24 01:47:45.000000000 +0300
+@@ -0,0 +1,159 @@
++package outbound
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/platform"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++const (
++	// A burst of app connections can consume several sockets at once. Three
++	// sockets cover the first Telegram burst without blocking the foreground.
++	hrayWarmCount = 3
++	// Dial budget for each background socket.
++	hrayWarmTimeout = 3 * time.Second
++	// Must outlive the usual gap between VPN connect and the first Telegram
++	// flow. The server drops an un-requested connection after ~60 s.
++	hrayWarmTTL = 20 * time.Second
++	// With refill enabled, consumed sockets are replaced only during this
++	// window, so the cost stays bounded to the app-start burst.
++	hrayWarmWindow = 60 * time.Second
++)
++
++func hrayWarmRefillEnabled() bool {
++	return platform.NewEnvFlag("hray.warm.refill").GetValue(func() string { return "" }) == "true"
++}
++
++// A small pool of single-use, short-lived transport connections. It never
++// sends a VLESS request in advance, never waits on the foreground path, and
++// never retries.
++type hrayWarmPool struct {
++	mu        sync.Mutex
++	closed    bool
++	refill    bool
++	windowEnd time.Time
++	dial      func(context.Context) (stat.Connection, error)
++	dialing   int
++	conns     []stat.Connection
++	expires   []time.Time
++	timers    []*time.Timer
++}
++
++func (h *Handler) StartHrayWarm(dialer internet.Dialer) {
++	if h.reverse != nil || h.testpre != 0 || h.encryption != nil {
++		return
++	}
++	h.hrayWarm.start(func(ctx context.Context) (stat.Connection, error) {
++		return dialer.Dial(ctx, h.server.Destination)
++	}, hrayWarmRefillEnabled())
++}
++
++func (p *hrayWarmPool) start(dial func(context.Context) (stat.Connection, error), refill bool) {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return
++	}
++	p.refill = refill
++	p.dial = dial
++	p.windowEnd = time.Now().Add(hrayWarmWindow)
++	p.mu.Unlock()
++	for range hrayWarmCount {
++		go p.dialOne()
++	}
++}
++
++func (p *hrayWarmPool) dialOne() {
++	p.mu.Lock()
++	if p.closed || len(p.conns)+p.dialing >= hrayWarmCount {
++		p.mu.Unlock()
++		return
++	}
++	dial := p.dial
++	p.dialing++
++	p.mu.Unlock()
++
++	ctx, cancel := context.WithTimeout(context.Background(), hrayWarmTimeout)
++	defer cancel()
++	conn, err := dial(ctx)
++
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.dialing--
++	if p.closed || ctx.Err() != nil || err != nil || conn == nil {
++		if conn != nil {
++			conn.Close()
++		}
++		errors.LogDebug(context.Background(), "hray.warm.unavailable")
++		return
++	}
++	expires := time.Now().Add(hrayWarmTTL)
++	var timer *time.Timer
++	timer = time.AfterFunc(hrayWarmTTL, func() { p.expire(conn) })
++	p.conns = append(p.conns, conn)
++	p.expires = append(p.expires, expires)
++	p.timers = append(p.timers, timer)
++	errors.LogDebug(context.Background(), "hray.warm.ready")
++}
++
++func (p *hrayWarmPool) expire(conn stat.Connection) {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	for i, c := range p.conns {
++		if c == conn {
++			p.removeLocked(i)
++			conn.Close()
++			return
++		}
++	}
++}
++
++func (p *hrayWarmPool) removeLocked(i int) {
++	if p.timers[i] != nil {
++		p.timers[i].Stop()
++	}
++	p.conns = append(p.conns[:i], p.conns[i+1:]...)
++	p.expires = append(p.expires[:i], p.expires[i+1:]...)
++	p.timers = append(p.timers[:i], p.timers[i+1:]...)
++}
++
++func (p *hrayWarmPool) take() stat.Connection {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	now := time.Now()
++	for i := range p.conns {
++		if !now.Before(p.expires[i]) {
++			continue
++		}
++		conn := p.conns[i]
++		p.removeLocked(i)
++		if p.refill && now.Before(p.windowEnd) && p.dial != nil {
++			errors.LogDebug(context.Background(), "hray.warm.refill")
++			go p.dialOne()
++		}
++		return conn
++	}
++	return nil
++}
++
++func (p *hrayWarmPool) close() {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	p.closed = true
++	for _, timer := range p.timers {
++		if timer != nil {
++			timer.Stop()
++		}
++	}
++	for _, conn := range p.conns {
++		conn.Close()
++	}
++	p.conns = nil
++	p.expires = nil
++	p.timers = nil
++}
+diff -ruN a/proxy/vless/outbound/outbound.go b/proxy/vless/outbound/outbound.go
+--- a/proxy/vless/outbound/outbound.go	2026-11-24 00:16:07.000000000 +0300
++++ b/proxy/vless/outbound/outbound.go	2026-11-24 01:50:06.000000000 +0300
+@@ -19,6 +19,7 @@
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/mux"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/platform"
+ 	"github.com/xtls/xray-core/common/protocol"
+ 	"github.com/xtls/xray-core/common/retry"
+ 	"github.com/xtls/xray-core/common/session"
+@@ -53,6 +54,7 @@
+ 	cone          bool
+ 	encryption    *encryption.ClientInstance
+ 	reverse       *Reverse
++	hrayWarm      hrayWarmPool
+ 
+ 	testpre  uint32
+ 	initpre  sync.Once
+@@ -133,6 +135,7 @@
+ 
+ // Close implements common.Closable.Close().
+ func (h *Handler) Close() error {
++	h.hrayWarm.close()
+ 	if h.preConns != nil {
+ 		close(h.preConns)
+ 	}
+@@ -152,7 +155,50 @@
+ 	ob.Name = "vless"
+ 
+ 	rec := h.server
++	account := rec.User.Account.(*vless.MemoryAccount)
++	// Reject the known-unsupported QUIC target before opening the outer socket.
++	// The later check in this function stays as a safety net for other paths.
++	if account.Flow == vless.XRV && ob.Target.Network == net.Network_UDP && ob.Target.Port == 443 {
++		errors.LogDebug(ctx, "hray.udp443.predial")
++		return errors.New("XTLS rejected UDP/443 traffic")
++	}
++
++	// A large share of app-opened TCP flows is closed without any payload.
++	// Peek briefly so such flows never pay for an outer TCP+TLS/REALITY dial.
++	// Client-first protocols (TLS, HTTP/2, MTProto) return instantly; silent
++	// flows wait at most hrayLazyPeek and then keep the regular server-first path.
++	var firstPayload buf.MultiBuffer
++	peeked := false
++	if ob.Target.Network == net.Network_TCP && ctx.Err() == nil {
++		if reader, ok := link.Reader.(buf.TimeoutReader); ok {
++			mb, err := reader.ReadMultiBufferTimeout(hrayLazyPeek)
++			switch {
++			case err == nil:
++				firstPayload, peeked = mb, true
++				errors.LogDebug(ctx, "hray.lazy.hit")
++			case err == buf.ErrReadTimeout:
++				// Silent flow: dial normally and keep the existing 500 ms wait.
++			default:
++				errors.LogDebug(ctx, "hray.lazy.skip")
++				return err
++			}
++		}
++	}
++	if peeked {
++		defer func() {
++			if firstPayload != nil {
++				buf.ReleaseMulti(firstPayload)
++			}
++		}()
++	}
++
+ 	var conn stat.Connection
++	if ob.Target.Network == net.Network_TCP && ctx.Err() == nil {
++		conn = h.hrayWarm.take()
++		if conn != nil {
++			errors.LogDebug(ctx, "hray.warm.hit")
++		}
++	}
+ 
+ 	if h.testpre > 0 && h.reverse == nil {
+ 		h.initpre.Do(func() {
+@@ -187,7 +233,12 @@
+ 	}
+ 
+ 	if conn == nil {
+-		if err := retry.ExponentialBackoff(5, 200).On(func() error {
++		attempts := 5
++		if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" {
++			attempts = 3
++			errors.LogDebug(ctx, "hray.dial.fast")
++		}
++		if err := retry.ExponentialBackoff(attempts, 200).On(func() error {
+ 			var err error
+ 			conn, err = dialer.Dial(ctx, rec.Destination)
+ 			if err != nil {
+@@ -198,7 +249,10 @@
+ 			return errors.New("failed to find an available destination").Base(err)
+ 		}
+ 	}
++	flow := newHrayFlow(ctx, rec.Destination.NetAddr(), ob.Target.NetAddr())
++	conn = flow.wrap(conn)
+ 	defer conn.Close()
++	defer flow.finish()
+ 
+ 	iConn := stat.TryUnwrapStatsConn(conn)
+ 	target := ob.Target
+@@ -235,8 +289,6 @@
+ 		Port:    target.Port,
+ 	}
+ 
+-	account := request.User.Account.(*vless.MemoryAccount)
+-
+ 	requestAddons := &encoding.Addons{
+ 		Flow: account.Flow,
+ 	}
+@@ -319,8 +371,22 @@
+ 		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
+ 			serverWriter = xudp.NewPacketWriter(serverWriter, target, xudp.GetGlobalID(ctx))
+ 		}
+-		timeoutReader, ok := clientReader.(buf.TimeoutReader)
+-		if ok {
++		serverWriter = &hrayCountingWriter{writer: serverWriter, counter: flow.tx}
++		if peeked {
++			peekedPayload := firstPayload
++			firstPayload = nil // ownership passes to the writer
++			if peekedPayload.IsEmpty() {
++				if requestAddons.Flow == vless.XRV {
++					mb := make(buf.MultiBuffer, 1)
++					errors.LogInfo(ctx, "Insert padding with empty content to camouflage VLESS header ", mb.Len())
++					if err := serverWriter.WriteMultiBuffer(mb); err != nil {
++						return err // ...
++					}
++				}
++			} else if err := serverWriter.WriteMultiBuffer(peekedPayload); err != nil {
++				return err // ...
++			}
++		} else if timeoutReader, ok := clientReader.(buf.TimeoutReader); ok {
+ 			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
+ 			if err1 == nil {
+ 				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
+diff -ruN a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
+--- a/transport/internet/system_dialer.go	2026-11-24 00:16:07.000000000 +0300
++++ b/transport/internet/system_dialer.go	2026-11-24 01:50:06.000000000 +0300
+@@ -10,6 +10,7 @@
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/platform"
+ 	"github.com/xtls/xray-core/features/dns"
+ 	"github.com/xtls/xray-core/features/outbound"
+ )
+@@ -135,8 +136,12 @@
+ 			keepAliveConfig.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
+ 		}
+ 	}
++	dialTimeout := time.Second * 16
++	if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" {
++		dialTimeout = time.Second * 6
++	}
+ 	dialer := &net.Dialer{
+-		Timeout:         time.Second * 16,
++		Timeout:         dialTimeout,
+ 		LocalAddr:       resolveSrcAddr(dest.Network, src),
+ 		KeepAlive:       keepAlive,
+ 		KeepAliveConfig: keepAliveConfig,

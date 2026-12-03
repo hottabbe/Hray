@@ -1,0 +1,772 @@
+package dev.xrayvpn.ui
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.os.PersistableBundle
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.BackHandler
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
+import dev.xrayvpn.ExternalImport
+import dev.xrayvpn.HomeModel
+import dev.xrayvpn.ProfileGroup
+import dev.xrayvpn.R
+import dev.xrayvpn.profiles.ImportInput
+import dev.xrayvpn.profiles.ImportInputs
+import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.VlessSourceFormat
+import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.share.ProfileShare
+import dev.xrayvpn.vpn.StatusNotification
+import dev.xrayvpn.vpn.TraceLayer
+import dev.xrayvpn.vpn.TraceLogger
+import dev.xrayvpn.vpn.TraceMode
+import dev.xrayvpn.vpn.TunnelStatus
+import dev.xrayvpn.vpn.XRAY_CORE_VERSION
+import kotlinx.coroutines.launch
+import java.util.Locale
+
+internal enum class Appearance(val label: String) {
+    System("Как в системе"), Light("Светлая"), Dark("Тёмная")
+}
+
+private val dark = darkColorScheme(
+    primary = Color(0xFF3B82F6), onPrimary = Color.White,
+    primaryContainer = Color(0xFF1D2E4B), onPrimaryContainer = Color(0xFF3B82F6),
+    secondaryContainer = Color(0xFF212838), onSecondaryContainer = Color(0xFF94A3B8),
+    background = Color(0xFF0D1017), onBackground = Color(0xFFF3F6FC),
+    surface = Color(0xFF161B26), onSurface = Color(0xFFF3F6FC), onSurfaceVariant = Color(0xFF94A3B8),
+    surfaceContainerLowest = Color(0xFF0D1017), surfaceContainerLow = Color(0xFF161B26),
+    surfaceContainer = Color(0xFF212838), surfaceContainerHigh = Color(0xFF212838),
+    surfaceContainerHighest = Color(0xFF2C354A), surfaceVariant = Color(0xFF212838),
+    outline = Color(0xFF64748B), outlineVariant = Color(0xFF2C354A), error = Color(0xFFEF4444),
+)
+private val light = lightColorScheme(
+    primary = Color(0xFF2563EB), onPrimary = Color.White,
+    primaryContainer = Color(0xFFE5ECFD), onPrimaryContainer = Color(0xFF2563EB),
+    secondaryContainer = Color(0xFFE6EEF9), onSecondaryContainer = Color(0xFF5B677A),
+    background = Color(0xFFEFF4FB), onBackground = Color(0xFF111827),
+    surface = Color.White, onSurface = Color(0xFF111827), onSurfaceVariant = Color(0xFF5B677A),
+    surfaceContainerLowest = Color(0xFFEFF4FB), surfaceContainerLow = Color.White,
+    surfaceContainer = Color(0xFFE6EEF9), surfaceContainerHigh = Color(0xFFE6EEF9),
+    surfaceContainerHighest = Color(0xFFD6E2F3), surfaceVariant = Color(0xFFE6EEF9),
+    outline = Color(0xFF8C98AB), outlineVariant = Color(0xFFD6E2F3), error = Color(0xFFDC2626),
+)
+private val privateDialog = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn)
+
+private const val ROUTE_CONNECTIONS = "connections"
+private const val ROUTE_SETTINGS = "settings"
+private const val ROUTE_TRAFFIC = "traffic_settings"
+private const val ROUTE_APP_HUB = "app_hub"
+private const val ROUTE_JOURNAL = "tunnel_journal"
+private const val ROUTE_RULES = "routing_rules"
+private const val ROUTE_SCHEDULE = "subscription_schedule"
+private const val ROUTE_SERVER = "server_settings"
+
+/** Depth of a screen inside the single-activity stack. */
+private fun routeDepth(route: String): Int = when (route) {
+    ROUTE_CONNECTIONS -> 0
+    ROUTE_SETTINGS -> 1
+    ROUTE_SERVER -> 3
+    else -> 2
+}
+
+/**
+ * Deeper level = forward (slides in from the end), shallower = back (reverses).
+ * The only same-depth hop is app hub -> traffic settings, which is a forward push.
+ */
+private fun routeGoesForward(from: String, to: String): Boolean {
+    val fromDepth = routeDepth(from)
+    val toDepth = routeDepth(to)
+    return if (fromDepth != toDepth) toDepth > fromDepth else to != ROUTE_APP_HUB
+}
+
+@Composable
+internal fun VpnScreen(
+    model: HomeModel,
+    status: TunnelStatus,
+    connect: (VlessProfile) -> Unit,
+    choose: (ProfileGroup, VlessProfile) -> Unit,
+    disconnect: () -> Unit,
+    reconnect: () -> Unit,
+) {
+    var settings by rememberSaveable { mutableStateOf(false) }
+    var traffic by rememberSaveable { mutableStateOf(false) }
+    var trafficFromAppHub by rememberSaveable { mutableStateOf(false) }
+    var appHub by rememberSaveable { mutableStateOf(false) }
+    var journal by rememberSaveable { mutableStateOf(false) }
+    var schedule by rememberSaveable { mutableStateOf(false) }
+    var rulesPage by rememberSaveable { mutableStateOf(false) }
+    var serverSettings by remember { mutableStateOf<VlessProfile?>(null) }
+    val subpage = traffic || appHub || journal || schedule || rulesPage || serverSettings != null
+    val route = when {
+        traffic -> ROUTE_TRAFFIC
+        appHub -> ROUTE_APP_HUB
+        journal -> ROUTE_JOURNAL
+        rulesPage -> ROUTE_RULES
+        schedule -> ROUTE_SCHEDULE
+        serverSettings != null -> ROUTE_SERVER
+        settings -> ROUTE_SETTINGS
+        else -> ROUTE_CONNECTIONS
+    }
+    // Keeps the outgoing server screen rendered while it slides away, after
+    // `serverSettings` has already been cleared by `closeSubpage`.
+    val lastServerProfile = remember { arrayOfNulls<VlessProfile>(1) }
+    if (serverSettings != null) lastServerProfile[0] = serverSettings
+    // Same for pro mode: closing traffic-from-app-hub resets the flag, but the
+    // exiting screen must not change its layout during the 260 ms slide.
+    val lastTrafficProMode = remember { booleanArrayOf(model.proMode || trafficFromAppHub) }
+    if (traffic) lastTrafficProMode[0] = model.proMode || trafficFromAppHub
+    val traceMode by TraceLogger.mode.collectAsState()
+    if (traceMode != TraceMode.OFF) {
+        LaunchedEffect(route) { TraceLogger.event(TraceLayer.APP, "screen_shown", route) }
+    }
+    val closeSubpage = {
+        appHub = traffic && trafficFromAppHub
+        traffic = false; trafficFromAppHub = false; journal = false; schedule = false
+        rulesPage = false; serverSettings = null
+    }
+    BackHandler(subpage, closeSubpage)
+    var add by rememberSaveable { mutableStateOf(false) }
+    var detail by remember { mutableStateOf<VlessProfile?>(null) }
+    var qr by remember { mutableStateOf<VlessProfile?>(null) }
+    var deletion by remember { mutableStateOf<ProfileGroup?>(null) }
+    val external = model.externalImport
+    LaunchedEffect(external) {
+        if (external != null) {
+            add = false
+            detail = null
+            qr = null
+            deletion = null
+            trafficFromAppHub = false
+            closeSubpage()
+        }
+    }
+    val scheme = when (model.appearance) {
+        Appearance.System -> if (isSystemInDarkTheme()) dark else light
+        Appearance.Light -> light
+        Appearance.Dark -> dark
+    }
+    val idle = status == TunnelStatus.Idle || status == TunnelStatus.Failed
+    val canProbe = idle && !model.busy && model.pendingRequest == null && model.groups.any { it.profiles.isNotEmpty() }
+    val selected = model.selected
+    val selectedProfile = model.groups.firstOrNull { it.source.id == selected?.first }
+        ?.profiles?.firstOrNull { it.id == selected?.second }
+    LaunchedEffect(model.reconnectRequest, model.connectRequest, selectedProfile, status) {
+        if (idle && model.reconnectRequest) {
+            model.reconnectRequest = false
+            model.connectRequest = false
+            selectedProfile?.let(connect)
+        } else if (model.connectRequest && selectedProfile != null) {
+            model.connectRequest = false
+            if (idle) connect(selectedProfile)
+        }
+    }
+    val context = LocalContext.current
+    val window = (context as? android.app.Activity)?.window
+    SideEffect {
+        if (window != null) {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            controller.isAppearanceLightStatusBars = scheme === light
+            controller.isAppearanceLightNavigationBars = scheme === light
+        }
+    }
+    LaunchedEffect(selectedProfile?.id, status, model.notificationSettings.enabled) {
+        if (!model.notificationSettings.enabled) {
+            StatusNotification.cancel(context)
+        } else if (idle && selectedProfile != null) {
+            StatusNotification.post(context, false, selectedProfile.name)
+        }
+    }
+
+    MaterialTheme(
+        colorScheme = scheme,
+        typography = HrayTypography,
+        shapes = androidx.compose.material3.Shapes(
+            small = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+            medium = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+            large = androidx.compose.foundation.shape.RoundedCornerShape(22.dp),
+            extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(22.dp),
+        ),
+    ) {
+        HrayRoot {
+            Column(
+                Modifier.fillMaxSize().windowInsetsPadding(
+                    WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
+                ),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 16.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (subpage) GlassIconButton(onClick = closeSubpage, icon = Icons.AutoMirrored.Filled.ArrowBack, description = "Назад")
+                    if (!subpage && !settings) {
+                        Box(
+                            Modifier.size(30.dp).background(scheme.primary, RoundedCornerShape(10.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text("H", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                        }
+                    }
+                    Text(when {
+                        traffic -> "Настройки трафика"
+                        appHub -> "Центр приложений"
+                        journal -> "Журнал туннеля"
+                        schedule -> "Обновление подписок"
+                        rulesPage -> "IP и домены"
+                        serverSettings != null -> "Настройки сервера"
+                        settings -> "Настройки"
+                        else -> stringResource(R.string.app_name)
+                    },
+                        Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontSize = if (subpage) 18.sp else 21.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (!subpage && settings) {
+                        Text(
+                            "Xray Core · $XRAY_CORE_VERSION",
+                            Modifier.background(scheme.surfaceContainer, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                            color = scheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.labelSmall,
+                        )
+                    }
+                    if (!subpage && !settings) {
+                        GlassIconButton(onClick = { add = true }, icon = Icons.Default.Add, description = "Добавить", enabled = model.canImport)
+                        Box(
+                            Modifier.size(38.dp).clip(CircleShape).background(scheme.surface)
+                                .semantics { contentDescription = "Сменить тему" }
+                                .clickable(role = Role.Button) {
+                                    model.setTheme(if (scheme === light) Appearance.Dark else Appearance.Light)
+                                },
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(if (scheme === light) "☀️" else "🌙", fontSize = 15.sp)
+                        }
+                    }
+                }
+                if ((settings || subpage) && model.tunnelSettingsPending &&
+                    (status == TunnelStatus.Active || status == TunnelStatus.Blocked)
+                ) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        SettingsRow(
+                            "Применится при переподключении",
+                            trailing = { TextButton(onClick = reconnect) { Text("Применить") } },
+                        )
+                    }
+                }
+                if ((settings || subpage) && model.error != null) {
+                    Text(
+                        model.error.orEmpty(), color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                }
+                Box(
+                    Modifier.weight(1f).fillMaxWidth().then(
+                        if (subpage) Modifier.navigationBarsPadding() else Modifier,
+                    ),
+                ) {
+                    AnimatedContent(
+                        targetState = route,
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.TopCenter,
+                        transitionSpec = {
+                            val forward = routeGoesForward(initialState, targetState)
+                            val enter = slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) { width ->
+                                if (forward) width * 18 / 100 else -width * 8 / 100
+                            } + fadeIn(tween(220))
+                            val exit = slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { width ->
+                                if (forward) -width * 8 / 100 else width * 18 / 100
+                            } + fadeOut(tween(180))
+                            (enter togetherWith exit)
+                                .using(SizeTransform(clip = false))
+                                .apply { targetContentZIndex = if (forward) 1f else -1f }
+                        },
+                        contentKey = { it },
+                        label = "vpn-screen",
+                    ) { screen ->
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                            when (screen) {
+                                ROUTE_TRAFFIC -> TrafficSettingsScreen(
+                                    model.trafficSettings, model::saveTraffic,
+                                    proMode = lastTrafficProMode[0],
+                                    networkPreset = model.networkPreset, onPresetSelected = model::applyNetworkPreset,
+                                )
+                                ROUTE_APP_HUB -> UnifiedAppHubScreen(
+                                    routing = model.appRouting,
+                                    tuning = model.connectionTuning,
+                                    onRoutingChange = model::saveAppRouting,
+                                    onTuningChange = model::saveConnectionTuning,
+                                    servers = model.groups.flatMap { group ->
+                                        group.profiles.map { profile ->
+                                            AppServerChoice(
+                                                profile.id,
+                                                profile.name,
+                                                profile.section?.let(::sectionDisplayLabel),
+                                            )
+                                        }
+                                    },
+                                    onOpenTrafficSettings = {
+                                        appHub = false
+                                        trafficFromAppHub = true
+                                        traffic = true
+                                    },
+                                )
+                                ROUTE_JOURNAL -> TunnelJournalScreen(model.groups, model.rejectedSubscriptionJson)
+                                ROUTE_RULES -> UserRulesScreen(model)
+                                ROUTE_SCHEDULE -> SubscriptionScheduleScreen(
+                                    model.subscriptionSchedule, model::saveSubscriptionSchedule,
+                                )
+                                ROUTE_SERVER -> (serverSettings ?: lastServerProfile[0])?.let { profile ->
+                                    ServerSettingsScreen(model, profile, onClose = closeSubpage)
+                                }
+                                ROUTE_SETTINGS -> SettingsListScreen(
+                                    model, model.networkPreset.label, { traffic = true }, { appHub = true },
+                                    { journal = true }, { schedule = true }, { rulesPage = true },
+                                )
+                                else -> ConnectionList(
+                                    model = model,
+                                    status = status,
+                                    idle = idle,
+                                    connect = { if (idle) selectedProfile?.let(connect) else disconnect() },
+                                    canConnect = if (idle) selectedProfile != null && !model.busy && !model.probing else status != TunnelStatus.Stopping,
+                                    selectedProfile = selectedProfile,
+                                    onDelete = { deletion = it },
+                                    onInfo = { detail = it },
+                                    onQr = { qr = it },
+                                    choose = choose,
+                                    canProbe = canProbe,
+                                    onAdd = { add = true },
+                                    onServerSettings = { serverSettings = it },
+                                )
+                            }
+                        }
+                    }
+                }
+                if (!subpage) {
+                    GlassBottomBar(
+                        selectedConnection = !settings,
+                        onConnection = { settings = false },
+                        onSettings = { settings = true },
+                    )
+                }
+            }
+            if (add || external != null) key(external) {
+                ImportDialog(model, external, onClose = {
+                    add = false
+                    if (model.externalImport === external) model.externalImport = null
+                }, onImported = { settings = false })
+            }
+        detail?.takeIf { external == null }?.let { profile -> ProfileDetails(profile, { detail = null }, { detail = null; qr = profile }) }
+        qr?.takeIf { external == null }?.let { ProfileQr(it) { qr = null } }
+        deletion?.takeIf { external == null }?.let { group ->
+            AlertDialog(
+                onDismissRequest = { deletion = null },
+                title = { Text("Удалить?") },
+                text = { Text("Эта группа и её узлы будут удалены только из приложения.") },
+                dismissButton = { TextButton(onClick = { deletion = null }) { Text("Отмена") } },
+                confirmButton = {
+                    TextButton(onClick = { model.delete(group); deletion = null }, enabled = idle && !model.busy) {
+                        Text("Удалить")
+                    }
+                },
+            )
+        }
+    }
+    }
+}
+
+@Composable
+private fun ConnectionList(
+    model: HomeModel,
+    status: TunnelStatus,
+    idle: Boolean,
+    connect: () -> Unit,
+    canConnect: Boolean,
+    selectedProfile: VlessProfile?,
+    onDelete: (ProfileGroup) -> Unit,
+    onInfo: (VlessProfile) -> Unit,
+    onQr: (VlessProfile) -> Unit,
+    choose: (ProfileGroup, VlessProfile) -> Unit,
+    canProbe: Boolean,
+    onAdd: () -> Unit,
+    onServerSettings: (VlessProfile) -> Unit,
+) {
+    HomeConnectionScreen(
+        model = model,
+        status = status,
+        idle = idle,
+        connect = connect,
+        canConnect = canConnect,
+        selectedProfile = selectedProfile,
+        onDelete = onDelete,
+        onInfo = onInfo,
+        onQr = onQr,
+        choose = choose,
+        canProbe = canProbe,
+        onAdd = onAdd,
+        onServerSettings = onServerSettings,
+    )
+}
+
+internal fun VlessProfile.summary(): String {
+    val transportName = when (transport) {
+        VlessTransport.TCP -> "TCP"
+        VlessTransport.WEBSOCKET -> "WebSocket"
+        VlessTransport.XHTTP -> "XHTTP"
+        VlessTransport.GRPC -> "gRPC"
+        VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
+        VlessTransport.MKCP -> "mKCP"
+    }
+    val format = when {
+        subscriptionPlan != null -> "JSON+"
+        sourceFormat == VlessSourceFormat.XRAY_JSON -> "JSON"
+        else -> "Ссылка"
+    }
+    return "$format · VLESS · $transportName · ${security.uppercase(Locale.ROOT)}"
+}
+
+@Composable
+@OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
+private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: () -> Unit, onImported: () -> Unit) {
+    var body by remember {
+        mutableStateOf(when (val input = external?.input) {
+            is ImportInput.Subscription -> input.url
+            is ImportInput.Local -> input.body
+            else -> ""
+        })
+    }
+    val input = remember(body) { ImportInputs.parse(body) }
+    val host = (input as? ImportInput.Subscription)?.host
+    var bind by remember(host) { mutableStateOf(false) }
+    var nodesOnly by remember(body) { mutableStateOf(false) }
+    var submittedAt by remember { mutableIntStateOf(-1) }
+    var inputError by remember { mutableStateOf<String?>(null) }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val context = LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
+    fun acceptText(text: String) {
+        if (text.length <= ImportInputs.MAX_CHARS) {
+            body = text
+            submittedAt = -1
+            inputError = null
+        } else {
+            inputError = "Ссылка или конфигурация слишком длинная"
+        }
+    }
+    var decoding by remember { mutableStateOf(false) }
+    val takeQr = rememberLauncherForActivityResult(ActivityResultContracts.TakePicturePreview()) { photo ->
+        if (photo != null) {
+            decoding = true
+            scope.launch {
+                try {
+                    val text = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { decodeImportQr(photo) }
+                    if (text != null) acceptText(text) else inputError = "QR-код не распознан. Выбери чёткое изображение."
+                } finally {
+                    decoding = false
+                }
+            }
+        }
+    }
+    val openQr = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            decoding = true
+            scope.launch {
+                try {
+                    val text = readImportQr(context, uri)
+                    if (text != null) acceptText(text) else inputError = "На изображении не найден QR-код"
+                } finally {
+                    decoding = false
+                }
+            }
+        }
+    }
+    val openFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && model.canImport) {
+            inputError = null
+            submittedAt = model.importRevision
+            model.importLocal(uri)
+        }
+    }
+    LaunchedEffect(model.importRevision, submittedAt) {
+        if (submittedAt >= 0 && model.importRevision != submittedAt) {
+            onImported()
+            onClose()
+        }
+    }
+    val importing = model.busy && submittedAt >= 0
+    androidx.compose.material3.ModalBottomSheet(
+        onDismissRequest = { if (!importing) onClose() },
+        sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetGesturesEnabled = !importing,
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+        scrimColor = if (MaterialTheme.colorScheme.background == dark.background) Color(0xAD000000) else Color(0x6B0F172A),
+        properties = androidx.compose.material3.ModalBottomSheetProperties(
+            securePolicy = SecureFlagPolicy.SecureOn, shouldDismissOnBackPress = !importing,
+        ),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(start = 18.dp, end = 18.dp, bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+                Text(if (external == null) "Добавить подписку или узел" else "Открыть ссылку в Hray", style = MaterialTheme.typography.titleMedium)
+                if (external == null) {
+                    var qrOptions by rememberSaveable { mutableStateOf(false) }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        ImportTile("🔗", "По ссылке", !importing && !decoding, Modifier.weight(1f), active = !qrOptions) {
+                            val clipboard = context.getSystemService(ClipboardManager::class.java)
+                            val text = clipboard?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                            if (!text.isNullOrBlank()) acceptText(text)
+                            qrOptions = false
+                        }
+                        ImportTile("📄", "Из файла", model.canImport && !decoding, Modifier.weight(1f)) {
+                            openFile.launch(arrayOf("application/json", "text/*", "application/yaml", "application/x-yaml", "application/octet-stream"))
+                        }
+                        ImportTile("📷", "QR / Вручную", !importing && !decoding, Modifier.weight(1f), active = qrOptions) {
+                            qrOptions = !qrOptions
+                        }
+                    }
+                    if (qrOptions) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                            TextButton(enabled = !decoding && !importing, onClick = {
+                                try {
+                                    takeQr.launch(null)
+                                } catch (_: android.content.ActivityNotFoundException) {
+                                    inputError = "Камера недоступна. Выбери изображение с QR-кодом."
+                                }
+                            }) { Text("Камера") }
+                            TextButton(enabled = !decoding && !importing, onClick = { openQr.launch("image/*") }) { Text("Фото с QR") }
+                        }
+                    }
+                }
+                if (external != null) Text(
+                    "Ссылка передана другим приложением. Hray обработает её только после нажатия «Импортировать».",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                TextField(
+                    value = body,
+                    onValueChange = ::acceptText,
+                    modifier = Modifier.fillMaxWidth(), enabled = !importing && !decoding, maxLines = 3,
+                    placeholder = { Text("vless://… или https://sub.example.com") },
+                    textStyle = MaterialTheme.typography.bodyMedium,
+                    visualTransformation = PasswordVisualTransformation(),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                    shape = androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                    colors = TextFieldDefaults.colors(
+                        focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        focusedIndicatorColor = Color.Transparent,
+                        unfocusedIndicatorColor = Color.Transparent,
+                        disabledIndicatorColor = Color.Transparent,
+                        errorIndicatorColor = Color.Transparent,
+                    ),
+                )
+                AnimatedVisibility(
+                    visible = host != null, enter = fadeIn(tween(150)) + expandVertically(tween(210)),
+                    exit = fadeOut(tween(100)) + shrinkVertically(tween(170)),
+                ) {
+                    Column {
+                        Text("Сервер подписки: ${host.orEmpty()}", style = MaterialTheme.typography.bodySmall,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = bind, onCheckedChange = { bind = it }, enabled = model.canImport && host != null)
+                            Column {
+                                Text("Привязать устройство (HWID)")
+                                Text("Провайдер получит HWID, версию Android и модель. Может занять слот устройства.",
+                                    style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+                AnimatedVisibility(importing, enter = fadeIn(), exit = fadeOut()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Импортируем…", style = MaterialTheme.typography.bodySmall)
+                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
+                }
+                val error = inputError ?: if (submittedAt >= 0) model.error
+                    else if (body.isEmpty()) (external?.input as? ImportInput.Rejected)?.message else null
+                error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                if (host != null && submittedAt >= 0 && (nodesOnly || model.canRetryNodesOnly)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = nodesOnly, onCheckedChange = { nodesOnly = it }, enabled = model.canImport)
+                        Column {
+                            Text("Импортировать только узлы")
+                            Text("DNS, локальные входы и правила провайдера не применятся. Трафик пойдёт по правилам Hray.",
+                                style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+                Button(
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = model.canImport && body.isNotBlank() && inputError == null && !decoding,
+                    onClick = {
+                        keyboard?.hide()
+                        submittedAt = model.importRevision
+                        model.import(input, bind, nodesOnly)
+                    },
+                ) { Text(if (nodesOnly) "Импортировать узлы" else "Импортировать") }
+        }
+    }
+}
+
+@Composable
+internal fun ProfileDetails(profile: VlessProfile, close: () -> Unit, qr: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = close,
+        properties = privateDialog,
+        title = { Text(profile.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(profile.summary(), style = MaterialTheme.typography.titleSmall)
+                Text("Сервер: ${profile.host}")
+                Text("Порт: ${profile.port}")
+                Text("TLS SNI: ${profile.serverName}")
+                if (profile.flow.isNotBlank()) Text("Flow: ${profile.flow}")
+                if (profile.security == "none") Text("У транспорта нет TLS или REALITY.")
+                if (profile.webSocketHeartbeatSeconds != 0) Text("WebSocket Ping: ${profile.webSocketHeartbeatSeconds} с")
+                if (profile.fingerprint.isNotBlank()) Text("Отпечаток TLS: ${profile.fingerprint}")
+                profile.grpc?.let { Text(if (it.multiMode) "Режим gRPC: multi" else "Режим gRPC: gun") }
+                profile.subscriptionPlan?.let { plan ->
+                    Text("Узлов в профиле: ${plan.nodes.size} · Правил: ${plan.routes.size}")
+                    if (plan.nodes.any { it.dialerTag != null }) Text("Используется цепочка серверов")
+                    if (plan.nodes.any { it.fragment != null }) Text("Используется фрагментирование из подписки")
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Закрыть") } },
+        confirmButton = {
+            if (profile.canShareLink) TextButton(onClick = qr) { Text("QR и ссылка") }
+        },
+    )
+}
+
+@Composable
+internal fun ProfileQr(profile: VlessProfile, close: () -> Unit) {
+    val context = LocalContext.current
+    val link = remember(profile.id, profile.name) { runCatching { ProfileShare.toUri(profile) }.getOrNull() }
+    val matrix = remember(link) { link?.let { runCatching { ProfileShare.qrCode(it) }.getOrNull() } }
+    AlertDialog(
+        onDismissRequest = close,
+        properties = privateDialog,
+        title = { Text("Поделиться узлом") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+                Text("QR и ссылка содержат реквизиты доступа. Передавай их только тем, кому доверяешь.")
+                if (matrix == null) {
+                    Text("QR-код не помещается или недоступен.")
+                } else {
+                    Canvas(Modifier.size(220.dp).background(Color.White)) {
+                        val step = (size.width / matrix.width).toInt().coerceAtLeast(1).toFloat()
+                        val left = ((size.width - step * matrix.width) / 2).toInt()
+                        val top = ((size.height - step * matrix.height) / 2).toInt()
+                        for (y in 0 until matrix.height) for (x in 0 until matrix.width) {
+                            if (matrix[x, y]) drawRect(Color.Black, Offset(left + x * step, top + y * step), Size(step, step))
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = { TextButton(onClick = close) { Text("Закрыть") } },
+        confirmButton = {
+            TextButton(onClick = {
+                val clip = ClipData.newPlainText("Узел VPN", link.orEmpty())
+                clip.description.extras = PersistableBundle().apply { putBoolean("android.content.extra.IS_SENSITIVE", true) }
+                context.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                close()
+            }, enabled = link != null) { Text("Копировать ссылку") }
+        },
+    )
+}

@@ -1,0 +1,668 @@
+package dev.xrayvpn.vpn
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.IpPrefix
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.VpnService
+import android.net.TrafficStats
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelFileDescriptor
+import android.os.Process
+import android.os.SystemClock
+import dev.xrayvpn.MainActivity
+import dev.xrayvpn.R
+import dev.xrayvpn.storage.NotificationSettingsStore
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.withContext
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+// Failed means no VPN; Blocked means the route is retained but the core is not confirmed usable.
+internal enum class TunnelStatus { Idle, Starting, Active, Switching, Blocked, Stopping, Failed }
+
+internal data class VpnInterfaceOptions(
+    val mtu: Int = TunnelService.TUN_MTU,
+    val address: String = "10.111.0.2",
+    val dns: String = "1.1.1.1",
+    val bypassLan: Boolean = false,
+    val appRouting: AppRoutingSettings = AppRoutingSettings(),
+) {
+    init {
+        require(mtu in 1280..9000)
+        val interfaceIp = parseUnicastIpv4(address)
+        val resolver = parseUnicastIpv4(dns)
+        require(interfaceIp != resolver)
+        require(interfaceIp.address.last().toInt().and(3) in 1..2)
+        val first = resolver.address[0].toInt() and 255
+        val second = resolver.address[1].toInt() and 255
+        require(!bypassLan || !(first == 10 || first == 172 && second in 16..31 || first == 192 && second == 168))
+    }
+}
+
+internal class TunnelRequest(val config: CoreConfig, val options: VpnInterfaceOptions, val policies: List<AppTcpPolicy>)
+
+// The profile and interface options are handed to the service together in memory.
+internal data class TunnelTelemetry(val speed: String? = null, val pingMillis: Int? = null)
+
+internal object TunnelSession {
+    private val mutableStatus = MutableStateFlow(TunnelStatus.Idle)
+    val status = mutableStatus.asStateFlow()
+    private val mutableTelemetry = MutableStateFlow(TunnelTelemetry())
+    val telemetry = mutableTelemetry.asStateFlow()
+
+    fun updateTelemetry(speed: String?, pingMillis: Int?) {
+        mutableTelemetry.value = TunnelTelemetry(speed, pingMillis)
+    }
+    var pendingRequest: TunnelRequest? = null // Main-thread only.
+    var startupJournal: JournalSpan? = null // Main-thread only.
+    var serverName: String? = null
+    var serverHost: String? = null
+    var serverPort: Int? = null
+    var activeSinceMillis: Long? = null
+        private set
+
+    fun update(status: TunnelStatus) {
+        if (status == TunnelStatus.Active && activeSinceMillis == null) {
+            activeSinceMillis = SystemClock.elapsedRealtime()
+        } else if (status == TunnelStatus.Idle || status == TunnelStatus.Failed) {
+            activeSinceMillis = null
+        }
+        if (status != TunnelStatus.Active) updateTelemetry(null, null)
+        if (mutableStatus.value != status) {
+            TunnelJournal.record(TunnelJournalEvent.StatusChanged(status))
+            TraceLogger.event(TraceLayer.VPN_SVC, "status", status.name)
+        }
+        mutableStatus.value = status
+    }
+}
+
+class TunnelService : VpnService() {
+    private val main = Handler(Looper.getMainLooper())
+    private val closing = AtomicBoolean()
+    private val journalScope = CoroutineScope(Dispatchers.Main)
+    private var statusScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var statusJob: Job? = null
+    private var underlayCallback: ConnectivityManager.NetworkCallback? = null // Main-thread only.
+    private var started = false // Main-thread only.
+    private var tun: ParcelFileDescriptor? = null // Worker-thread only.
+    private var coreManager: CoreManager? = null // Worker-thread only.
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> {
+                if (!started && !closing.get()) {
+                    started = true
+                    currentService = this
+                    observeUnderlayDuringCapture()
+                    val request = TunnelSession.pendingRequest
+                    TunnelSession.pendingRequest = null
+                    try {
+                        TraceLogger.measure(TraceLayer.VPN_SVC, "foreground_notification") {
+                            showNotification(request?.options?.appRouting?.mode ?: AppRoutingMode.ALL)
+                        }
+                        if (request == null || prepare(this) != null) {
+                            TunnelJournal.record(TunnelJournalEvent.Failure(
+                                if (request == null) JournalFailureStage.RequestMissing else JournalFailureStage.Consent,
+                                JournalFailureKind.Rejected,
+                            ))
+                            finish(TunnelStatus.Failed)
+                        } else {
+                            val startup = TunnelSession.startupJournal
+                            val queue = TraceLogger.begin(TraceLayer.VPN_SVC, "start_worker_queue")
+                            worker.execute {
+                                TraceLogger.end(queue)
+                                establishTunnel(request, startup)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        TraceLogger.event(TraceLayer.VPN_SVC, "foreground_failed", level = TraceLevel.ERROR)
+                        TunnelJournal.failure(JournalFailureStage.Foreground, e)
+                        finish(TunnelStatus.Failed)
+                    }
+                }
+            }
+            ACTION_STOP -> finish(TunnelStatus.Idle)
+            else -> finish(TunnelStatus.Idle)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun establishTunnel(request: TunnelRequest, startup: JournalSpan?) {
+        var failureStage = JournalFailureStage.Interface
+        try {
+            if (closing.get()) return
+            TunnelJournal.finishPhase(startup, JournalPhase.StartQueue)
+            val (descriptor, bootstrapDns) = TraceLogger.measure(TraceLayer.VPN_SVC, "interface_setup") {
+                startup.measure(JournalPhase.InterfaceSetup) {
+                    establishInterface(request, startup?.capture)
+                }
+            }
+            if (closing.get()) return
+            failureStage = JournalFailureStage.NativeStartup
+            startup.measure(JournalPhase.CoreStartup) {
+                val engine = XrayEngine(this, descriptor, bootstrapDns, request.policies)
+                val manager = CoreManager(engine)
+                coreManager = manager
+                manager.startInitial(request.config, startup?.capture)
+            }
+            val dispatch = startup?.let { TunnelJournal.begin(it.capture) }
+            val mainQueue = TraceLogger.begin(TraceLayer.VPN_SVC, "start_main_queue")
+            main.post {
+                TraceLogger.end(mainQueue)
+                if (!closing.get()) {
+                    TunnelJournal.finishPhase(dispatch, JournalPhase.StartResultDispatch)
+                    TunnelSession.update(TunnelStatus.Active)
+                    finishStartupJournal(TunnelStartOutcome.Started)
+                }
+            }
+        } catch (e: Exception) {
+            android.util.Log.e("HrayTunnel", "stage=$failureStage", e)
+            TraceLogger.event(TraceLayer.VPN_SVC, "start_failed", failureStage.name, TraceLevel.ERROR)
+            TunnelJournal.failure(failureStage, e)
+            main.post { finish(TunnelStatus.Failed) }
+        } catch (e: LinkageError) {
+            android.util.Log.e("HrayTunnel", "linkage stage=$failureStage", e)
+            TraceLogger.event(TraceLayer.VPN_SVC, "start_linkage_failed", failureStage.name, TraceLevel.ERROR)
+            TunnelJournal.failure(failureStage, e)
+            main.post { finish(TunnelStatus.Failed) }
+        }
+    }
+
+    private fun establishInterface(request: TunnelRequest, capture: JournalCapture?): Pair<ParcelFileDescriptor, String> {
+            val options = request.options
+            val address = parseUnicastIpv4(options.address)
+            val dns = parseUnicastIpv4(options.dns)
+            require(address != dns) { "VPN interface and DNS addresses must differ" }
+            val builder = Builder()
+                .setSession(getString(R.string.app_name))
+                .setMtu(options.mtu)
+                .addAddress(address, 30)
+                .addRoute("0.0.0.0", 0)
+                .addDnsServer(dns)
+            // Inherit the underlying network's meteredness (API 29+). Without
+            // this Android reports the VPN as metered even on Wi-Fi, which
+            // changes Telegram autodownload and video quality decisions.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) builder.setMetered(false)
+            // API 26–32 keep the default route with no exclusions, even if requested.
+            if (options.bypassLan && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val excludedRoutes = listOf(
+                    IpPrefix(parseUnicastIpv4("10.0.0.0"), 8),
+                    IpPrefix(parseUnicastIpv4("172.16.0.0"), 12),
+                    IpPrefix(parseUnicastIpv4("192.168.0.0"), 16),
+                )
+                require(excludedRoutes.none { it.contains(dns) }) {
+                    "VPN DNS must not be in an excluded LAN subnet"
+                }
+                excludedRoutes.forEach { builder.excludeRoute(it) }
+            }
+            AppRouting.applyTo(this, builder, options.appRouting)
+            val bootstrapDns = TraceLogger.measure(TraceLayer.VPN_SVC, "bootstrap_dns_selection") { bootstrapDns() }
+            // No IPv6 address, routes, DNS, or allowFamily: Android blocks IPv6.
+            val descriptor = TraceLogger.measure(TraceLayer.IPC_JNI, "tun_establish") {
+                builder.establish() ?: error("VPN permission unavailable")
+            }
+            tun = descriptor
+            if (capture != null) {
+                TunnelJournal.record(capture, TunnelJournalEvent.InterfaceSettings(
+                    appRouting = options.appRouting.mode,
+                    selectedAppCount = if (options.appRouting.mode == AppRoutingMode.ALL) 0 else options.appRouting.packages.size,
+                    mtu = options.mtu,
+                    lan = when {
+                        !options.bypassLan -> JournalLan.RoutedThroughVpn
+                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> JournalLan.Bypassed
+                        else -> JournalLan.BypassUnsupported
+                    },
+                    customVpnDns = options.dns != "1.1.1.1",
+                    networkBootstrapDns = bootstrapDns.fromNetwork,
+                ))
+            }
+            return descriptor to bootstrapDns.address
+    }
+
+    private fun queueSwitch(
+        config: CoreConfig,
+        onResult: (SwitchResult) -> Unit,
+    ): Boolean {
+        val status = TunnelSession.status.value
+        if (closing.get() || (status != TunnelStatus.Active && status != TunnelStatus.Blocked)) return false
+
+        val switching = TunnelJournal.begin()
+        TunnelSession.update(TunnelStatus.Switching)
+        val queue = TraceLogger.begin(TraceLayer.VPN_SVC, "switch_worker_queue")
+        worker.execute {
+            TraceLogger.end(queue)
+            TunnelJournal.finishPhase(switching, JournalPhase.SwitchQueue)
+            val result = if (closing.get()) SwitchResult.Cancelled
+            else coreManager?.switchTo(config, closing::get, switching) ?: SwitchResult.Blocked
+            val dispatch = switching?.let { TunnelJournal.begin(it.capture) }
+            val mainQueue = TraceLogger.begin(TraceLayer.VPN_SVC, "switch_main_queue")
+            main.post {
+                TraceLogger.end(mainQueue)
+                TunnelJournal.finishPhase(dispatch, JournalPhase.SwitchResultDispatch)
+                if (closing.get()) {
+                    TraceLogger.event(TraceLayer.VPN_SVC, "switch_result", SwitchResult.Cancelled.name)
+                    if (switching != null) TunnelJournal.finish(switching) {
+                        TunnelJournalEvent.SwitchFinished(SwitchResult.Cancelled, it)
+                    }
+                    onResult(SwitchResult.Cancelled)
+                } else {
+                    TraceLogger.event(TraceLayer.VPN_SVC, "switch_result", result.name)
+                    when (result) {
+                        SwitchResult.Committed, SwitchResult.RolledBack ->
+                            TunnelSession.update(TunnelStatus.Active)
+                        SwitchResult.Blocked -> TunnelSession.update(TunnelStatus.Blocked)
+                        SwitchResult.Cancelled -> Unit
+                    }
+                    if (switching != null) TunnelJournal.finish(switching) { TunnelJournalEvent.SwitchFinished(result, it) }
+                    onResult(result)
+                }
+            }
+        }
+        return true
+    }
+
+    private data class BootstrapDns(val address: String, val fromNetwork: Boolean)
+
+    private fun bootstrapDns(): BootstrapDns {
+        val connectivity = getSystemService(ConnectivityManager::class.java)
+        val network = connectivity.activeNetwork ?: return BootstrapDns("1.1.1.1:53", false)
+        if (connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) != true) {
+            return BootstrapDns("1.1.1.1:53", false)
+        }
+        val dns = connectivity.getLinkProperties(network)?.dnsServers
+            ?.firstOrNull { it is Inet4Address }?.hostAddress
+        return BootstrapDns("${dns ?: "1.1.1.1"}:53", dns != null)
+    }
+
+    private fun observeUnderlayDuringCapture() {
+        journalScope.launch {
+            TunnelJournal.capture.collect { capture ->
+                stopUnderlayObservation()
+                if (capture != null && !closing.get()) startUnderlayObservation(capture)
+            }
+        }
+    }
+
+    private fun startUnderlayObservation(capture: JournalCapture) {
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            // Network handles are transient keys for deduplication only and are never journaled.
+            private val networks = mutableMapOf<Network, TunnelJournalEvent.Underlay>()
+            private var last: TunnelJournalEvent.Underlay? = null
+
+            override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                if (underlayCallback !== this || TunnelJournal.capture.value !== capture) return
+                val wifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                val mobile = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                val state = if (caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED))
+                    JournalConnectivity.Validated else JournalConnectivity.Unvalidated
+                val absent = JournalConnectivity.Absent
+                networks[network] = TunnelJournalEvent.Underlay(
+                    if (wifi) state else absent, if (mobile) state else absent, if (!wifi && !mobile) state else absent,
+                )
+                publish()
+            }
+
+            override fun onLost(network: Network) {
+                if (underlayCallback !== this || TunnelJournal.capture.value !== capture) return
+                if (networks.remove(network) != null) publish()
+            }
+
+            private fun publish() {
+                val next = networks.values.fold(
+                    TunnelJournalEvent.Underlay(JournalConnectivity.Absent, JournalConnectivity.Absent, JournalConnectivity.Absent),
+                ) { a, b -> TunnelJournalEvent.Underlay(maxOf(a.wifi, b.wifi), maxOf(a.mobile, b.mobile), maxOf(a.other, b.other)) }
+                if (next != last) {
+                    last = next
+                    TunnelJournal.record(capture, next)
+                }
+            }
+        }
+        try {
+            // A passive callback (not requestNetwork): no routing change or active probes.
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+            getSystemService(ConnectivityManager::class.java).registerNetworkCallback(request, callback, main)
+            underlayCallback = callback
+        } catch (_: RuntimeException) {
+            TunnelJournal.record(capture, TunnelJournalEvent.UnderlayUnavailable)
+        }
+    }
+
+    private fun stopUnderlayObservation() {
+        val callback = underlayCallback ?: return
+        underlayCallback = null
+        try {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
+        } catch (_: RuntimeException) {
+            // Journal observation must not prevent VPN cleanup.
+        }
+    }
+
+    override fun onRevoke() {
+        TraceLogger.event(TraceLayer.VPN_SVC, "vpn_revoked", level = TraceLevel.WARN)
+        // Revocation can arrive off-main. Cancel worker progress before posting cleanup.
+        if (closing.compareAndSet(false, true)) {
+            main.post { finishOnMain(TunnelStatus.Idle) }
+        }
+    }
+
+    override fun onDestroy() {
+        if (closing.compareAndSet(false, true)) {
+            finishOnMain(TunnelStatus.Idle, stopService = false)
+        }
+        super.onDestroy()
+    }
+
+    private fun finish(finalStatus: TunnelStatus) {
+        if (closing.compareAndSet(false, true)) finishOnMain(finalStatus)
+    }
+
+    private fun finishOnMain(finalStatus: TunnelStatus, stopService: Boolean = true) {
+        journalScope.cancel()
+        statusJob?.cancel()
+        statusJob = null
+        stopUnderlayObservation()
+        if (TunnelSession.status.value == TunnelStatus.Starting) {
+            val outcome = if (finalStatus == TunnelStatus.Failed) TunnelStartOutcome.Failed else TunnelStartOutcome.Cancelled
+            finishStartupJournal(outcome)
+        }
+        TunnelSession.pendingRequest = null
+        TunnelSession.update(TunnelStatus.Stopping)
+        val queue = TraceLogger.begin(TraceLayer.VPN_SVC, "stop_worker_queue")
+        worker.execute {
+            TraceLogger.end(queue)
+            release()
+            val mainQueue = TraceLogger.begin(TraceLayer.VPN_SVC, "stop_main_queue")
+            main.post {
+                TraceLogger.end(mainQueue)
+                if (currentService === this) currentService = null
+                if (stopService) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                }
+                TunnelSession.update(finalStatus)
+                if (NotificationSettingsStore(this@TunnelService).read().enabled) {
+                    StatusNotification.post(this@TunnelService, false, TunnelSession.serverName)
+                }
+            }
+        }
+    }
+
+    private fun release() {
+        try {
+            TraceLogger.measure(TraceLayer.ADAPTER, "engine_close") { coreManager?.close() }
+        } catch (_: Exception) {
+            // Continue releasing the Android route even if native shutdown failed.
+        } catch (_: LinkageError) {
+            // A broken native binding must not keep the Android route open.
+        } finally {
+            coreManager = null
+            runCatching { TraceLogger.measure(TraceLayer.VPN_SVC, "tun_close") { tun?.close() } }
+            tun = null
+        }
+    }
+
+    private fun showNotification(mode: AppRoutingMode) {
+        StatusNotification.cancel(this)
+        getSystemService(NotificationManager::class.java).createNotificationChannel(
+            NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
+        )
+        startForeground(1, buildNotification(mode, null, null, NotificationSettingsStore(this).read().ping))
+        startStatusUpdates(mode)
+    }
+
+    private fun buildNotification(
+        mode: AppRoutingMode,
+        ping: Int?,
+        speed: String?,
+        showPing: Boolean = false,
+    ): Notification {
+        val open = PendingIntent.getActivity(
+            this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val stop = PendingIntent.getService(
+            this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
+        )
+        val routing = if (mode == AppRoutingMode.ALL) "весь трафик" else "выбранные приложения"
+        val pingText = if (showPing) "${ping?.toString() ?: "—"} мс" else null
+        val details = listOfNotNull(
+            TunnelSession.serverName?.takeIf { it.isNotBlank() } ?: "Сервер не выбран",
+            routing,
+            pingText,
+            speed,
+        ).joinToString(" · ")
+        return Notification.Builder(this, CHANNEL)
+            .setContentTitle("Hray · VPN активен")
+            .setContentText(details)
+            .setStyle(Notification.BigTextStyle().bigText(details))
+            .setSmallIcon(R.drawable.ic_hray_vpn_status)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setShowWhen(false)
+            .setContentIntent(open)
+            .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
+            .build()
+    }
+
+    private fun startStatusUpdates(mode: AppRoutingMode) {
+        statusJob?.cancel()
+        val settingsStore = NotificationSettingsStore(this)
+        statusJob = statusScope.launch {
+            var lastPingAt = 0L
+            var lastPing: Int? = null
+            var lastServer: Pair<String?, Int?>? = null
+            var probe: Deferred<Int?>? = null
+            var lastNotificationText: CharSequence? = null
+            var lastRx = uidRx()
+            var lastTx = uidTx()
+            var lastAt = SystemClock.elapsedRealtime()
+            while (isActive) {
+                val settings = settingsStore.read()
+                val now = SystemClock.elapsedRealtime()
+                val server = withContext(Dispatchers.Main) {
+                    if (TunnelSession.status.value == TunnelStatus.Active) TunnelSession.serverHost to TunnelSession.serverPort else null
+                }
+                if (!settings.ping || server == null || server != lastServer) {
+                    probe?.cancel()
+                    probe = null
+                    lastPing = null
+                    lastPingAt = 0L
+                }
+                lastServer = server
+                val completed = probe?.takeIf { it.isCompleted }
+                if (completed != null) {
+                    lastPing = completed.await()
+                    lastPingAt = now
+                    probe = null
+                }
+                if (probe == null && settings.ping && server != null &&
+                    (lastPingAt == 0L || now - lastPingAt >= settings.pingIntervalSeconds * 1000L)
+                ) {
+                    probe = async(Dispatchers.IO) {
+                        TraceLogger.measure(TraceLayer.VPN_SVC, "server_tcp_probe") {
+                            measureServerPing(server.first, server.second)
+                        }
+                    }
+                }
+                val sampleAt = SystemClock.elapsedRealtime()
+                val rx = uidRx()
+                val tx = uidTx()
+                val elapsed = (sampleAt - lastAt).coerceAtLeast(1L)
+                val speed = if (elapsed >= 500 && rx >= 0 && tx >= 0 && lastRx >= 0 && lastTx >= 0) {
+                    val down = (rx - lastRx).coerceAtLeast(0L) * 1000L / elapsed
+                    val up = (tx - lastTx).coerceAtLeast(0L) * 1000L / elapsed
+                    "↓ ${rate(down)} · ↑ ${rate(up)}"
+                } else null
+                lastRx = rx
+                lastTx = tx
+                lastAt = sampleAt
+                withContext(Dispatchers.Main) {
+                    if (!closing.get() && TunnelSession.status.value == TunnelStatus.Active &&
+                        server == (TunnelSession.serverHost to TunnelSession.serverPort)
+                    ) {
+                        TunnelSession.updateTelemetry(speed, lastPing)
+                        val notification = buildNotification(mode, lastPing, speed.takeIf { settings.speed }, settings.ping)
+                        val text = notification.extras.getCharSequence(Notification.EXTRA_TEXT)
+                        if (text != lastNotificationText) {
+                            getSystemService(NotificationManager::class.java).notify(1, notification)
+                            lastNotificationText = text
+                        }
+                    }
+                }
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun measureServerPing(host: String?, port: Int?): Int? {
+        if (host == null || port == null) return null
+        val network = underlayNetwork() ?: return null
+        return try {
+            Socket().use { socket ->
+                val bound = try {
+                    network.bindSocket(socket)
+                    true
+                } catch (_: Exception) {
+                    protect(socket)
+                }
+                if (!bound) return null
+                val started = SystemClock.elapsedRealtime()
+                val endpoint = TraceLogger.measure(TraceLayer.VPN_SVC, "server_probe_resolve") {
+                    InetSocketAddress(host, port)
+                }
+                TraceLogger.measure(TraceLayer.VPN_SVC, "server_probe_connect") {
+                    socket.connect(endpoint, 2_000)
+                }
+                (SystemClock.elapsedRealtime() - started).toInt().coerceAtLeast(1)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun underlayNetwork(): Network? {
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return null
+        val active = manager.activeNetwork
+        if (manager.getNetworkCapabilities(active)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) == true) {
+            return active
+        }
+        return manager.allNetworks.firstOrNull { network ->
+            manager.getNetworkCapabilities(network)?.let { caps ->
+                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            } == true
+        }
+    }
+
+    private fun uidRx(): Long = TrafficStats.getUidRxBytes(Process.myUid())
+
+    private fun uidTx(): Long = TrafficStats.getUidTxBytes(Process.myUid())
+
+    private fun rate(bytesPerSecond: Long): String {
+        val units = arrayOf("Б/с", "КБ/с", "МБ/с", "ГБ/с")
+        var value = bytesPerSecond.toDouble()
+        var unit = 0
+        while (value >= 1000.0 && unit < units.lastIndex) {
+            value /= 1000.0
+            unit++
+        }
+        return String.format(Locale.ROOT, if (unit == 0) "%.0f %s" else "%.1f %s", value, units[unit])
+    }
+
+    internal companion object {
+        const val TUN_MTU = 1400
+        private const val CHANNEL = "vpn"
+        private const val ACTION_START = "dev.xrayvpn.START_TUNNEL"
+        internal const val ACTION_STOP = "dev.xrayvpn.STOP_TUNNEL"
+        private val worker = Executors.newSingleThreadExecutor()
+        private var currentService: TunnelService? = null // Main-thread only.
+
+        private fun finishStartupJournal(outcome: TunnelStartOutcome) {
+            val startup = TunnelSession.startupJournal
+            TunnelSession.startupJournal = null
+            if (startup != null) TunnelJournal.finish(startup) { TunnelJournalEvent.StartFinished(outcome, it) }
+        }
+
+        fun start(context: Context, request: TunnelRequest): Boolean {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            val status = TunnelSession.status.value
+            if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) return false
+            TunnelSession.startupJournal = TunnelJournal.begin()
+            TunnelSession.pendingRequest = request
+            TunnelSession.update(TunnelStatus.Starting)
+            return try {
+                TraceLogger.measure(TraceLayer.IPC_JNI, "start_foreground_service") {
+                    context.startForegroundService(Intent(context, TunnelService::class.java).setAction(ACTION_START))
+                }
+                true
+            } catch (_: Exception) {
+                TunnelSession.pendingRequest = null
+                TunnelSession.update(TunnelStatus.Failed)
+                finishStartupJournal(TunnelStartOutcome.Failed)
+                false
+            }
+        }
+
+        // Main-thread API. A true return means one result will be delivered on main.
+        // Persist the selected profile only after Committed.
+        @Suppress("UNUSED_PARAMETER") // Unlike start(), switching does not send a service intent.
+        fun switch(
+            context: Context,
+            config: CoreConfig,
+            onResult: (SwitchResult) -> Unit,
+        ): Boolean {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            return currentService?.queueSwitch(config, onResult) ?: false
+        }
+
+        fun stop(context: Context) {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            TraceLogger.event(TraceLayer.APP, "disconnect_requested")
+            currentService?.finish(TunnelStatus.Idle)
+                ?: context.startService(Intent(context, TunnelService::class.java).setAction(ACTION_STOP))
+        }
+    }
+}
+
+private fun parseUnicastIpv4(value: String): InetAddress {
+    val parts = value.split('.')
+    require(parts.size == 4) { "Expected a numeric IPv4 address" }
+    val octets = parts.map {
+        require(it.length in 1..3 && (it.length == 1 || it.first() != '0') && it.all { char -> char in '0'..'9' }) {
+            "Invalid IPv4 octet"
+        }
+        it.toInt().also { octet -> require(octet <= 255) { "Invalid IPv4 octet" } }
+    }
+    require(octets[0] in 1..223 && octets[0] != 127 && !(octets[0] == 169 && octets[1] == 254)) {
+        "Expected a unicast IPv4 address"
+    }
+    return InetAddress.getByAddress(octets.map { it.toByte() }.toByteArray())
+}

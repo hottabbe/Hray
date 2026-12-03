@@ -1,0 +1,334 @@
+package dev.xrayvpn.vpn
+
+import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.GrpcSettings
+import dev.xrayvpn.profiles.MkcpSettings
+import dev.xrayvpn.profiles.SubscriptionParser
+import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.XhttpSettings
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class XrayConfigInstrumentedTest {
+    @Test
+    fun explicitDirectConsentAndScopedBootstrapKeepProviderRoutingSeparate() {
+        val node = """{"address":"edge.example","port":443,
+                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none"}"""
+        val body = """
+            {"dns":{"servers":["192.0.2.2"]},
+             "routing":{"rules":[{"outboundTag":"direct","domain":["geosite:category-ru"]},
+               {"balancerTag":"choice","network":"tcp,udp"}],
+               "balancers":[{"tag":"choice","selector":["edge"],"fallbackTag":"edge1",
+               "strategy":{"type":"leastLoad","settings":{"expected":2}}}]},
+             "burstObservatory":{"subjectSelector":["edge"],
+               "pingConfig":{"destination":"https://example.org/check","timeout":"5s","interval":"1m","sampling":3}},
+             "outbounds":[
+               {"tag":"edge1","protocol":"vless","settings":$node,
+                "streamSettings":{"security":"tls","sockopt":{"domainStrategy":"UseIP"}}},
+               {"tag":"edge10","protocol":"vless","settings":${node.replace("edge.example", "other.example")},
+                "streamSettings":{"security":"tls"}},
+               {"tag":"direct","protocol":"freedom"}]}
+        """.trimIndent()
+        val parsed = SubscriptionParser.parse(body).single()
+        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(parsed) }
+        val native = JSONObject(XrayConfig.create(parsed, advanced = XrayAdvancedOptions(allowSubscriptionDirect = true)))
+        assertEquals("UseIP", native.proxy().getJSONObject("streamSettings").getJSONObject("sockopt").getString("domainStrategy"))
+        val bootstrap = native.getJSONObject("dns").getJSONArray("servers").getJSONObject(0)
+        assertEquals(CORE_DNS_BOOTSTRAP_TAG, bootstrap.getString("tag"))
+        assertEquals("[\"full:edge.example\"]", bootstrap.getJSONArray("domains").toString())
+        assertTrue(bootstrap.getBoolean("finalQuery"))
+        val routing = native.getJSONObject("routing")
+        val rules = routing.getJSONArray("rules")
+        assertEquals(CORE_DNS_BOOTSTRAP_TAG, rules.getJSONObject(0).getString("outboundTag"))
+        assertEquals("subscription-direct-0", rules.getJSONObject(3).getString("outboundTag"))
+        val choice = routing.getJSONArray("balancers").getJSONObject(0)
+        assertEquals(choice.getString("tag"), rules.getJSONObject(4).getString("balancerTag"))
+        assertEquals("proxy", choice.getString("fallbackTag"))
+        assertEquals("[\"proxy\",\"subscription-node-1-end\"]", choice.getJSONArray("selector").toString())
+        assertEquals(3, native.getJSONObject("burstObservatory").getJSONObject("pingConfig").getInt("sampling"))
+    }
+
+    @Test
+    fun preservesSubscriptionRoutingStrategyAndProtocolRulesAfterAppDnsRules() {
+        val parsed = SubscriptionParser.parse("""
+            {"dns":{"servers":["192.0.2.2"]},
+             "routing":{"domainStrategy":"IPIfNonMatch","domainMatcher":"hybrid","rules":[
+                 {"type":"field","outboundTag":"block","protocol":["bittorrent"]},
+                 {"outboundTag":"proxy","domain":["regexp:\\.test${'$'}"]}]},
+             "outbounds":[{"tag":"proxy","protocol":"vless",
+               "settings":{"address":"example.org","port":443,
+                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
+               "streamSettings":{"security":"tls"}},
+               {"tag":"block","protocol":"blackhole"}]}
+        """.trimIndent()).single()
+        val native = JSONObject(XrayConfig.create(parsed))
+        val routing = native.getJSONObject("routing")
+        assertEquals("IPIfNonMatch", routing.getString("domainStrategy"))
+        assertFalse(routing.has("domainMatcher"))
+        val rules = routing.getJSONArray("rules")
+        assertEquals(4, rules.length())
+        assertEquals("bittorrent", rules.getJSONObject(2).getJSONArray("protocol").getString(0))
+        assertEquals("subscription-block-0", rules.getJSONObject(2).getString("outboundTag"))
+        assertEquals("regexp:\\.test$", rules.getJSONObject(3).getJSONArray("domain").getString(0))
+        assertTrue(native.getJSONArray("inbounds").getJSONObject(0).getJSONObject("sniffing").getBoolean("routeOnly"))
+    }
+
+    @Test
+    fun importedRouteOnlySniffingUsesTheExistingAndroidTun() {
+        val parsed = SubscriptionParser.parse("""
+            {"inbounds":[{"protocol":"http","listen":"127.0.0.1","port":1081,
+               "settings":{"allowTransparent":false},
+               "sniffing":{"enabled":true,"routeOnly":true,"destOverride":["tls"]}}],
+             "outbounds":[{"protocol":"vless",
+               "settings":{"address":"example.org","port":443,
+                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
+               "streamSettings":{"security":"tls"}}]}
+        """.trimIndent()).single()
+        val inbounds = JSONObject(XrayConfig.create(parsed, CoreTrafficOptions(sniffing = false)))
+            .getJSONArray("inbounds")
+        assertEquals(1, inbounds.length())
+        val tun = inbounds.getJSONObject(0)
+        assertEquals("tun", tun.getString("protocol"))
+        val sniffing = tun.getJSONObject("sniffing")
+        assertTrue(sniffing.getBoolean("routeOnly"))
+        assertEquals("[\"tls\"]", sniffing.getJSONArray("destOverride").toString())
+    }
+
+    @Test
+    fun importedDnsUsesTheAppOwnedDnsOutboundAndRoutesResolversThroughProxy() {
+        val parsed = SubscriptionParser.parse("""
+            {"dns":{"servers":["192.0.2.2"],"disableFallbackIfMatch":true},
+             "outbounds":[{"protocol":"vless",
+               "settings":{"vnext":[{"address":"example.org","port":443,
+                 "users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},
+               "streamSettings":{"security":"tls"}}]}
+        """.trimIndent()).single()
+        val native = JSONObject(XrayConfig.create(parsed))
+        val dns = native.getJSONObject("dns")
+        assertEquals("192.0.2.2", dns.getJSONArray("servers").getJSONObject(0).getString("address"))
+        assertTrue(dns.getBoolean("disableFallbackIfMatch"))
+        val routes = native.getJSONObject("routing").getJSONArray("rules")
+        assertEquals(dns.getString("tag"), routes.getJSONObject(0).getJSONArray("inboundTag").getString(0))
+        assertEquals("proxy", routes.getJSONObject(0).getString("outboundTag"))
+        assertEquals(native.getJSONArray("outbounds").getJSONObject(1).getString("tag"),
+            routes.getJSONObject(1).getString("outboundTag"))
+    }
+
+    @Test
+    fun mkcpMergesOverridesAndOmitsTcpOnlyOptions() {
+        val node = profile.copy(transport = VlessTransport.MKCP, flow = "", security = "none",
+            mkcp = MkcpSettings(mtu = 1200, tti = 30))
+        val config = JSONObject(XrayConfig.create(node, CoreTrafficOptions(tcpKeepAliveIdle = 30),
+            advanced = XrayAdvancedOptions(mkcp = MkcpSettings(tti = 20, uplinkCapacity = 0))))
+        val stream = config.proxy().getJSONObject("streamSettings")
+        val kcp = stream.getJSONObject("kcpSettings")
+        assertEquals("mkcp", stream.getString("network"))
+        assertEquals(1200, kcp.getInt("mtu"))
+        assertEquals(20, kcp.getInt("tti"))
+        assertEquals(0, kcp.getInt("uplinkCapacity"))
+        assertFalse(stream.has("sockopt"))
+        assertFalse(stream.has("tlsSettings"))
+    }
+
+    @Test
+    fun xhttpSettingsCarryImportedAndOverrideValuesOnlyOnThePrimaryHop() {
+        val node = profile.copy(transport = VlessTransport.XHTTP, xhttpMode = "packet-up",
+            xhttpSettings = XhttpSettings(xPaddingBytes = "100-200", noSseHeader = true))
+        val config = JSONObject(XrayConfig.create(node, advanced = XrayAdvancedOptions(
+            xhttp = XhttpSettings(scMaxEachPostBytes = "5000"),
+        )))
+        val settings = config.proxy().getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        assertEquals("packet-up", settings.getString("mode"))
+        assertEquals("100-200", settings.getString("xPaddingBytes"))
+        assertEquals("5000", settings.getString("scMaxEachPostBytes"))
+        assertTrue(settings.getBoolean("noSSEHeader"))
+    }
+
+    @Test
+    fun webSocketEarlyDataIsAppliedWithoutChangingTheStoredPath() {
+        val ws = profile.copy(transport = VlessTransport.WEBSOCKET, transportPath = "/socket")
+        val config = JSONObject(XrayConfig.create(ws, advanced = XrayAdvancedOptions(httpUpgradeEarlyData = 1024)))
+        assertEquals("/socket?ed=1024",
+            config.proxy().getJSONObject("streamSettings").getJSONObject("wsSettings").getString("path"))
+        assertEquals("/socket", ws.transportPath)
+    }
+
+    @Test
+    fun httpUpgradeOverridesDoNotChangeTheTlsServerName() {
+        val node = profile.copy(transport = VlessTransport.HTTP_UPGRADE, security = "tls",
+            transportHost = "front.example", transportPath = "/edge")
+        val options = XrayAdvancedOptions(httpUpgradeHost = "ALT.example:443", httpUpgradePath = "/new")
+        val stream = JSONObject(XrayConfig.create(node, advanced = options)).proxy().getJSONObject("streamSettings")
+        assertEquals("httpupgrade", stream.getString("network"))
+        assertEquals("alt.example:443", stream.getJSONObject("httpupgradeSettings").getString("host"))
+        assertEquals("/new", stream.getJSONObject("httpupgradeSettings").getString("path"))
+        assertEquals(node.serverName, stream.getJSONObject("tlsSettings").getString("serverName"))
+    }
+
+    @Test
+    fun webSocketHeartbeatUsesTheProfileUnlessOverridden() {
+        val ws = profile.copy(transport = VlessTransport.WEBSOCKET, transportPath = "/socket", webSocketHeartbeatSeconds = 30)
+        fun settings(override: Int?) =
+            JSONObject(XrayConfig.create(ws, advanced = XrayAdvancedOptions(webSocketHeartbeatOverride = override)))
+                .proxy().getJSONObject("streamSettings").getJSONObject("wsSettings")
+        assertEquals(30, settings(null).getInt("heartbeatPeriod"))
+        assertEquals(60, settings(60).getInt("heartbeatPeriod"))
+        assertFalse(settings(0).has("heartbeatPeriod"))
+    }
+
+    @Test
+    fun advancedControlsChangeOnlyTheirTargetSections() {
+        val imported = GrpcSettings(serviceName = "provider-service")
+        val custom = GrpcSettings(serviceName = "custom", authority = "Front.Example:443", multiMode = true)
+        val options = XrayAdvancedOptions(
+            policy = XrayConnectionPolicy(6, 240, 4, 8, 64),
+            grpcOverride = true,
+            grpc = custom,
+            sniffHttp = false,
+            sniffTls = true,
+            sniffQuic = false,
+        )
+        val grpcProfile = profile.copy(transport = VlessTransport.GRPC, grpc = imported)
+        val config = JSONObject(XrayConfig.create(grpcProfile, CoreTrafficOptions(sniffing = true), advanced = options))
+        val level = config.getJSONObject("policy").getJSONObject("levels").getJSONObject("0")
+        assertEquals(6, level.getInt("handshake"))
+        assertEquals(240, level.getInt("connIdle"))
+        assertEquals(4, level.getInt("uplinkOnly"))
+        assertEquals(8, level.getInt("downlinkOnly"))
+        assertEquals(64, level.getInt("bufferSize"))
+        assertEquals("""["tls"]""", config.tun().getJSONObject("sniffing").getJSONArray("destOverride").toString())
+        val native = config.proxy().getJSONObject("streamSettings").getJSONObject("grpcSettings")
+        assertEquals("custom", native.getString("serviceName"))
+        assertEquals("front.example:443", native.getString("authority"))
+        assertTrue(native.getBoolean("multiMode"))
+
+        val disabled = options.copy(grpcOverride = false, sniffTls = false)
+        val second = JSONObject(XrayConfig.create(grpcProfile, CoreTrafficOptions(sniffing = true), advanced = disabled))
+        assertFalse(second.tun().has("sniffing"))
+        assertEquals(imported.serviceName,
+            second.proxy().getJSONObject("streamSettings").getJSONObject("grpcSettings").getString("serviceName"))
+        val tcp = JSONObject(XrayConfig.create(profile, advanced = options))
+        assertFalse(tcp.proxy().getJSONObject("streamSettings").has("grpcSettings"))
+    }
+
+    @Test
+    fun grpcTransportPreservesThePinnedCoreSettings() {
+        val grpc = GrpcSettings("demo", "front.example:443", true, 60, 15, true, 65536, "Demo Agent")
+        val stream = JSONObject(XrayConfig.create(profile.copy(transport = VlessTransport.GRPC, grpc = grpc)))
+            .proxy().getJSONObject("streamSettings")
+        assertEquals("grpc", stream.getString("network"))
+        val native = stream.getJSONObject("grpcSettings")
+        assertEquals(grpc.serviceName, native.getString("serviceName"))
+        assertEquals(grpc.authority, native.getString("authority"))
+        assertEquals(grpc.multiMode, native.getBoolean("multiMode"))
+        assertEquals(grpc.idleTimeout, native.getInt("idle_timeout"))
+        assertEquals(grpc.healthCheckTimeout, native.getInt("health_check_timeout"))
+        assertEquals(grpc.permitWithoutStream, native.getBoolean("permit_without_stream"))
+        assertEquals(grpc.initialWindowSize, native.getInt("initial_windows_size"))
+        assertEquals(grpc.userAgent, native.getString("user_agent"))
+    }
+
+    @Test
+    fun defaultsDoNotAddCoreOptionsAndPreserveImportedXudp() {
+        val config = JSONObject(XrayConfig.create(profile))
+        assertEquals(1400, config.tun().getJSONObject("settings").getInt("mtu"))
+        assertFalse(config.tun().has("sniffing"))
+        assertFalse(config.proxy().has("mux"))
+        assertFalse(config.proxy().getJSONObject("streamSettings").has("sockopt"))
+        assertFalse(config.proxy().getJSONObject("streamSettings").has("finalmask"))
+        assertFalse(config.has("routing"))
+        assertFalse(config.has("dns"))
+
+        val imported = profile.copy(xudp = true)
+        val mux = JSONObject(XrayConfig.create(imported)).proxy().getJSONObject("mux")
+        assertEquals(-1, mux.getInt("concurrency"))
+        assertEquals(1, mux.getInt("xudpConcurrency"))
+        assertEquals("allow", mux.getString("xudpProxyUDP443"))
+        val vision = imported.copy(flow = "xtls-rprx-vision")
+        assertEquals(
+            "reject",
+            JSONObject(XrayConfig.create(vision)).proxy().getJSONObject("mux").getString("xudpProxyUDP443"),
+        )
+    }
+
+    @Test
+    fun experimentalFlagsReachTheGeneratedConfig() {
+        val options = CoreTrafficOptions(
+            warmTelegramOnConnect = true, warmRefill = true, warmMedia = true,
+            icmpUdp443 = true, udpMux = true, fastDialBudget = true,
+        )
+        val config = JSONObject(XrayConfig.create(profile.copy(flow = "xtls-rprx-vision"), options))
+        val env = config.getJSONObject("env")
+        assertEquals("true", env.getString("hray.warm.refill"))
+        assertEquals("true", env.getString("hray.dial.fast"))
+        assertEquals("true", env.getString("hray.icmp.reject443"))
+        assertTrue(env.getString("hray.settings").contains("udpmux=true"))
+        val mux = config.proxy().getJSONObject("mux")
+        assertEquals(-1, mux.getInt("concurrency"))
+        assertEquals(1, mux.getInt("xudpConcurrency"))
+        assertEquals("reject", mux.getString("xudpProxyUDP443"))
+
+        val tls = JSONObject(XrayConfig.create(profile, options))
+        assertEquals("false", tls.getJSONObject("env").getString("hray.icmp.reject443"))
+    }
+
+    @Test
+    fun advancedSettingsKeepOnlyTheProxyOutbound() {
+        val options = CoreTrafficOptions(
+            sniffing = true, routeOnly = false,
+            muxEnabled = true, muxTcp = 32, muxXudp = 64, udp443 = "skip",
+            fragmentEnabled = true, fragmentPackets = "1-3", fragmentLength = "25", fragmentInterval = "0-5",
+            tcpKeepAliveIdle = 45, tcpKeepAliveInterval = 15,
+        )
+        val config = JSONObject(XrayConfig.create(profile, options, mtu = 1280))
+        val inbound = config.tun()
+        assertEquals(1280, inbound.getJSONObject("settings").getInt("mtu"))
+        val sniffing = inbound.getJSONObject("sniffing")
+        assertTrue(sniffing.getBoolean("enabled"))
+        assertFalse(sniffing.getBoolean("routeOnly"))
+        assertEquals("""["http","tls","quic"]""", sniffing.getJSONArray("destOverride").toString())
+
+        val proxy = config.proxy()
+        assertEquals(1, config.getJSONArray("outbounds").length())
+        assertEquals("vless", proxy.getString("protocol"))
+        val mux = proxy.getJSONObject("mux")
+        assertEquals(32, mux.getInt("concurrency"))
+        assertEquals(64, mux.getInt("xudpConcurrency"))
+        assertEquals("skip", mux.getString("xudpProxyUDP443"))
+        val stream = proxy.getJSONObject("streamSettings")
+        val sockopt = stream.getJSONObject("sockopt")
+        assertEquals(45, sockopt.getInt("tcpKeepAliveIdle"))
+        assertEquals(15, sockopt.getInt("tcpKeepAliveInterval"))
+        assertFalse(sockopt.has("dialerProxy"))
+        val mask = stream.getJSONObject("finalmask").getJSONArray("tcp").getJSONObject(0)
+        assertEquals("fragment", mask.getString("type"))
+        assertEquals("1-3", mask.getJSONObject("settings").getString("packets"))
+        assertEquals("25", mask.getJSONObject("settings").getString("length"))
+        assertEquals("0-5", mask.getJSONObject("settings").getString("delay"))
+    }
+
+    @Test
+    fun visionForcesTcpMuxOffWithoutRemovingXudp() {
+        val config = JSONObject(
+            XrayConfig.create(profile.copy(flow = "xtls-rprx-vision"), CoreTrafficOptions(muxEnabled = true)),
+        )
+        val mux = config.proxy().getJSONObject("mux")
+        assertEquals(-1, mux.getInt("concurrency"))
+        assertEquals(8, mux.getInt("xudpConcurrency"))
+        assertEquals("reject", mux.getString("xudpProxyUDP443"))
+        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(profile, mtu = 1279) }
+    }
+
+    private fun JSONObject.tun() = getJSONArray("inbounds").getJSONObject(0)
+    private fun JSONObject.proxy() = getJSONArray("outbounds").getJSONObject(0)
+
+    private val profile = VlessProfile(
+        id = "id", name = "name", host = "example.com", port = 443,
+        uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", security = "tls", serverName = "example.com",
+        publicKey = "", shortId = "", fingerprint = "", flow = "",
+    )
+}

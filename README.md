@@ -1,0 +1,120 @@
+<div align="center">
+
+<img src="docs/images/home.webp" alt="Hray: подключённый туннель" width="720">
+
+# Hray
+
+**Быстрый нативный VPN-клиент для Android на Xray-core.**
+Одна подписка, типизированные настройки Xray и никакого лишнего шума.
+
+[![Последний релиз](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
+[![Скачивания](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
+[![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#совместимость)
+[![Xray](https://img.shields.io/badge/core-Xray%20v1.260327.1-5c6bc0?style=flat-square)](https://github.com/XTLS/Xray-core)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
+
+[![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
+[![EN](https://img.shields.io/badge/EN-English-2f81f7?style=flat-square)](README.en.md)
+
+[**Скачать APK**](https://github.com/hottabbe/Hray/releases/latest/download/Hray-arm64.apk) ·
+[Все релизы](https://github.com/hottabbe/Hray/releases) ·
+[Совместимость Xray](docs/XRAY_COMPATIBILITY.md) ·
+[English](README.en.md)
+
+</div>
+
+> [!IMPORTANT]
+> Нужен Android 8.0+ и ARM64. Hray использует системный `VpnService`, поэтому при первом подключении Android покажет запрос на создание VPN-профиля. APK из **Releases** подписан релизным ключом Hray: тестовые сборки с отладочной подписью устанавливаются только после удаления.
+
+Hray импортирует подписку или отдельный узел одной строкой: `vless://`, `https://`, JSON Xray, YAML, ссылки `happ://add/` и `v2raytun://import/`. Формат определяется по содержимому, а не по расширению. Внутри — родной Xray-core с патчами Hray: прогрев Telegram-соединений, точные метрики потоков, ленивый dial и аккуратный ICMP для UDP/443.
+
+## Возможности
+
+- **Xray без упрощений.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, фрагментация TLS и DNS настраиваются типизированными контролами — без редактора сырого JSON.
+- **Подписки и узлы.** Автообновление, срок и остаток трафика, HWID, поиск, избранное, QR-код, сортировка по задержке внутри разделов.
+- **Правила маршрутизации.** IP и домены, режимы «прокси / напрямую / блок», готовые списки РФ-доменов, рекламы, ВК, Яндекса, Госуслуг и банков.
+- **Приложения.** Режимы «только эти / кроме этих», поиск, отдельный сервер и параметры TCP для каждого приложения.
+- **Живой статус.** Уведомление с текущим узлом, пингом и скоростью; пинг и обновление подписки работают, не разрывая туннель.
+- **Приватность.** Нет аналитики и рекламы. Для JSON-подписок экран деталей скрыт, чтобы не показывать адрес сервера. Логи Xray и экспорт диагностики включаются только вручную.
+
+<table>
+<tr>
+<td width="33%" valign="top"><img src="docs/images/settings.webp" alt="Настройки Hray"></td>
+<td width="33%" valign="top"><img src="docs/images/traffic.webp" alt="Настройки трафика"></td>
+<td width="33%" valign="top"><img src="docs/images/rules.webp" alt="Правила IP и доменов"></td>
+</tr>
+<tr>
+<td align="center"><sub>Настройки и пинг</sub></td>
+<td align="center"><sub>Профили сети и Xray</sub></td>
+<td align="center"><sub>Правила и белые списки</sub></td>
+</tr>
+</table>
+
+## Быстрый старт
+
+1. Скачайте [последний APK](https://github.com/hottabbe/Hray/releases/latest/download/Hray-arm64.apk) и установите его.
+2. Нажмите **+** и вставьте ссылку подписки, `vless://`-ссылку, JSON или YAML — либо отсканируйте QR.
+3. Выберите сервер и нажмите кнопку питания. Разрешите Android создать VPN-подключение.
+4. При необходимости откройте **Настройки → Настройки трафика**: пресеты «Баланс», «Анти-ТСПУ» и «Скорость» меняют только параметры ускорения.
+
+## Сборка
+
+Нужны JDK 21, Android SDK 36 и Gradle wrapper из репозитория.
+
+```bash
+# Debug (ARM64)
+./gradlew :app:assembleDebug -PfieldAbi=arm64-v8a
+
+# Release без подписи (подписывается в CI)
+./gradlew :app:assembleRelease -PfieldAbi=arm64-v8a
+
+# Unit-тесты
+./gradlew :app:testDebugUnitTest --offline
+```
+
+Release-сборка читает ключ из переменных окружения `HRAY_KEYSTORE`,
+`HRAY_KEYSTORE_PASSWORD`, `HRAY_KEY_ALIAS`, `HRAY_KEY_PASSWORD`. Без них APK
+собирается неподписанным.
+
+## Ядро и происхождение
+
+Hray — самостоятельное приложение, а не форк Xray-core. Ядро собрано из
+[XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
+(коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
+[XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
+`v1.260327.1-0.20261109052709-676eaf66f8f0` и патчем
+[`native/hray-core.patch`](native/hray-core.patch).
+
+Патч добавляет пул прогретых транспортов для Telegram, агрегированные метрики
+потоков, ленивый TCP-dial, раннее отсечение Vision UDP/443, опциональный
+ICMP port-unreachable и настраиваемый бюджет dial. Подробности сборки и
+контрольные суммы AAR — в [`native/README.md`](native/README.md).
+
+Сторонние компоненты и лицензии перечислены в
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+## Релизы
+
+Каждый тег `v*` запускает GitHub Actions: проверяет, что тег совпадает с
+`versionName`, собирает minified ARM64 APK, подписывает его релизным ключом и
+публикует GitHub Release с артефактом `Hray-arm64.apk`. Теги с суффиксом
+(например, `v0.9.8-ui-test`) помечаются как pre-release.
+
+```bash
+git tag v0.9.8-ui-test
+git push origin v0.9.8-ui-test
+```
+
+## Совместимость
+
+- Android 8.0 (API 26) и новее, только `arm64-v8a`.
+- Все настройки Xray, применимые к Android-клиенту, доступны в интерфейсе;
+  полный список покрытия — в [`docs/XRAY_COMPATIBILITY.md`](docs/XRAY_COMPATIBILITY.md).
+- Hray не заменяет системный VPN и не работает без разрешения `VpnService`.
+- Расход батареи зависит от ядра, транспорта и включённых проверок пинга.
+
+## Лицензия
+
+Hray распространяется по лицензии [GNU GPL v3](LICENSE). Xray-core
+распространяется по MPL-2.0, libXray — по MIT; тексты лицензий находятся в
+[`native/`](native/).

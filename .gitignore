@@ -1,0 +1,21 @@
+.gradle/
+.idea/
+.kotlin/
+**/build/
+local.properties
+*.iml
+**/.dart_tool/
+.flutter-plugins-dependencies
+
+# Legacy Flutter prototype (not part of the native app)
+flutter_ui/
+# Local build outputs and signing material
+Hray-artifacts/
+*.jks
+*.keystore
+release-keystore/
+# Internal working notes
+docs/PLAN.md
+docs/FIELD_TEST.md
+docs/FLUTTER_UI.md
+docs/UI_TASKS_ROUND2.md
