@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.graphics.drawable.toBitmap
 import dev.xrayvpn.R
+import dev.xrayvpn.vpn.AppListTransfer
 import dev.xrayvpn.vpn.AppRouting
 import dev.xrayvpn.vpn.AppRoutingMode
 import dev.xrayvpn.vpn.AppRoutingSettings
@@ -97,14 +98,17 @@ internal fun UnifiedAppHubScreen(
     val context = LocalContext.current.applicationContext
     val supported = Build.VERSION.SDK_INT >= 30
     var showAllApps by rememberSaveable { mutableStateOf(false) }
-    val installed by produceState<List<RoutingApp>?>(null, context, showAllApps) {
-        value = withContext(Dispatchers.IO) { AppRouting.launchableApps(context, includeAll = showAllApps) }
+    val catalog by produceState<Pair<List<RoutingApp>, Set<String>>?>(null, context) {
+        value = withContext(Dispatchers.IO) {
+            AppRouting.installedApps(context) to AppRouting.launchablePackages(context)
+        }
     }
     var draftRouting by remember(routing) { mutableStateOf(routing) }
     var draftTuning by remember(tuning) { mutableStateOf(tuning) }
     var query by rememberSaveable { mutableStateOf("") }
     var selectedOnTop by rememberSaveable { mutableStateOf(false) }
     var flagsTarget by remember { mutableStateOf<FlagsTarget?>(null) }
+    var exportOpen by rememberSaveable { mutableStateOf(false) }
 
     fun updateRouting(next: AppRoutingSettings) {
         if (next == draftRouting) return
@@ -118,19 +122,32 @@ internal fun UnifiedAppHubScreen(
         onTuningChange(next)
     }
 
-    val rows = remember(installed, draftRouting, draftTuning, query, selectedOnTop) {
-        val loaded = installed
+    val importControl = rememberListImport(
+        parse = { text ->
+            AppListTransfer.parse(text).also { require((it.packages - context.packageName).isNotEmpty()) }
+        },
+        apply = { imported ->
+            val (nextRouting, nextTuning) = imported.applyTo(draftRouting, draftTuning, context.packageName)
+            updateRouting(nextRouting)
+            updateTuning(nextTuning)
+            "Импортировано пакетов: ${(imported.packages - context.packageName).size}."
+        },
+    )
+
+    val rows = remember(catalog, showAllApps, draftRouting, draftTuning, query, selectedOnTop) {
+        val loaded = catalog
         if (loaded == null) {
             null
         } else {
-            val known = loaded.mapTo(HashSet()) { it.packageName }
+            val (installed, launchable) = loaded
+            val known = installed.mapTo(HashSet()) { it.packageName }
+            val managed = AppListTransfer.packagesForExport(draftRouting, draftTuning)
             val needle = query.trim()
-            val unavailable = (draftRouting.packages + draftTuning.withoutMux + draftTuning.keepAlive +
-                draftTuning.servers.keys + draftTuning.fragmentation.keys)
-                .filterNot { it in known }
-                .sorted()
-                .map { RoutingApp(it, it) }
-            val entries = (loaded + unavailable).mapNotNull { app ->
+            val visibleApps = if (showAllApps) installed else installed.filter {
+                it.packageName in launchable || it.packageName in managed
+            }
+            val unavailable = (managed - known).sorted().map { RoutingApp(it, it) }
+            val entries = (visibleApps + unavailable).mapNotNull { app ->
                 val selected = app.packageName in draftRouting.packages
                 val visible = needle.isEmpty() ||
                     app.label.contains(needle, ignoreCase = true) ||
@@ -243,6 +260,9 @@ internal fun UnifiedAppHubScreen(
                 )
             }
         }
+        item("app-hub-transfer") {
+            ListTransferActions(importControl) { exportOpen = true }
+        }
         val loadedRows = rows
         if (loadedRows == null) {
             item("app-hub-loading") {
@@ -265,8 +285,8 @@ internal fun UnifiedAppHubScreen(
             items(loadedRows, key = { it.app.packageName }) { entry ->
                 AppHubRow(
                     entry = entry,
-                    selectable = selectable,
-                    highlight = selectable && entry.selected,
+                    selectable = selectable && entry.available,
+                    highlight = selectable && entry.available && entry.selected,
                     onSelectedChange = { selected ->
                         val packages = if (selected) {
                             draftRouting.packages + entry.app.packageName
@@ -285,6 +305,10 @@ internal fun UnifiedAppHubScreen(
                 onOpenTrafficSettings = onOpenTrafficSettings,
             )
         }
+    }
+
+    if (exportOpen) {
+        AppListExportSheet(draftRouting, draftTuning) { exportOpen = false }
     }
 
     val target = flagsTarget
@@ -495,11 +519,13 @@ private fun AppHubRow(
                     entry.app.label,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.SemiBold,
+                    color = if (entry.available) MaterialTheme.colorScheme.onSurface
+                    else MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 val secondary = when {
-                    !entry.available -> "Нет в списке доступных приложений"
+                    !entry.available -> "Не установлено"
                     entry.hasFlags -> "Особые флаги TCP"
                     else -> entry.app.packageName
                 }
@@ -511,7 +537,7 @@ private fun AppHubRow(
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            AppFlagsButton(hasFlags = entry.hasFlags, onClick = onEditFlags)
+            if (entry.available) AppFlagsButton(hasFlags = entry.hasFlags, onClick = onEditFlags)
             GlassToggle(
                 checked = entry.selected,
                 onCheckedChange = onSelectedChange,

@@ -58,6 +58,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.xrayvpn.HomeModel
+import dev.xrayvpn.profiles.DomainRuleTransfer
 import dev.xrayvpn.profiles.UserRouteAction
 import dev.xrayvpn.profiles.UserRouteKind
 import dev.xrayvpn.profiles.UserRouteRule
@@ -160,6 +161,14 @@ internal fun UserRulesScreen(model: HomeModel) {
     var notice by remember { mutableStateOf<String?>(null) }
     var dialogOpen by rememberSaveable { mutableStateOf(false) }
     var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var exportOpen by rememberSaveable { mutableStateOf(false) }
+    val importControl = rememberListImport(
+        parse = DomainRuleTransfer::parse,
+        apply = { rules ->
+            model.saveUserRules(DomainRuleTransfer.merge(model.userRules, rules))
+            "Импортировано правил: ${rules.size}."
+        },
+    )
     val editing = editingId?.let { id -> model.userRules.firstOrNull { it.id == id } }
     val candidate = remember(quick) { quickRule(quick) }
     val duplicate = candidate != null && model.userRules.any {
@@ -402,6 +411,9 @@ internal fun UserRulesScreen(model: HomeModel) {
                 )
             }
         }
+        item("domain-transfer") {
+            ListTransferActions(importControl) { exportOpen = true }
+        }
 
         if (model.userRules.isEmpty()) {
             item("empty") {
@@ -429,6 +441,21 @@ internal fun UserRulesScreen(model: HomeModel) {
         RuleDialog(model = model, initial = editing) {
             dialogOpen = false
             editingId = null
+        }
+    }
+    if (exportOpen) {
+        val domains = model.userRules.filter(DomainRuleTransfer::supports)
+        ListExportSheet(
+            title = "Экспорт доменов",
+            document = domains.takeIf { it.isNotEmpty() }?.let {
+                ExportDocument("Hray-domains.json", "application/json") { DomainRuleTransfer.export(it) }
+            },
+            onDismiss = { exportOpen = false },
+        ) {
+            TransferStatus(
+                if (domains.isEmpty()) "Нет доменных правил для экспорта."
+                else "JSON включает домены, готовые списки и их действия. Правила для IP-адресов не включаются.",
+            )
         }
     }
 }

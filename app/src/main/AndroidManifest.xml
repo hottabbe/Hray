@@ -88,6 +88,15 @@
                 <data android:scheme="vless" />
             </intent-filter>
         </activity>
+        <provider
+            android:name=".storage.ExportFileProvider"
+            android:authorities="${applicationId}.exports"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/export_file_paths" />
+        </provider>
         <service
             android:name=".vpn.TunnelService"
             android:exported="false"

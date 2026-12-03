@@ -1500,7 +1500,7 @@ private fun SheetAction(
 }
 
 @Composable
-private fun SheetButton(
+internal fun SheetButton(
     label: String,
     enabled: Boolean,
     accent: Boolean = false,
@@ -1540,12 +1540,12 @@ private fun SheetButton(
 }
 
 @Composable
-private fun sheetScrim(): Color =
+internal fun sheetScrim(): Color =
     if (MaterialTheme.colorScheme.surface.luminance() < 0.5f) Color(0xAD000000)
     else Color(0x6B0F172A)
 
 @Composable
-private fun SheetHandle() {
+internal fun SheetHandle() {
     Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
         Box(
             Modifier
