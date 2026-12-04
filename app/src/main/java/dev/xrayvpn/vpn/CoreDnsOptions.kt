@@ -25,7 +25,11 @@ internal enum class DnsQueryStrategy(val wireName: String, val label: String) {
     Ipv4("UseIPv4", "Только записи A"),
 }
 
-/** Adds A/AAAA interception to the app-owned config. Other record types get an empty response. */
+/**
+ * Adds A/AAAA interception to the app-owned config. Other record types get an empty response.
+ * The upstream uses DNS-over-TCP: providers commonly drop UDP/53 through a proxy, while
+ * TCP resolves reliably. The connection runs inside the tunnel but is not encrypted by DNS itself.
+ */
 internal fun CoreDnsOptions.applyTo(
     config: JSONObject, vpnDns: String, imported: SubscriptionDns? = null, bootstrapHosts: List<String> = emptyList(),
 ) {
@@ -43,7 +47,7 @@ internal fun CoreDnsOptions.applyTo(
         .put("tag", CORE_DNS_UPSTREAM_TAG)
         .put("queryStrategy", queryStrategy.wireName)
         .put("disableFallback", true)
-        .put("servers", JSONArray().put(JSONObject().put("address", upstream).put("port", port)))
+        .put("servers", JSONArray().put(JSONObject().put("address", "tcp://$upstream:$port")))
         .apply {
             if (!cache) put("disableCache", true)
             if (cache && serveStale) {

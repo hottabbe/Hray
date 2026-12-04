@@ -101,7 +101,7 @@ internal object XrayConfig {
             "inbounds" to array(inbound),
             "outbounds" to outbounds,
         ).also { config ->
-            dns.applyTo(config, vpnDns, plan?.dns, bootstrapHosts)
+            dns.applyTo(config, vpnDns, plan?.dns?.takeIf { !dns.enabled }, bootstrapHosts)
             val userNeedsIp = userRules.any { it.kind == UserRouteKind.IP }
             if (userRules.isNotEmpty() || plan != null && (plan.routes.isNotEmpty() || plan.balancers.isNotEmpty() ||
                     plan.domainStrategy != RoutingDomainStrategy.AsIs)) {
@@ -269,6 +269,11 @@ internal object XrayConfig {
         if (profile.transport != VlessTransport.MKCP) {
             if (options.tcpKeepAliveIdle != 0) sockopt.put("tcpKeepAliveIdle", options.tcpKeepAliveIdle)
             if (options.tcpKeepAliveInterval != 0) sockopt.put("tcpKeepAliveInterval", options.tcpKeepAliveInterval)
+        }
+        // Kernel aborts an outer TCP socket whose transmitted data stays
+        // unacknowledged for this long. Milliseconds, physical sockets only.
+        if (options.tcpUserTimeoutMs > 0 && dialer == null && profile.transport != VlessTransport.MKCP) {
+            sockopt.put("tcpUserTimeout", options.tcpUserTimeoutMs)
         }
         // Apply only on the physical RAW socket and never combine with fragmentation.
         if (options.fastTcpHandshake && profile.transport == VlessTransport.TCP &&

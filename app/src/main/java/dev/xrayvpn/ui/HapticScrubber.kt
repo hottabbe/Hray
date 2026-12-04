@@ -113,12 +113,14 @@ internal fun HapticScrubber(
         ) {
             Text(
                 label,
-                Modifier.clearAndSetSemantics { },
+                Modifier.weight(1f).clearAndSetSemantics { },
                 style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
             )
             Text(
                 formatValue(ticks[index]),
                 Modifier
+                    .padding(start = 8.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(enabled = enabled, role = Role.Button) {
                         manualText = ticks[index].toString()
@@ -129,6 +131,8 @@ internal fun HapticScrubber(
                 color = colors.primary,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                softWrap = false,
             )
         }
         BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {

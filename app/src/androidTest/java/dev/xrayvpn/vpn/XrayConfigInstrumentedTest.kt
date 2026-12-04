@@ -322,6 +322,17 @@ class XrayConfigInstrumentedTest {
         assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(profile, mtu = 1279) }
     }
 
+    @Test
+    fun kernelTcpUserTimeoutIsEmittedOnlyWhenEnabled() {
+        val tuned = JSONObject(XrayConfig.create(profile, CoreTrafficOptions(tcpUserTimeoutMs = 8_000)))
+        assertEquals(8_000, tuned.proxy().getJSONObject("streamSettings").getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        val plain = JSONObject(XrayConfig.create(profile))
+        assertFalse(plain.proxy().getJSONObject("streamSettings").optJSONObject("sockopt")?.has("tcpUserTimeout") == true)
+        assertThrows(IllegalArgumentException::class.java) {
+            CoreTrafficOptions(tcpUserTimeoutMs = 600_001).validate()
+        }
+    }
+
     private fun JSONObject.tun() = getJSONArray("inbounds").getJSONObject(0)
     private fun JSONObject.proxy() = getJSONArray("outbounds").getJSONObject(0)
 

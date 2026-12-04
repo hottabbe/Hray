@@ -15,7 +15,7 @@ import dev.xrayvpn.vpn.XrayConnectionPolicy
 internal data class TrafficSettings(
     val vpn: VpnInterfaceOptions = VpnInterfaceOptions(),
     val core: CoreTrafficOptions = CoreTrafficOptions(),
-    val dns: CoreDnsOptions = CoreDnsOptions(),
+    val dns: CoreDnsOptions = CoreDnsOptions(enabled = true),
     val advanced: XrayAdvancedOptions = XrayAdvancedOptions(),
 )
 
@@ -59,6 +59,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
                     fastDialBudget = prefs.getBoolean("fastDialBudget", false),
                     tcpKeepAliveIdle = prefs.getInt("keepAliveIdle", core.tcpKeepAliveIdle),
                     tcpKeepAliveInterval = prefs.getInt("keepAliveInterval", core.tcpKeepAliveInterval),
+                    tcpUserTimeoutMs = prefs.getInt("tcpUserTimeoutMs", core.tcpUserTimeoutMs),
                 ).also { it.validate() },
                 dns.copy(
                     enabled = prefs.getBoolean("coreDns", dns.enabled),
@@ -168,6 +169,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("fastDialBudget", core.fastDialBudget)
             .putInt("keepAliveIdle", core.tcpKeepAliveIdle)
             .putInt("keepAliveInterval", core.tcpKeepAliveInterval)
+            .putInt("tcpUserTimeoutMs", core.tcpUserTimeoutMs)
             .putBoolean("coreDns", dns.enabled)
             .putString("dnsUpstream", dns.upstream)
             .putInt("dnsUpstreamPort", dns.port)

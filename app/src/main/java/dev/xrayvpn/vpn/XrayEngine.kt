@@ -18,12 +18,14 @@ import java.util.concurrent.atomic.AtomicReference
 internal class XrayEngine(
     private val service: VpnService,
     private val tun: ParcelFileDescriptor,
-    private val bootstrapDns: String,
+    bootstrapDns: String,
     policies: List<AppTcpPolicy>,
 ) : VpnCoreEngine {
     private val appOwners = policies.associate { it.uid to it.packageName }
     private var rawLogging = false
     private var traceLogging = false
+    @Volatile
+    private var bootstrapDns = bootstrapDns
 
     override fun initialize(capture: JournalCapture?) {
         stop(capture) // Recover any unfinished cleanup from a previous service before starting.
@@ -118,6 +120,22 @@ internal class XrayEngine(
             activeAppOwners.set(emptyMap())
             activeService.set(null)
         }
+    }
+
+    /**
+     * Swaps the process-wide Go resolver without restarting the core. The wiring
+     * stays protected; only the upstream server changes after a handoff.
+     */
+    override fun updateBootstrapDns(server: String) {
+        if (server == bootstrapDns && nativeMayBeRunning) {
+            // The resolver already points at this endpoint; re-installing it would
+            // only race in-flight lookups.
+            return
+        }
+        if (nativeMayBeRunning) {
+            TraceLogger.measure(TraceLayer.IPC_JNI, "bootstrap_dns_refresh") { LibXray.setDNS(protector, server) }
+        }
+        bootstrapDns = server
     }
 
     override fun close() {

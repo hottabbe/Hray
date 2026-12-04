@@ -67,7 +67,6 @@ jobs:
           version=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' app/build.gradle.kts)
           apk="app/build/field-arm64-v8a/outputs/apk/release/app-release.apk"
           cp "$apk" "Hray-arm64.apk"
-          cp "$apk" "Hray-${version}-arm64.apk"
           "$ANDROID_HOME/build-tools/36.0.0/zipalign" -c 4 Hray-arm64.apk
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs Hray-arm64.apk
 
@@ -78,11 +77,11 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" \
-              Hray-arm64.apk "Hray-${version}-arm64.apk" \
+              Hray-arm64.apk \
               --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$GITHUB_REF_NAME" \
-              Hray-arm64.apk "Hray-${version}-arm64.apk" \
+              Hray-arm64.apk \
               --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
               --title "Hray ${version}" --generate-notes
           fi

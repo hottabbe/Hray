@@ -74,6 +74,7 @@ import dev.xrayvpn.vpn.CoreConfig
 import dev.xrayvpn.vpn.CoreConfigInput
 import dev.xrayvpn.vpn.XrayConfigTranslator
 import dev.xrayvpn.vpn.measure
+import dev.xrayvpn.update.UpdateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -92,6 +93,7 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val model: HomeModel by viewModels()
+    private var openUpdates by mutableStateOf(false)
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         TraceLogger.event(TraceLayer.APP, "vpn_consent_result", "granted=${result.resultCode == RESULT_OK}")
         val pending = model.pendingRequest
@@ -109,6 +111,14 @@ class MainActivity : ComponentActivity() {
         ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         if (intent?.getBooleanExtra(StatusNotification.EXTRA_CONNECT, false) == true) {
             if (savedInstanceState == null) model.connectRequest = true
+            setIntent(Intent())
+        }
+        if (intent?.getBooleanExtra(UpdateManager.EXTRA_INSTALL_UPDATE, false) == true) {
+            if (savedInstanceState == null) installDownloadedUpdate()
+            setIntent(Intent())
+        }
+        if (intent?.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATES, false) == true) {
+            if (savedInstanceState == null) openUpdates = true
             setIntent(Intent())
         }
         if (intent?.action == Intent.ACTION_VIEW) {
@@ -132,17 +142,25 @@ class MainActivity : ComponentActivity() {
                         TunnelService.stop(this)
                     }
                 },
+                openUpdates = openUpdates,
+                onOpenUpdatesHandled = { openUpdates = false },
             )
         }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(StatusNotification.EXTRA_CONNECT, false)) {
-            model.connectRequest = true
-        } else {
-            receiveImport(intent)
+        when {
+            intent.getBooleanExtra(UpdateManager.EXTRA_INSTALL_UPDATE, false) -> installDownloadedUpdate()
+            intent.getBooleanExtra(UpdateManager.EXTRA_OPEN_UPDATES, false) -> openUpdates = true
+            intent.getBooleanExtra(StatusNotification.EXTRA_CONNECT, false) -> model.connectRequest = true
+            else -> receiveImport(intent)
         }
+    }
+
+    private fun installDownloadedUpdate() {
+        val file = UpdateManager.downloadedUpdate(this)?.file ?: return
+        UpdateManager.installDownloaded(this, file)
     }
 
     override fun onStart() {

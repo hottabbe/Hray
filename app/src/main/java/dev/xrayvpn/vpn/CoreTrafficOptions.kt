@@ -16,6 +16,7 @@ internal data class CoreTrafficOptions(
     val fragmentInterval: String = "0-0",
     val tcpKeepAliveIdle: Int = 0,
     val tcpKeepAliveInterval: Int = 0,
+    val tcpUserTimeoutMs: Int = 0,
     val fragmentMaxSplit: String = "128",
     val fastTcpHandshake: Boolean = false,
     val warmTelegramOnConnect: Boolean = false,
@@ -41,6 +42,7 @@ internal data class CoreTrafficOptions(
         require(tcpKeepAliveIdle * tcpKeepAliveInterval >= 0) {
             "TCP keepalive cannot be disabled and overridden at the same time"
         }
+        require(tcpUserTimeoutMs in 0..600_000) { "TCP user timeout must be between 0 and 600000 ms" }
     }
 
     internal fun validateFor(profile: VlessProfile) {

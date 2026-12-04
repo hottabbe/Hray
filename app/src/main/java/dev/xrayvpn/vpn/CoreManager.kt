@@ -12,6 +12,9 @@ internal interface VpnCoreEngine : AutoCloseable {
     fun initialize(capture: JournalCapture?)
     fun start(config: CoreConfig, capture: JournalCapture?)
     fun stop(capture: JournalCapture?)
+
+    /** Replaces the protected bootstrap resolver while the core keeps running. */
+    fun updateBootstrapDns(server: String) = Unit
 }
 
 internal enum class SwitchResult { Committed, RolledBack, Blocked, Cancelled }
@@ -29,6 +32,8 @@ internal class CoreManager(private val engine: VpnCoreEngine) : AutoCloseable {
 
     fun switchTo(config: CoreConfig, isClosing: () -> Boolean, span: JournalSpan?): SwitchResult =
         TraceLogger.measure(TraceLayer.ADAPTER, "core_switch") { switchCore(config, isClosing, span) }
+
+    fun updateBootstrapDns(server: String) = engine.updateBootstrapDns(server)
 
     private fun switchCore(config: CoreConfig, isClosing: () -> Boolean, span: JournalSpan?): SwitchResult {
         if (isClosing()) return SwitchResult.Cancelled

@@ -533,6 +533,9 @@ internal fun TrafficSettingsScreen(
             }
             item("global-vpn") {
                 TrafficCard("VPN-интерфейс") {
+                    TrafficCaption(
+                        "Размер пакета внутри туннеля в байтах. Меньше — устойчивее на плохой сети, больше — меньше накладных расходов.",
+                    )
                     HapticScrubber(
                         label = "MTU",
                         value = vpn.mtu,
@@ -540,6 +543,9 @@ internal fun TrafficSettingsScreen(
                         defaultValue = defaultMtu,
                         onValueChange = { mtu -> update { draft.copy(vpn = vpn.copy(mtu = mtu)) } },
                         manualRange = 1280..9000,
+                    )
+                    TrafficCaption(
+                        "По умолчанию $defaultMtu. Значения выше 1500 требуют поддержки на всём пути; при проблемах верни $defaultMtu.",
                     )
                     TrafficValue("IPv4-адрес VPN-интерфейса", vpn.address, "Локальный адрес виртуального интерфейса.") {
                         update { draft.copy(vpn = vpn.copy(address = it)) }
@@ -580,6 +586,29 @@ internal fun TrafficSettingsScreen(
                         formatValue = ::keepAliveLabel,
                         manualRange = KEEPALIVE_RANGE,
                     )
+                    TrafficCaption(
+                        "0 — системное значение. Меньше 60 с быстрее замечает обрыв, но расходует батарею; «−1» выключает keepalive.",
+                    )
+                }
+            }
+            item("global-user-timeout") {
+                TrafficCard(
+                    "TCP-таймаут соединения",
+                    "Через сколько ядро закроет соединение, если отправленные данные не подтверждаются. Двойной тап возвращает значение по умолчанию.",
+                ) {
+                    HapticScrubber(
+                        label = "Ожидание подтверждения TCP",
+                        value = core.tcpUserTimeoutMs,
+                        values = USER_TIMEOUT_TICKS,
+                        defaultValue = 0,
+                        onValueChange = { ms -> update { draft.copy(core = core.copy(tcpUserTimeoutMs = ms)) } },
+                        formatValue = ::userTimeoutLabel,
+                        manualRange = 0..600_000,
+                    )
+                    TrafficCaption(
+                        "0 — системное значение (несколько минут). 8–10 с быстрее освобождают зависшее соединение, " +
+                            "но могут прервать очень медленную передачу.",
+                    )
                 }
             }
         }
@@ -596,16 +625,16 @@ internal fun TrafficSettingsScreen(
                         "VPN DNS", vpn.dns, "IPv4-адрес системного DNS внутри туннеля.",
                     ) { update { draft.copy(vpn = vpn.copy(dns = it)) } }
                     TrafficToggle(
-                        "Встроенный DNS Xray (экспериментально)",
-                        "Обрабатывает A/AAAA на адрес VPN DNS. Другие типы записей могут не работать. Private DNS и DoH приложений не перехватываются.",
+                        "Встроенный DNS Xray",
+                        "Перехватывает A/AAAA к адресу VPN DNS и резолвит их по TCP через VLESS. Другие типы записей и Private DNS приложений не перехватываются.",
                         dns.enabled,
                     ) { update { draft.copy(dns = dns.copy(enabled = it)) } }
                     TrafficDnsPicker(
-                        "Удалённый DNS", dns.upstream, "IPv4-адрес резолвера. Запросы к нему идут по VLESS.",
+                        "Удалённый DNS", dns.upstream, "IPv4-адрес резолвера. Запросы идут по TCP через VLESS.",
                         dns.enabled,
                     ) { update { draft.copy(dns = dns.copy(upstream = it)) } }
                     TrafficValue(
-                        "Порт удалённого DNS", dns.port.toString(), "Порт резолвера; приложения по-прежнему используют порт 53.",
+                        "Порт удалённого DNS", dns.port.toString(), "Порт резолвера для TCP; приложения по-прежнему используют порт 53.",
                         dns.enabled,
                         validate = { it.toIntOrNull()?.let { n -> n in 1..65535 } == true },
                     ) { update { draft.copy(dns = dns.copy(port = it.toInt())) } }
@@ -655,6 +684,7 @@ internal fun TrafficSettingsScreen(
 private val MTU_TICKS = listOf(1280, 1360, 1400, 1450, 1500, 1600, 1700, 1800, 1900, 2000, 2100)
 private val KEEPALIVE_RANGE = -1..32767
 private val KEEPALIVE_TICKS = listOf(-1, 0, 30, 60, 90, 120)
+private val USER_TIMEOUT_TICKS = listOf(0, 3_000, 5_000, 8_000, 10_000, 15_000, 20_000, 30_000, 60_000)
 private val STALE_TTL_TICKS = listOf(0, 30, 60, 120, 300, 600, 1800, 3600, 21_600, 43_200, 86_400)
 
 /**
@@ -679,6 +709,12 @@ private fun keepAliveLabel(value: Int): String = when (value) {
     -1 -> "выключено"
     0 -> "по умолчанию"
     else -> "$value с"
+}
+
+private fun userTimeoutLabel(value: Int): String = when {
+    value == 0 -> "системный"
+    value % 1000 == 0 -> "${value / 1000} с"
+    else -> "$value мс"
 }
 
 private const val SNIFF_HINT = "Для подписок с правилами по доменам Hray оставляет автоопределение включённым."
@@ -715,6 +751,16 @@ private fun XhttpTriState(title: String, value: Boolean?, explanation: String, c
         mapOf("" to "Из профиля", "true" to "Включено", "false" to "Выключено"), enabled = true) {
         change(if (it.isEmpty()) null else it.toBooleanStrict())
     }
+}
+
+@Composable
+private fun TrafficCaption(text: String) {
+    Text(
+        text,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        fontSize = 12.sp,
+        lineHeight = 16.sp,
+    )
 }
 
 @Composable

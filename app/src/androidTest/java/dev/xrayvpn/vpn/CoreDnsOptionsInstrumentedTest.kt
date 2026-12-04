@@ -28,7 +28,7 @@ class CoreDnsOptionsInstrumentedTest {
     @Test fun disabledDoesNotChangeTheConfig() {
         val config = baseConfig()
         val before = config.toString()
-        CoreDnsOptions().applyTo(config, "9.9.9.9")
+        CoreDnsOptions(enabled = false).applyTo(config, "9.9.9.9")
         assertEquals(before, config.toString())
     }
 
@@ -55,8 +55,8 @@ class CoreDnsOptionsInstrumentedTest {
         assertEquals("UseIP", dns.getString("queryStrategy"))
         val servers = dns.getJSONArray("servers")
         assertEquals(1, servers.length())
-        assertEquals("9.9.9.9", servers.getJSONObject(0).getString("address"))
-        assertEquals(5353, servers.getJSONObject(0).getInt("port"))
+        assertEquals("tcp://9.9.9.9:5353", servers.getJSONObject(0).getString("address"))
+        assertFalse(servers.getJSONObject(0).has("port"))
 
         val routing = config.getJSONObject("routing")
         assertEquals("AsIs", routing.getString("domainStrategy"))

@@ -46,7 +46,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.xrayvpn.BuildConfig
 import dev.xrayvpn.HomeModel
+import dev.xrayvpn.update.InstallResult
 import dev.xrayvpn.update.UpdateManager
+import dev.xrayvpn.vpn.TRACE_XRAY_CORE_VERSION
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -69,6 +71,42 @@ internal fun SettingsListScreen(
     var autoUpdates by remember { mutableStateOf(UpdateManager.autoCheckEnabled(context)) }
     var checkingUpdates by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
+    var updateTag by remember { mutableStateOf(UpdateManager.knownUpdateTag(context)) }
+    var downloadedTag by remember { mutableStateOf(UpdateManager.downloadedUpdate(context)?.tag) }
+    var downloading by remember { mutableStateOf(false) }
+    var downloadProgress by remember { mutableStateOf(0) }
+    var downloadError by remember { mutableStateOf<String?>(null) }
+    fun installDownloaded(tag: String) {
+        val file = UpdateManager.downloadedUpdate(context)?.takeIf { it.tag == tag }?.file
+        if (file == null) {
+            downloadedTag = null
+            downloadError = "Файл обновления не найден. Скачайте его заново."
+            return
+        }
+        when (UpdateManager.installDownloaded(context, file)) {
+            InstallResult.PERMISSION_REQUIRED ->
+                downloadError = "Разрешите установку из Hray в системных настройках и нажмите «Обновить» ещё раз."
+            InstallResult.FAILED -> downloadError = "Не удалось открыть системный установщик."
+            InstallResult.STARTED -> downloadError = null
+        }
+    }
+    fun startDownload(tag: String) {
+        if (downloading) return
+        downloading = true
+        downloadProgress = 0
+        downloadError = null
+        scope.launch {
+            try {
+                UpdateManager.download(context, tag) { percent -> downloadProgress = percent }
+                downloadedTag = tag
+                updateMessage = "Версия $tag скачана"
+            } catch (_: Exception) {
+                downloadError = "Не удалось скачать APK. Проверьте сеть и повторите."
+            } finally {
+                downloading = false
+            }
+        }
+    }
     val lastChecked = UpdateManager.lastCheckedAt(context)
     val lastCheckedText = if (lastChecked == 0L) {
         "Автоматическая проверка раз в 12 часов"
@@ -137,8 +175,8 @@ internal fun SettingsListScreen(
         item("updates") {
             SettingsCard("Обновления") {
                 SettingsToggle(
-                    "Проверять автоматически",
-                    "Раз в 12 часов через GitHub Releases",
+                    "Проверять и скачивать автоматически",
+                    "Раз в 12 часов; установка — по кнопке «Обновить»",
                     autoUpdates,
                 ) { enabled ->
                     autoUpdates = enabled
@@ -151,29 +189,56 @@ internal fun SettingsListScreen(
                     onClick = {
                         if (checkingUpdates) return@SettingsLink
                         checkingUpdates = true
+                        downloadError = null
                         scope.launch {
                             val status = UpdateManager.check(context, notify = false)
                             checkingUpdates = false
-                            updateMessage = when {
-                                status.error != null -> status.error
-                                status.updateAvailable -> "Доступна версия ${status.latestTag}"
-                                else -> "Установлена последняя версия"
+                            when {
+                                status.error != null -> updateMessage = status.error
+                                status.updateAvailable && status.latestTag != null -> {
+                                    val tag = status.latestTag
+                                    updateTag = tag
+                                    updateMessage = "Доступна версия $tag"
+                                    if (UpdateManager.downloadedUpdate(context)?.tag == tag) {
+                                        downloadedTag = tag
+                                    } else {
+                                        startDownload(tag)
+                                    }
+                                }
+                                else -> {
+                                    updateTag = null
+                                    downloadedTag = null
+                                    updateMessage = "Установлена последняя версия"
+                                }
                             }
                         }
                     },
                 )
-                SettingsLink(
-                    "Обновление через Obtainium",
-                    if (UpdateManager.obtainiumInstalled(context)) {
-                        "Добавить Hray в Obtainium и обновлять автоматически"
-                    } else {
-                        "Obtainium не установлен · откроется страница релизов"
-                    },
-                    onClick = { UpdateManager.openObtainium(context) },
-                )
+                val tag = updateTag
+                if (tag != null && downloadedTag == tag) {
+                    SettingsLink(
+                        "Обновить",
+                        "Hray $tag · APK загружен, установка по нажатию",
+                        onClick = { installDownloaded(tag) },
+                    )
+                } else if (tag != null) {
+                    SettingsLink(
+                        if (downloading) "Загрузка… $downloadProgress%" else "Скачать обновление",
+                        "Hray $tag · прямая загрузка с GitHub",
+                        onClick = { if (!downloading) startDownload(tag) },
+                    )
+                }
+                downloadError?.let { message ->
+                    Text(
+                        message,
+                        style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
+                        color = MaterialTheme.colorScheme.error,
+                    )
+                }
                 Text(
-                    "Obtainium сам проверяет GitHub и устанавливает новые APK. " +
-                        "Hray дополнительно напомнит, когда выйдет релиз.",
+                    "Hray проверяет GitHub раз в 12 часов и заранее скачивает APK. " +
+                        "Установка начинается только после нажатия «Обновить»; Android один раз спросит " +
+                        "разрешение на установку из этого источника.",
                     style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -181,7 +246,7 @@ internal fun SettingsListScreen(
         }
         item("footer") {
             Text(
-                "Hray v${BuildConfig.VERSION_NAME}",
+                "Xray-core v$TRACE_XRAY_CORE_VERSION",
                 Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.outline,

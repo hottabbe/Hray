@@ -92,6 +92,7 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
+import dev.xrayvpn.BuildConfig
 import dev.xrayvpn.ExternalImport
 import dev.xrayvpn.HomeModel
 import dev.xrayvpn.ProfileGroup
@@ -107,7 +108,6 @@ import dev.xrayvpn.vpn.TraceLayer
 import dev.xrayvpn.vpn.TraceLogger
 import dev.xrayvpn.vpn.TraceMode
 import dev.xrayvpn.vpn.TunnelStatus
-import dev.xrayvpn.vpn.XRAY_CORE_VERSION
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -174,6 +174,8 @@ internal fun VpnScreen(
     choose: (ProfileGroup, VlessProfile) -> Unit,
     disconnect: () -> Unit,
     reconnect: () -> Unit,
+    openUpdates: Boolean = false,
+    onOpenUpdatesHandled: () -> Unit = {},
 ) {
     var settings by rememberSaveable { mutableStateOf(false) }
     var traffic by rememberSaveable { mutableStateOf(false) }
@@ -212,6 +214,19 @@ internal fun VpnScreen(
         rulesPage = false; serverSettings = null
     }
     BackHandler(subpage, closeSubpage)
+    LaunchedEffect(openUpdates) {
+        if (openUpdates) {
+            settings = true
+            traffic = false
+            trafficFromAppHub = false
+            appHub = false
+            journal = false
+            schedule = false
+            rulesPage = false
+            serverSettings = null
+            onOpenUpdatesHandled()
+        }
+    }
     var add by rememberSaveable { mutableStateOf(false) }
     var detail by remember { mutableStateOf<VlessProfile?>(null) }
     var qr by remember { mutableStateOf<VlessProfile?>(null) }
@@ -312,7 +327,7 @@ internal fun VpnScreen(
                     )
                     if (!subpage && settings) {
                         Text(
-                            "Xray Core · $XRAY_CORE_VERSION",
+                            "Hray v${BuildConfig.VERSION_NAME}",
                             Modifier.background(scheme.surfaceContainer, RoundedCornerShape(5.dp))
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             color = scheme.onSurfaceVariant,

@@ -35,7 +35,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
 - **Live status.** Ongoing notification with the current node, ping and speed; ping and subscription refresh work without dropping the tunnel.
-- **Updates.** Obtainium tracks GitHub releases and installs new APKs; Hray also checks for updates every 12 hours and posts a notification.
+- **Updates.** Hray checks GitHub releases every 12 hours, downloads the APK in advance and installs it only when you press “Update”. Android asks once to allow installs from Hray.
 - **Privacy.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only.
 
 <table>
@@ -57,7 +57,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 2. Tap **+** and paste a subscription URL, a `vless://` link, JSON or YAML — or scan a QR code.
 3. Pick a server and tap the power button. Allow Android to create the VPN connection.
 4. Use **Settings → Traffic settings** when needed: the Balanced, Anti-TSPU and Speed presets only change acceleration fields.
-5. For automatic updates install [Obtainium](https://github.com/ImranR98/Obtainium) and add Hray with `obtainium://add/https://github.com/hottabbe/Hray` or through **Settings → Updates**.
+5. When a new version is available, open **Settings → Updates**: the APK is already downloaded, press “Update”. Android asks once to allow installs from this source.
 
 ## Build
 
