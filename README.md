@@ -5,7 +5,6 @@
 # Hray
 
 **Быстрый нативный VPN-клиент для Android на Xray-core.**
-Одна подписка, типизированные настройки Xray и никакого лишнего шума.
 
 [![Последний релиз](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Скачивания](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
