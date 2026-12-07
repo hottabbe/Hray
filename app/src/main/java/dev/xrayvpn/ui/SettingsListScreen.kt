@@ -226,7 +226,8 @@ internal fun SettingsListScreen(
             }
         }
         item("updates") {
-            SettingsCard("Обновления") {                SettingsToggle(
+            SettingsCard("Обновления") {
+                SettingsToggle(
                     "Проверять и скачивать автоматически",
                     "Раз в 12 часов; установка — по кнопке «Обновить»",
                     autoUpdates,
