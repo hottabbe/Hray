@@ -323,6 +323,17 @@ class XrayConfigInstrumentedTest {
     }
 
     @Test
+    fun visionIgnoresFastTcpOpenOnTheOuterSocket() {
+        val vision = JSONObject(
+            XrayConfig.create(profile.copy(flow = "xtls-rprx-vision"), CoreTrafficOptions(fastTcpHandshake = true)),
+        )
+        val visionSockopt = vision.proxy().getJSONObject("streamSettings").optJSONObject("sockopt")
+        assertTrue(visionSockopt == null || !visionSockopt.has("tcpFastOpen"))
+        val plain = JSONObject(XrayConfig.create(profile, CoreTrafficOptions(fastTcpHandshake = true)))
+        assertTrue(plain.proxy().getJSONObject("streamSettings").getJSONObject("sockopt").getBoolean("tcpFastOpen"))
+    }
+
+    @Test
     fun kernelTcpUserTimeoutIsEmittedOnlyWhenEnabled() {
         val tuned = JSONObject(XrayConfig.create(profile, CoreTrafficOptions(tcpUserTimeoutMs = 8_000)))
         assertEquals(8_000, tuned.proxy().getJSONObject("streamSettings").getJSONObject("sockopt").getInt("tcpUserTimeout"))

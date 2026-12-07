@@ -205,9 +205,10 @@ class TunnelService : VpnService() {
             val address = parseUnicastIpv4(options.address)
             val dns = parseUnicastIpv4(options.dns)
             require(address != dns) { "VPN interface and DNS addresses must differ" }
+            val mtu = cappedMtu(options.mtu)
             val builder = Builder()
                 .setSession(getString(R.string.app_name))
-                .setMtu(options.mtu)
+                .setMtu(mtu)
                 .addAddress(address, 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer(dns)
@@ -238,7 +239,7 @@ class TunnelService : VpnService() {
                 TunnelJournal.record(capture, TunnelJournalEvent.InterfaceSettings(
                     appRouting = options.appRouting.mode,
                     selectedAppCount = if (options.appRouting.mode == AppRoutingMode.ALL) 0 else options.appRouting.packages.size,
-                    mtu = options.mtu,
+                    mtu = mtu,
                     lan = when {
                         !options.bypassLan -> JournalLan.RoutedThroughVpn
                         Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU -> JournalLan.Bypassed
@@ -294,6 +295,21 @@ class TunnelService : VpnService() {
     }
 
     private data class BootstrapDns(val address: String, val fromNetwork: Boolean)
+
+    /**
+     * A TUN packet larger than the underlay path MTU is fragmented or dropped on the
+     * way out; oversized datagrams are what break UDP/QUIC first. Keep 100 bytes of
+     * headroom for the outer IP/TCP or IP/UDP wrapper instead of trusting the request.
+     */
+    private fun cappedMtu(requested: Int): Int {
+        val underlay = runCatching {
+            val connectivity = getSystemService(ConnectivityManager::class.java) ?: return@runCatching 0
+            val network = connectivity.activeNetwork ?: return@runCatching 0
+            connectivity.getLinkProperties(network)?.mtu ?: 0
+        }.getOrDefault(0)
+        if (underlay <= 0) return requested
+        return requested.coerceAtMost((underlay - 100).coerceAtLeast(1280))
+    }
 
     private fun bootstrapDns(): BootstrapDns {
         val connectivity = getSystemService(ConnectivityManager::class.java)

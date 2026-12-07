@@ -276,7 +276,10 @@ internal object XrayConfig {
             sockopt.put("tcpUserTimeout", options.tcpUserTimeoutMs)
         }
         // Apply only on the physical RAW socket and never combine with fragmentation.
+        // Vision cannot use TFO: the measured counter TCPFastOpenActive stays 0 while
+        // the option is on, so the outer socket still pays the full SYN exchange.
         if (options.fastTcpHandshake && profile.transport == VlessTransport.TCP &&
+            profile.flow.isEmpty() &&
             dialer == null && importedFragment == null && !options.fragmentEnabled
         ) {
             sockopt.put("tcpFastOpen", true)

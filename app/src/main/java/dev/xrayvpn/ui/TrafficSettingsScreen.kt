@@ -508,6 +508,11 @@ internal fun TrafficSettingsScreen(
                             "Только прямой TCP к узлу, без фрагментирования. Для сравнения сохрани и переподключись.",
                         core.fastTcpHandshake,
                     ) { update { draft.copy(core = core.copy(fastTcpHandshake = it)) } }
+                    TrafficCaption(
+                        "С Vision/REALITY выигрыша нет: при включённой опции успешных TFO в /proc/net/netstat " +
+                            "не появляется, а соединение всё равно платит полный SYN-обмен. Hray применяет опцию " +
+                            "только к узлам без Vision.",
+                    )
                 }
             }
             item("global-fragment") {
@@ -545,7 +550,8 @@ internal fun TrafficSettingsScreen(
                         manualRange = 1280..9000,
                     )
                     TrafficCaption(
-                        "По умолчанию $defaultMtu. Значения выше 1500 требуют поддержки на всём пути; при проблемах верни $defaultMtu.",
+                        "По умолчанию $defaultMtu. При подключении значение ограничивается MTU underlay минус 100 байт: " +
+                            "пакеты больше пути всё равно фрагментируются, а крупные датаграммы ломают UDP/QUIC.",
                     )
                     TrafficValue("IPv4-адрес VPN-интерфейса", vpn.address, "Локальный адрес виртуального интерфейса.") {
                         update { draft.copy(vpn = vpn.copy(address = it)) }
