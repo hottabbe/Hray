@@ -25,6 +25,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,7 +49,11 @@ import dev.xrayvpn.BuildConfig
 import dev.xrayvpn.HomeModel
 import dev.xrayvpn.update.InstallResult
 import dev.xrayvpn.update.UpdateManager
+import dev.xrayvpn.vpn.LatencyProbe
+import dev.xrayvpn.vpn.LatencyReport
 import dev.xrayvpn.vpn.TRACE_XRAY_CORE_VERSION
+import dev.xrayvpn.vpn.TunnelSession
+import dev.xrayvpn.vpn.TunnelStatus
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -76,6 +81,10 @@ internal fun SettingsListScreen(
     var downloading by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf(0) }
     var downloadError by remember { mutableStateOf<String?>(null) }
+    val tunnelStatus by TunnelSession.status.collectAsState()
+    var latencyRunning by remember { mutableStateOf(false) }
+    var latencyReport by remember { mutableStateOf<LatencyReport?>(null) }
+    var latencyError by remember { mutableStateOf<String?>(null) }
     fun installDownloaded(tag: String) {
         val file = UpdateManager.downloadedUpdate(context)?.takeIf { it.tag == tag }?.file
         if (file == null) {
@@ -172,9 +181,52 @@ internal fun SettingsListScreen(
                 SettingsLink("Журнал туннеля и трейсы", "События, порог разрыва и экспорт", openJournal)
             }
         }
+        item("latency") {
+            val connected = tunnelStatus == TunnelStatus.Active
+            SettingsCard("Диагностика задержки") {
+                SettingsRowText(
+                    "Новые соединения через туннель",
+                    "20 HTTPS-сеансов подряд: p50, p90, p99 и доля медленнее 1 с.",
+                )
+                SettingsLink(
+                    when {
+                        latencyRunning -> "Идёт замер…"
+                        !connected -> "Включите туннель"
+                        else -> "Замерить"
+                    },
+                    latencyError ?: latencySummary(latencyReport),
+                    onClick = {
+                        if (latencyRunning || !connected) return@SettingsLink
+                        latencyRunning = true
+                        latencyError = null
+                        scope.launch {
+                            val report = runCatching { LatencyProbe.run() }.getOrNull()
+                            latencyRunning = false
+                            if (report == null || report.count == 0) {
+                                latencyError = "Не удалось измерить: сеть не ответила."
+                            } else {
+                                latencyReport = report
+                            }
+                        }
+                    },
+                )
+                latencyReport?.let { report ->
+                    Text(
+                        if (report.degraded) {
+                            "Много соединений дольше секунды — так выглядит потеря первых SYN " +
+                                "у оператора или узла. Попробуйте другой узел и повторите замер."
+                        } else {
+                            "Задержка ровная: новые соединения не ждут повторных SYN."
+                        },
+                        style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
+                        color = if (report.degraded) MaterialTheme.colorScheme.error
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+        }
         item("updates") {
-            SettingsCard("Обновления") {
-                SettingsToggle(
+            SettingsCard("Обновления") {                SettingsToggle(
                     "Проверять и скачивать автоматически",
                     "Раз в 12 часов; установка — по кнопке «Обновить»",
                     autoUpdates,
@@ -401,6 +453,14 @@ private fun ThemeSegmented(model: HomeModel) {
             }
         }
     }
+}
+
+private fun latencySummary(report: LatencyReport?): String {
+    if (report == null || report.count == 0) return "Показывает зависания новых соединений"
+    fun seconds(ms: Long) = String.format(Locale.ROOT, "%.2f", ms / 1000.0)
+    val failed = if (report.failures > 0) " · ошибок: ${report.failures}" else ""
+    return "p50 ${seconds(report.p50)} с · p90 ${seconds(report.p90)} с · p99 ${seconds(report.p99)} с · " +
+        ">1 с: ${report.overSecond}/${report.count} (${report.overSecondPercent}%)$failed"
 }
 
 private fun rulesWord(count: Int): String {
