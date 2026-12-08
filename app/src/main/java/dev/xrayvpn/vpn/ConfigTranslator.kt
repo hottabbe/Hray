@@ -14,6 +14,7 @@ internal data class CoreConfigInput(
     val appPolicies: List<AppTcpPolicy>,
     val advanced: XrayAdvancedOptions,
     val userRules: List<UserRouteRule>,
+    val byeDpi: ByeDpiEndpoint? = null,
 ) {
     override fun toString(): String = "CoreConfigInput([redacted])"
 }
@@ -30,6 +31,7 @@ internal object XrayConfigTranslator {
             appPolicies = input.appPolicies,
             advanced = input.advanced,
             userRules = input.userRules,
+            byeDpi = input.byeDpi,
         ),
     )
 }

@@ -36,6 +36,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
 - **Live status.** Ongoing notification with the current node, ping and speed; ping and subscription refresh work without dropping the tunnel.
 - **Updates.** Hray checks GitHub releases every 12 hours, downloads the APK in advance and installs it only when you press “Update”. Android asks once to allow installs from Hray.
+- **DPI bypass.** ByeByeDPI can be used as a local SOCKS5 proxy for the tunnel, node pings and subscription refreshes. Hray can download and install it in place; see [docs/BYEBYEDPI.md](docs/BYEBYEDPI.md).
 - **Privacy.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only.
 
 <table>

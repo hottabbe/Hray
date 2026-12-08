@@ -52,6 +52,7 @@ internal data class VpnInterfaceOptions(
     val dns: String = "1.1.1.1",
     val bypassLan: Boolean = false,
     val appRouting: AppRoutingSettings = AppRoutingSettings(),
+    val byeDpi: ByeDpiEndpoint? = null,
 ) {
     init {
         require(mtu in 1280..9000)
@@ -115,6 +116,7 @@ class TunnelService : VpnService() {
     private var started = false // Main-thread only.
     private var tun: ParcelFileDescriptor? = null // Worker-thread only.
     private var coreManager: CoreManager? = null // Worker-thread only.
+    private var byeDpi: ByeDpiEndpoint? = null // Assigned before the status worker starts.
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -125,6 +127,7 @@ class TunnelService : VpnService() {
                     observeUnderlayDuringCapture()
                     val request = TunnelSession.pendingRequest
                     TunnelSession.pendingRequest = null
+                    byeDpi = request?.options?.byeDpi
                     try {
                         TraceLogger.measure(TraceLayer.VPN_SVC, "foreground_notification") {
                             showNotification(request?.options?.appRouting?.mode ?: AppRoutingMode.ALL)
@@ -232,7 +235,13 @@ class TunnelService : VpnService() {
                 }
                 excludedRoutes.forEach { builder.excludeRoute(it) }
             }
-            AppRouting.applyTo(this, builder, options.appRouting)
+            if (options.byeDpi != null) {
+                check(ByeDpiApp.installed(this)) { "ByeByeDPI is not installed" }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    check(!isLockdownEnabled) { "Android VPN lockdown prevents external proxy access" }
+                }
+            }
+            AppRouting.applyTo(this, builder, options.appRouting, byeDpi = options.byeDpi != null)
             val bootstrapDns = TraceLogger.measure(TraceLayer.VPN_SVC, "bootstrap_dns_selection") { bootstrapDns() }
             // No IPv6 address, routes, DNS, or allowFamily: Android blocks IPv6.
             val descriptor = TraceLogger.measure(TraceLayer.IPC_JNI, "tun_establish") {
@@ -618,6 +627,13 @@ class TunnelService : VpnService() {
 
     private fun measureServerPing(host: String?, port: Int?): Int? {
         if (host == null || port == null) return null
+        byeDpi?.let { proxy ->
+            return runCatching {
+                val resolved = InetAddress.getAllByName(host)
+                val address = resolved.firstOrNull { it is Inet4Address } ?: resolved.first()
+                proxy.ping(address, port, 2_000).toInt()
+            }.getOrNull()
+        }
         val network = underlayNetwork() ?: return null
         return try {
             Socket().use { socket ->

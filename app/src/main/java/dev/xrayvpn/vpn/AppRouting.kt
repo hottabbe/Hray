@@ -41,12 +41,13 @@ internal object AppRouting {
     }
 
     /** Apply before establish(), on a fresh builder with no package rules. */
-    fun applyTo(context: Context, builder: VpnService.Builder, settings: AppRoutingSettings) {
+    fun applyTo(context: Context, builder: VpnService.Builder, settings: AppRoutingSettings, byeDpi: Boolean = false) {
         applyAppRouting(
             settings,
             context.packageName,
             allow = { addIfAvailable { builder.addAllowedApplication(it) } },
             disallow = { addIfAvailable { builder.addDisallowedApplication(it) } },
+            proxyPackage = BYE_DPI_PACKAGE.takeIf { byeDpi },
         )
     }
 
@@ -87,7 +88,23 @@ internal fun applyAppRouting(
     ownPackage: String,
     allow: (String) -> Boolean,
     disallow: (String) -> Boolean,
+    proxyPackage: String? = null,
 ) {
+    if (proxyPackage != null) {
+        when (settings.mode) {
+            AppRoutingMode.INCLUDE -> {
+                // Keep our own loopback SOCKS connection inside the tunnel namespace; only the
+                // proxy itself must stay out so its upstream sockets cannot re-enter the TUN.
+                check(allow(ownPackage)) { "Cannot include the VPN app in its own tunnel" }
+                settings.packages.forEach { if (it != ownPackage && it != proxyPackage) allow(it) }
+            }
+            AppRoutingMode.ALL -> disallow(proxyPackage)
+            AppRoutingMode.EXCLUDE -> settings.packages.forEach {
+                if (it != ownPackage && it != proxyPackage) disallow(it)
+            }.also { disallow(proxyPackage) }
+        }
+        return
+    }
     when (settings.mode) {
         AppRoutingMode.ALL -> Unit
         AppRoutingMode.INCLUDE -> {

@@ -430,6 +430,7 @@ internal fun VpnScreen(
                                 ROUTE_SETTINGS -> SettingsListScreen(
                                     model, model.networkPreset.label, { traffic = true }, { appHub = true },
                                     { journal = true }, { schedule = true }, { rulesPage = true },
+                                    onReconnect = reconnect,
                                 )
                                 else -> ConnectionList(
                                     model = model,

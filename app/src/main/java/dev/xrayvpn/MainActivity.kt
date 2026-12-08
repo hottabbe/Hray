@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.viewModelScope
 import dev.xrayvpn.profiles.FetchFailure
 import dev.xrayvpn.profiles.FetchProblem
@@ -59,6 +60,9 @@ import dev.xrayvpn.vpn.AppRouting
 import dev.xrayvpn.vpn.AppRoutingSettings
 import dev.xrayvpn.vpn.ConnectionTuning
 import dev.xrayvpn.vpn.AppTcpPolicy
+import dev.xrayvpn.vpn.ByeDpiApp
+import dev.xrayvpn.vpn.ByeDpiEndpoint
+import dev.xrayvpn.vpn.ByeDpiSettings
 import dev.xrayvpn.vpn.StatusNotification
 import dev.xrayvpn.vpn.SwitchResult
 import dev.xrayvpn.vpn.TraceLayer
@@ -94,6 +98,7 @@ import java.util.UUID
 
 class MainActivity : ComponentActivity() {
     private val model: HomeModel by viewModels()
+    private var checkingProxy = false
     private var openUpdates by mutableStateOf(false)
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         TraceLogger.event(TraceLayer.APP, "vpn_consent_result", "granted=${result.resultCode == RESULT_OK}")
@@ -181,7 +186,25 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestTunnel(profile: VlessProfile) {
-        if (model.pendingRequest != null || model.probing) return
+        if (model.pendingRequest != null || model.probing || checkingProxy) return
+        val endpoint = model.byeDpiSettings.endpoint
+        if (endpoint == null) {
+            prepareTunnel(profile, null)
+            return
+        }
+        checkingProxy = true
+        lifecycleScope.launch {
+            try {
+                if (model.checkByeDpi(endpoint) && endpoint == model.byeDpiSettings.endpoint &&
+                    TunnelSession.status.value in listOf(TunnelStatus.Idle, TunnelStatus.Failed)
+                ) prepareTunnel(profile, endpoint)
+            } finally {
+                checkingProxy = false
+            }
+        }
+    }
+
+    private fun prepareTunnel(profile: VlessProfile, endpoint: ByeDpiEndpoint?) {
         if (TraceLogger.mode.value != TraceMode.OFF) {
             TraceLogger.beginSession("VLESS", profile.transport.name, traceNetworkType())
         }
@@ -201,10 +224,10 @@ class MainActivity : ComponentActivity() {
             val setup = ConnectionSetup(traffic, routing,
                 model.connectionTuning.resolve(
                     this, routing, traffic.core.warmTelegramOnConnect, traffic.core.warmMedia, appServers,
-                ))
+                ), endpoint)
             val launch = TunnelRequest(
                 buildConfig(profile, setup),
-                traffic.vpn.copy(appRouting = setup.routing),
+                traffic.vpn.copy(appRouting = setup.routing, byeDpi = endpoint, bypassLan = traffic.vpn.bypassLan && endpoint == null),
                 setup.policies,
             )
             TunnelSession.serverName = profile.name
@@ -244,7 +267,7 @@ class MainActivity : ComponentActivity() {
             XrayConfigTranslator.translate(
                 CoreConfigInput(
                     profile, traffic.core, traffic.vpn.mtu, traffic.dns, traffic.vpn.dns,
-                    setup.policies, advanced, model.userRules,
+                    setup.policies, advanced, model.userRules, setup.byeDpi,
                 ),
             )
         }
@@ -295,7 +318,12 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-internal class ConnectionSetup(val traffic: TrafficSettings, val routing: AppRoutingSettings, val policies: List<AppTcpPolicy>)
+internal class ConnectionSetup(
+    val traffic: TrafficSettings,
+    val routing: AppRoutingSettings,
+    val policies: List<AppTcpPolicy>,
+    val byeDpi: ByeDpiEndpoint? = null,
+)
 internal class PendingStart(val request: TunnelRequest, val traffic: ConnectionSetup)
 internal class ExternalImport(val input: ImportInput)
 
@@ -306,6 +334,20 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         private var changesPending by mutableStateOf(false)
     }
     private val subscriptions = SubscriptionRepository(application)
+    var byeDpiSettings by mutableStateOf(ByeDpiSettings.load(application))
+        private set
+
+    fun saveByeDpi(settings: ByeDpiSettings) {
+        settings.save(getApplication<Application>())
+        byeDpiSettings = settings
+    }
+
+    suspend fun checkByeDpi(endpoint: ByeDpiEndpoint): Boolean {
+        val context = getApplication<Application>()
+        if (ByeDpiApp.installed(context) && endpoint.isReady()) return true
+        ByeDpiApp.showUnavailable(context)
+        return false
+    }
     var subscriptionSchedule by mutableStateOf(SubscriptionSchedule.read(application))
         private set
 
@@ -471,13 +513,18 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         if (profiles.isEmpty()) return
         // With an active tunnel, probe sockets must leave through the underlying network: otherwise
         // the TCP connect would run inside the VPN and describe the tunnel's route, not reachability.
-        val underlay = if (status == TunnelStatus.Active) underlayNetwork(getApplication<Application>()) else null
-        if (status == TunnelStatus.Active && underlay == null) {
+        val endpoint = byeDpiSettings.endpoint
+        val underlay = if (status == TunnelStatus.Active && endpoint == null) underlayNetwork(getApplication<Application>()) else null
+        if (status == TunnelStatus.Active && underlay == null && endpoint == null) {
             TraceLogger.event(TraceLayer.APP, "probe_underlay_unavailable", level = TraceLevel.WARN)
             error = "Не удалось направить проверку узлов в обход туннеля"
             return
         }
-        val probe = if (underlay != null) {
+        val probe = if (endpoint != null) {
+            NodeProbe(connect = { address, port, timeout ->
+                runInterruptible(Dispatchers.IO) { endpoint.ping(address, port, timeout) }
+            })
+        } else if (underlay != null) {
             NodeProbe(
                 resolve = { host -> withContext(Dispatchers.IO) { underlay.getAllByName(host).toList() } },
                 connect = { address, port, timeout -> connectProbeVia(underlay, address, port, timeout) },
@@ -488,10 +535,11 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         probing = true
         error = null
         probeGroupId = groupId
-        probeBatchIds = profiles.mapTo(mutableSetOf()) { it.id }
-        probeResults = probeResults - probeBatchIds
         probeJob = viewModelScope.launch {
             try {
+                if (endpoint != null && !checkByeDpi(endpoint)) return@launch
+                probeBatchIds = profiles.mapTo(mutableSetOf()) { it.id }
+                probeResults = probeResults - probeBatchIds
                 probe.measure(profiles) { id, result -> probeResults = probeResults + (id to result) }
             } catch (cancelled: CancellationException) {
                 throw cancelled

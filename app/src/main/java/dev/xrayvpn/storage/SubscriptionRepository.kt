@@ -5,6 +5,7 @@ import android.os.Build
 import dev.xrayvpn.profiles.HwidMetadata
 import dev.xrayvpn.profiles.SubscriptionFetcher
 import dev.xrayvpn.profiles.SubscriptionParser
+import dev.xrayvpn.vpn.ByeDpiSettings
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -15,7 +16,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** One writer for foreground changes and WorkManager in the app process. */
-internal class SubscriptionRepository(context: Context) {
+internal class SubscriptionRepository(private val context: Context) {
     private val store = SubscriptionStore(context.applicationContext)
 
     suspend fun read(): List<SavedSubscription> = withContext(Dispatchers.IO) {
@@ -68,7 +69,7 @@ internal class SubscriptionRepository(context: Context) {
                 ?: Build.VERSION.SDK_INT.toString(),
             deviceModel = Build.MODEL?.takeUnless { it.isBlank() || it.equals("unknown", true) } ?: "Android device",
         ) else null
-        val content = SubscriptionFetcher.fetchDetails(url, deviceId, metadata)
+        val content = SubscriptionFetcher.fetchDetails(url, deviceId, metadata, ByeDpiSettings.load(context).endpoint)
         parse(content.body, nodesOnly)
         return SavedSubscription(
             id, url, content.body, deviceId != null, content.metadata, System.currentTimeMillis(), hwidFormat, nodesOnly,
