@@ -57,6 +57,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
                     icmpUdp443 = prefs.getBoolean("icmpUdp443", false),
                     udpMux = prefs.getBoolean("udpMux", false),
                     fastDialBudget = prefs.getBoolean("fastDialBudget", false),
+                    tcpUplinkKibPerSecond = prefs.getInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond),
                     tcpKeepAliveIdle = prefs.getInt("keepAliveIdle", core.tcpKeepAliveIdle),
                     tcpKeepAliveInterval = prefs.getInt("keepAliveInterval", core.tcpKeepAliveInterval),
                     tcpUserTimeoutMs = prefs.getInt("tcpUserTimeoutMs", core.tcpUserTimeoutMs),
@@ -167,6 +168,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("icmpUdp443", core.icmpUdp443)
             .putBoolean("udpMux", core.udpMux)
             .putBoolean("fastDialBudget", core.fastDialBudget)
+            .putInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond)
             .putInt("keepAliveIdle", core.tcpKeepAliveIdle)
             .putInt("keepAliveInterval", core.tcpKeepAliveInterval)
             .putInt("tcpUserTimeoutMs", core.tcpUserTimeoutMs)

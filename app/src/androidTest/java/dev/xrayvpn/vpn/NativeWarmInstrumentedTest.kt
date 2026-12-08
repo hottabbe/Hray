@@ -1,5 +1,8 @@
 package dev.xrayvpn.vpn
 
+import android.os.SystemClock
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -45,14 +48,7 @@ class NativeWarmInstrumentedTest {
                     }
                 }
                 Socket(loopback, socks).use { client ->
-                    client.soTimeout = 2_000
-                    client.getOutputStream().write(byteArrayOf(5, 1, 0))
-                    assertEquals(5, client.getInputStream().read())
-                    assertEquals(0, client.getInputStream().read())
-                    client.getOutputStream().write(byteArrayOf(5, 1, 0, 1, 203.toByte(), 0, 113, 20, 1, 0xbb.toByte()))
-                    assertEquals(5, client.getInputStream().read())
-                    assertEquals(0, client.getInputStream().read())
-                    client.getOutputStream().write(byteArrayOf(65))
+                    sendRequest(client)
                 }
                 var hits = 0
                 for (socket in warmed) {
@@ -74,6 +70,78 @@ class NativeWarmInstrumentedTest {
                 warmed.forEach { runCatching { it.close() } }
             }
         }
+    }
+
+    @Test fun anEmptyPoolRecoversAfterTheNetworkBecomesReachable() {
+        val loopback = InetAddress.getLoopbackAddress()
+        val peerPort = ServerSocket(0, 1, loopback).use { it.localPort }
+        val socksPort = ServerSocket(0, 1, loopback).use { it.localPort }
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val nativeLog = File.createTempFile("warm-recovery-", ".log", cache)
+        val config = """
+            {"log":{"loglevel":"debug","error":${JSONObject.quote(nativeLog.absolutePath)}},
+             "env":{"hray.warm.refill":"true"},
+             "inbounds":[{"listen":"${loopback.hostAddress}","port":$socksPort,"protocol":"socks"}],
+             "outbounds":[{"tag":"hray-telegram-warm","protocol":"vless","settings":{"vnext":[
+               {"address":"${loopback.hostAddress}","port":$peerPort,"users":[
+                 {"id":"01234567-89ab-4cde-8fab-0123456789ab","encryption":"none"}
+               ]}
+             ]}}]}
+        """.trimIndent()
+
+        fun markerCount(marker: String) = nativeLog.useLines { lines -> lines.count { marker in it } }
+        try {
+            assertTrue(invoke("runXray", config))
+            val deadline = SystemClock.elapsedRealtime() + 4_000
+            while (markerCount("hray.warm.unavailable") < 3 && SystemClock.elapsedRealtime() < deadline) {
+                SystemClock.sleep(25)
+            }
+            assertEquals(3, markerCount("hray.warm.unavailable"))
+            ServerSocket(peerPort, 4, loopback).use { peer ->
+                peer.soTimeout = 2_000
+                Socket(loopback, socksPort).use { first ->
+                    sendRequest(first)
+                    peer.accept().use { left ->
+                        peer.accept().use { right ->
+                            val readyDeadline = SystemClock.elapsedRealtime() + 2_000
+                            while (markerCount("hray.warm.ready") == 0 && SystemClock.elapsedRealtime() < readyDeadline) {
+                                SystemClock.sleep(25)
+                            }
+                            assertEquals(1, markerCount("hray.warm.ready"))
+                            val sockets = listOf(left, right)
+                            sockets.forEach { it.soTimeout = 600 }
+                            val idle = sockets.filter { socket ->
+                                try {
+                                    assertEquals(0, socket.getInputStream().read())
+                                    false
+                                } catch (_: SocketTimeoutException) {
+                                    true
+                                }
+                            }.single()
+                            Socket(loopback, socksPort).use { second ->
+                                sendRequest(second)
+                                idle.soTimeout = 2_000
+                                assertEquals(0, idle.getInputStream().read())
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            invoke("stopXray")
+            nativeLog.delete()
+        }
+    }
+
+    private fun sendRequest(client: Socket) {
+        client.soTimeout = 2_000
+        client.getOutputStream().write(byteArrayOf(5, 1, 0))
+        assertEquals(5, client.getInputStream().read())
+        assertEquals(0, client.getInputStream().read())
+        client.getOutputStream().write(byteArrayOf(5, 1, 0, 1, 203.toByte(), 0, 113, 20, 1, 0xbb.toByte()))
+        assertEquals(5, client.getInputStream().read())
+        assertEquals(0, client.getInputStream().read())
+        client.getOutputStream().write(byteArrayOf(65))
     }
 
     private fun invoke(method: String, config: String? = null): Boolean {

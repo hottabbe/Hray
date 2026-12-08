@@ -149,7 +149,7 @@ internal fun List<AppTcpPolicy>.applyTo(
         profile.transport == VlessTransport.TCP &&
         (profile.security == "reality" || profile.security == "tls") &&
         profile.flow == "xtls-rprx-vision" &&
-        !core.fragmentEnabled && !core.fastTcpHandshake &&
+        !core.fragmentEnabled &&
         primaryStream?.optString("network") == "tcp" &&
         primaryStream.optJSONObject("finalmask") == null &&
         primarySocket?.optString("dialerProxy").isNullOrEmpty()
@@ -166,7 +166,7 @@ internal fun List<AppTcpPolicy>.applyTo(
                 withoutMux = policy.withoutMux && (custom || primaryTcpMux),
                 keepAlive = policy.keepAlive,
                 fragment = policy.fragment,
-                warm = policy.warmTelegram && warmEligible && !policy.keepAlive,
+                warm = policy.warmTelegram && warmEligible && !custom && !policy.keepAlive,
             )
         }
         .filterKeys { it.withoutMux || it.keepAlive || it.warm || it.serverId != null || it.fragment != null }

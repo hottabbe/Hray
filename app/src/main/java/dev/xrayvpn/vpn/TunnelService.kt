@@ -112,7 +112,6 @@ class TunnelService : VpnService() {
     private var underlayMonitor: UnderlayNetworkMonitor? = null // Main-thread only.
     private var underlayNetwork: Network? = null // Main-thread only.
     private var lastUnderlayRecoveryAt = 0L // Main-thread only.
-    private var activeRequest: TunnelRequest? = null // Worker-thread only.
     private var started = false // Main-thread only.
     private var tun: ParcelFileDescriptor? = null // Worker-thread only.
     private var coreManager: CoreManager? = null // Worker-thread only.
@@ -162,7 +161,7 @@ class TunnelService : VpnService() {
         try {
             if (closing.get()) return
             TunnelJournal.finishPhase(startup, JournalPhase.StartQueue)
-            val (descriptor, bootstrapDns) = TraceLogger.measure(TraceLayer.VPN_SVC, "interface_setup") {
+            val (descriptor, bootstrapDns, mtu) = TraceLogger.measure(TraceLayer.VPN_SVC, "interface_setup") {
                 startup.measure(JournalPhase.InterfaceSetup) {
                     establishInterface(request, startup?.capture)
                 }
@@ -170,11 +169,10 @@ class TunnelService : VpnService() {
             if (closing.get()) return
             failureStage = JournalFailureStage.NativeStartup
             startup.measure(JournalPhase.CoreStartup) {
-                val engine = XrayEngine(this, descriptor, bootstrapDns, request.policies)
+                val engine = XrayEngine(this, descriptor, mtu, bootstrapDns, request.policies)
                 val manager = CoreManager(engine)
                 coreManager = manager
                 manager.startInitial(request.config, startup?.capture)
-                activeRequest = request
             }
             val dispatch = startup?.let { TunnelJournal.begin(it.capture) }
             val mainQueue = TraceLogger.begin(TraceLayer.VPN_SVC, "start_main_queue")
@@ -200,7 +198,13 @@ class TunnelService : VpnService() {
         }
     }
 
-    private fun establishInterface(request: TunnelRequest, capture: JournalCapture?): Pair<ParcelFileDescriptor, String> {
+    private data class EstablishedInterface(
+        val descriptor: ParcelFileDescriptor,
+        val bootstrapDns: String,
+        val mtu: Int,
+    )
+
+    private fun establishInterface(request: TunnelRequest, capture: JournalCapture?): EstablishedInterface {
             val options = request.options
             val address = parseUnicastIpv4(options.address)
             val dns = parseUnicastIpv4(options.dns)
@@ -249,7 +253,7 @@ class TunnelService : VpnService() {
                     networkBootstrapDns = bootstrapDns.fromNetwork,
                 ))
             }
-            return descriptor to bootstrapDns.address
+            return EstablishedInterface(descriptor, bootstrapDns.address, mtu)
     }
 
     private fun queueSwitch(
@@ -304,7 +308,7 @@ class TunnelService : VpnService() {
     private fun cappedMtu(requested: Int): Int {
         val underlay = runCatching {
             val connectivity = getSystemService(ConnectivityManager::class.java) ?: return@runCatching 0
-            val network = connectivity.activeNetwork ?: return@runCatching 0
+            val network = underlayNetwork() ?: return@runCatching 0
             connectivity.getLinkProperties(network)?.mtu ?: 0
         }.getOrDefault(0)
         if (underlay <= 0) return requested
@@ -351,7 +355,6 @@ class TunnelService : VpnService() {
     private fun recoverOnUnderlay(network: Network) {
         if (closing.get() || TunnelSession.status.value != TunnelStatus.Active) return
         val manager = coreManager ?: return
-        val request = activeRequest ?: return
         val dns = runCatching { dnsFor(getSystemService(ConnectivityManager::class.java), network) }
             .getOrNull() ?: return
         // Refresh the process resolver first: the restarted core reuses the same
@@ -364,7 +367,7 @@ class TunnelService : VpnService() {
             return
         }
         TraceLogger.measure(TraceLayer.ADAPTER, "underlay_core_restart") {
-            manager.switchTo(request.config, closing::get, null)
+            manager.restartCurrent(closing::get)
         }
     }
 
@@ -496,7 +499,6 @@ class TunnelService : VpnService() {
             // A broken native binding must not keep the Android route open.
         } finally {
             coreManager = null
-            activeRequest = null
             runCatching { TraceLogger.measure(TraceLayer.VPN_SVC, "tun_close") { tun?.close() } }
             tun = null
         }

@@ -2,6 +2,7 @@ package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.UserRouteRule
 import dev.xrayvpn.profiles.VlessProfile
+import org.json.JSONObject
 
 /** Validated app state needed to build a core config. Never log its default representation. */
 internal data class CoreConfigInput(
@@ -31,4 +32,13 @@ internal object XrayConfigTranslator {
             userRules = input.userRules,
         ),
     )
+}
+
+/** The native TUN stack must use the MTU of the actual descriptor on every core start. */
+internal fun JSONObject.applyEstablishedTunMtu(mtu: Int) {
+    val inbounds = getJSONArray("inbounds")
+    val tun = (0 until inbounds.length()).asSequence().map(inbounds::getJSONObject).first {
+        it.optString("protocol") == "tun" && it.optString("tag") == "android-tun"
+    }
+    tun.getJSONObject("settings").put("mtu", mtu)
 }

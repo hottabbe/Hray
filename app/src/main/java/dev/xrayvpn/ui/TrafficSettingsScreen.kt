@@ -156,6 +156,7 @@ internal fun TrafficSettingsScreen(
                     }
                 }
             }
+        }
         if (showServer) {
             item("server-routing") {
                 TrafficCard("Анализ и маршрутизация") {
@@ -457,7 +458,7 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(core = core.copy(muxTcp = it.toInt())) } }
                     TrafficValue(
                         "XUDP-соединения", core.muxXudp.toString(),
-                        "От −1 до 1024; −1 отключает XUDP, 0 наследует режим TCP Mux.", core.muxEnabled,
+                        "От −1 до 1024; −1 и 0 отключают XUDP.", core.muxEnabled,
                         validate = { it.toIntOrNull()?.let { n -> n in -1..1024 } == true },
                     ) { update { draft.copy(core = core.copy(muxXudp = it.toInt())) } }
                     TrafficToggle(
@@ -478,20 +479,21 @@ internal fun TrafficSettingsScreen(
                 TrafficCard("Эксперимент: старт соединений") {
                     TrafficToggle(
                         "ICMP для отклонённого UDP/443",
-                        "При Vision и политике «Блокировать» отправляет приложению ICMP port unreachable. " +
-                            "Chrome/YouTube бросают QUIC сразу и переходят на TCP, без серии повторных рукопожатий.",
+                        "При Vision и политике «Блокировать» пытается вернуть ICMP port unreachable для UDP/443 по IPv4. " +
+                            "Это может ускорить переход с QUIC на TCP; реакция зависит от приложения.",
                         core.icmpUdp443,
                         enabled = core.udp443 == "reject",
                     ) { update { draft.copy(core = core.copy(icmpUdp443 = it)) } }
                     TrafficToggle(
                         "Быстрый бюджет диала",
-                        "3 попытки по 6 секунд вместо 5 по 16. Недоступный узел даёт ошибку примерно за 18 секунд вместо 82.",
+                        "Для VLESS: 3 попытки вместо 5. Стандартное TCP-подключение — до 6 с вместо 16 с. " +
+                            "Для RAW/TCP эти 6 с включают рукопожатие TLS или REALITY.",
                         core.fastDialBudget,
                     ) { update { draft.copy(core = core.copy(fastDialBudget = it)) } }
                     TrafficToggle(
                         "Подпитывать пул прогрева",
-                        "Первые 60 секунд после подключения заменять использованный готовый сокет новым. " +
-                            "Каждый поток стартовой пачки получает тёплый транспорт, а не только первые три.",
+                        "В первые 60 секунд пополняет пул по запросу, даже если прогрев не удался. " +
+                            "Если готовых сокетов нет, приложение подключается обычным способом.",
                         core.warmRefill,
                         enabled = core.warmTelegramOnConnect,
                     ) { update { draft.copy(core = core.copy(warmRefill = it)) } }
@@ -617,11 +619,23 @@ internal fun TrafficSettingsScreen(
                     )
                 }
             }
+            item("global-uplink-pacing") {
+                TrafficCard("Ограничение отдачи · эксперимент") {
+                    TrafficValue(
+                        "Суммарная отдача TCP", core.tcpUplinkKibPerSecond.toString(),
+                        "КиБ/с для всего TCP через VPN, включая прямые маршруты внутри туннеля. " +
+                            "Запас полосы может снизить задержку при загрузке файлов. " +
+                            "0 — выключено; иначе 32–32768. Действует после переподключения.",
+                        validate = { it.toIntOrNull()?.let { n -> n == 0 || n in 32..32_768 } == true },
+                    ) { update { draft.copy(core = core.copy(tcpUplinkKibPerSecond = it.toInt())) } }
+                }
+            }
         }
         editError?.let { message ->
             item("settings-error") { Text(message, color = MaterialTheme.colorScheme.error) }
         }
-            if (showPro) item("global-dns") {
+        if (showGlobal && showPro) {
+            item("global-dns") {
                 TrafficCard("DNS") {
                     TrafficToggle(
                         "Домен только для маршрутизации", "Не заменять исходный IP назначения найденным доменом.",

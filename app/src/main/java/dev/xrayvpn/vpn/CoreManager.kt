@@ -33,6 +33,9 @@ internal class CoreManager(private val engine: VpnCoreEngine) : AutoCloseable {
     fun switchTo(config: CoreConfig, isClosing: () -> Boolean, span: JournalSpan?): SwitchResult =
         TraceLogger.measure(TraceLayer.ADAPTER, "core_switch") { switchCore(config, isClosing, span) }
 
+    fun restartCurrent(isClosing: () -> Boolean): SwitchResult =
+        switchTo(checkNotNull(committedConfig), isClosing, null)
+
     fun updateBootstrapDns(server: String) = engine.updateBootstrapDns(server)
 
     private fun switchCore(config: CoreConfig, isClosing: () -> Boolean, span: JournalSpan?): SwitchResult {

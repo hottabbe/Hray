@@ -310,7 +310,7 @@ diff -ruN a/proxy/vless/outbound/hray_flow_other.go b/proxy/vless/outbound/hray_
 diff -ruN a/proxy/vless/outbound/hray_warm.go b/proxy/vless/outbound/hray_warm.go
 --- a/proxy/vless/outbound/hray_warm.go	1970-01-01 03:00:00.000000000 +0300
 +++ b/proxy/vless/outbound/hray_warm.go	2026-11-24 01:47:45.000000000 +0300
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,167 @@
 +package outbound
 +
 +import (
@@ -343,13 +343,13 @@ diff -ruN a/proxy/vless/outbound/hray_warm.go b/proxy/vless/outbound/hray_warm.g
 +}
 +
 +// A small pool of single-use, short-lived transport connections. It never
-+// sends a VLESS request in advance, never waits on the foreground path, and
-+// never retries.
++// sends a VLESS request in advance or waits on the foreground path.
 +type hrayWarmPool struct {
 +	mu        sync.Mutex
 +	closed    bool
 +	refill    bool
 +	windowEnd time.Time
++	nextMiss  time.Time
 +	dial      func(context.Context) (stat.Connection, error)
 +	dialing   int
 +	conns     []stat.Connection
@@ -450,6 +450,14 @@ diff -ruN a/proxy/vless/outbound/hray_warm.go b/proxy/vless/outbound/hray_warm.g
 +			go p.dialOne()
 +		}
 +		return conn
++	}
++	// Recover on demand after all startup dials failed or all sockets expired.
++	// One attempt per dial budget avoids a background storm during an outage.
++	if p.refill && !p.closed && p.dial != nil && p.dialing == 0 &&
++		now.Before(p.windowEnd) && !now.Before(p.nextMiss) {
++		p.nextMiss = now.Add(hrayWarmTimeout)
++		errors.LogDebug(context.Background(), "hray.warm.refill")
++		go p.dialOne()
 +	}
 +	return nil
 +}
@@ -632,3 +640,269 @@ diff -ruN a/transport/internet/system_dialer.go b/transport/internet/system_dial
  		LocalAddr:       resolveSrcAddr(dest.Network, src),
  		KeepAlive:       keepAlive,
  		KeepAliveConfig: keepAliveConfig,
+--- a/go.mod
++++ b/go.mod
+@@ -29,6 +29,7 @@
+ 	golang.org/x/net v0.62.0
+ 	golang.org/x/sync v0.24.0
+ 	golang.org/x/sys v0.49.0
++	golang.org/x/time v0.16.0
+ 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2
+ 	golang.zx2c4.com/wireguard v0.0.0-20250521234502-f333402bd9cb
+ 	golang.zx2c4.com/wireguard/windows v1.1.1
+--- a/go.sum
++++ b/go.sum
+@@ -131,6 +131,8 @@
+ golang.org/x/text v0.43.0/go.mod h1:hbSIYA/amXcRXTFSZqh8tWHEoqRvvbKPJ2uz/KU+a+s=
+ golang.org/x/time v0.14.0 h1:MRx4UaLrDotUKUdCIqzPC48t1Y9hANFKIRpNx+Te8PI=
+ golang.org/x/time v0.14.0/go.mod h1:eL/Oa2bBBK0TkX57Fyni+NgnyQQN4LitPmob2Hjnqw4=
++golang.org/x/time v0.16.0 h1:vMb6ptszcQMkcwiRTAuNNU50gom6++Q/6gY2hDM6VDE=
++golang.org/x/time v0.16.0/go.mod h1:rVKOqvZeKvrDKTQiAHJ7wmwP0RzleSphoEA9RcdLA0s=
+ golang.org/x/tools v0.0.0-20180917221912-90fa682c2a6e/go.mod h1:n7NCudcB/nEzxVGmLbDWY5pfWTLqBcC2KZ6jyYvM4mQ=
+ golang.org/x/tools v0.0.0-20191119224855-298f0cb1881e/go.mod h1:b+2E5dAYhXwXZwtnZ6UAqBI28+e2cm9otk0dWdXHAEo=
+ golang.org/x/tools v0.0.0-20200130002326-2f3ba24bd6e7/go.mod h1:TB2adYChydJhpapKDTa4BR/hXlZSLoq2Wpct/0txZ28=
+--- a/proxy/tun/handler.go
++++ b/proxy/tun/handler.go
+@@ -35,6 +35,7 @@
+ 	sniffingRequest session.SniffingRequest
+ 	uplinkCounter   stats.Counter
+ 	downlinkCounter stats.Counter
++	uplinkPacer     *hrayUplinkPacer
+ }
+ 
+ type tunUDPStatsWriter struct {
+@@ -99,6 +100,7 @@
+ 	t.ctx = core.ToBackgroundDetachedContext(ctx)
+ 	t.policyManager = pm
+ 	t.dispatcher = dispatcher
++	t.uplinkPacer = newHrayUplinkPacer(t.ctx)
+ 
+ 	if len(t.tag) > 0 && pm.ForSystem().Stats.InboundUplink {
+ 		statsManager := core.MustFromContext(ctx).GetFeature(stats.ManagerType()).(stats.Manager)
+@@ -215,7 +217,11 @@
+ 	// to close, send completion packets back to the network, and cleanup
+ 	defer conn.Close()
+ 
+-	ctx, cancel := context.WithCancel(t.ctx)
++	parent := t.ctx
++	if t.uplinkPacer != nil && destination.Network == net.Network_TCP {
++		parent = t.uplinkPacer.ctx
++	}
++	ctx, cancel := context.WithCancel(parent)
+ 	defer cancel()
+ 	ctx = c.ContextWithID(ctx, session.NewID())
+ 
+@@ -246,7 +252,11 @@
+ 	errors.LogInfo(ctx, "processing from ", source, " to ", destination)
+ 
+ 	// both kinds of connection are buf.Reader and buf.Writer, what they carry is counted on the way
+-	reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(conn), Counter: t.uplinkCounter}
++	uplink := buf.NewReader(conn)
++	if t.uplinkPacer != nil && destination.Network == net.Network_TCP {
++		uplink = &hrayPacedReader{ctx: ctx, conn: conn, pacer: t.uplinkPacer}
++	}
++	reader := &buf.TimeoutWrapperReader{Reader: uplink, Counter: t.uplinkCounter}
+ 	writer := buf.NewWriter(conn)
+ 	if destination.Network != net.Network_UDP {
+ 		writer = &TCPWriter{Writer: writer, Counter: t.downlinkCounter}
+@@ -265,6 +275,9 @@
+ 
+ // Close implements common.Closable.
+ func (t *Handler) Close() error {
++	if t.uplinkPacer != nil {
++		t.uplinkPacer.cancel()
++	}
+ 	return errors.Combine(common.CloseIfExists(t.stack), common.CloseIfExists(t.tun))
+ }
+ 
+--- a/proxy/tun/hray_uplink.go
++++ b/proxy/tun/hray_uplink.go
+@@ -0,0 +1,52 @@
++package tun
++
++import (
++	"context"
++	"io"
++	"strconv"
++
++	"github.com/xtls/xray-core/common/buf"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/common/platform"
++	"golang.org/x/time/rate"
++)
++
++type hrayUplinkPacer struct {
++	ctx     context.Context
++	cancel  context.CancelFunc
++	limiter *rate.Limiter
++}
++
++func newHrayUplinkPacer(ctx context.Context) *hrayUplinkPacer {
++	raw := platform.NewEnvFlag("hray.uplink.kibps").GetValue(func() string { return "0" })
++	value, err := strconv.Atoi(raw)
++	if err != nil || value < 32 || value > 32768 {
++		return nil
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	errors.LogDebug(ctx, "hray.uplink.pacing kib_per_sec=", value)
++	return &hrayUplinkPacer{ctx: ctx, cancel: cancel, limiter: rate.NewLimiter(rate.Limit(value*1024), buf.Size)}
++}
++
++// Bound each read instead of emptying the TUN TCP receive queue. Waiting here
++// slows the producer before routing/TLS and does not block the TUN packet loop.
++type hrayPacedReader struct {
++	ctx   context.Context
++	conn  io.Reader
++	pacer *hrayUplinkPacer
++}
++
++func (r *hrayPacedReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
++	if err := r.ctx.Err(); err != nil {
++		return nil, err
++	}
++	block, readErr := buf.ReadBuffer(r.conn)
++	if block == nil {
++		return nil, readErr
++	}
++	if err := r.pacer.limiter.WaitN(r.ctx, int(block.Len())); err != nil {
++		block.Release()
++		return nil, err
++	}
++	return buf.MultiBuffer{block}, readErr
++}
+--- a/proxy/tun/hray_uplink_test.go
++++ b/proxy/tun/hray_uplink_test.go
+@@ -0,0 +1,66 @@
++package tun
++
++import (
++	"bytes"
++	"context"
++	"errors"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/xtls/xray-core/common/buf"
++)
++
++func TestHrayUplinkSharesOneBudgetAcrossReaders(t *testing.T) {
++	t.Setenv("hray.uplink.kibps", "32")
++	pacer := newHrayUplinkPacer(context.Background())
++	if pacer == nil {
++		t.Fatal("configured pacer must be enabled")
++	}
++	synctest.Test(t, func(t *testing.T) {
++		defer pacer.cancel()
++		payload := bytes.Repeat([]byte{7}, buf.Size)
++		read := func() {
++			t.Helper()
++			reader := hrayPacedReader{ctx: pacer.ctx, conn: bytes.NewReader(payload), pacer: pacer}
++			blocks, err := reader.ReadMultiBuffer()
++			defer buf.ReleaseMulti(blocks)
++			if err != nil || len(blocks) != 1 || !bytes.Equal(blocks[0].Bytes(), payload) {
++				t.Fatalf("pacer changed a read: len=%d err=%v", blocks.Len(), err)
++			}
++		}
++		start := time.Now()
++		read()
++		if elapsed := time.Since(start); elapsed != 0 {
++			t.Fatalf("first read took %s", elapsed)
++		}
++		read()
++		want := time.Duration(buf.Size) * time.Second / (32 * 1024)
++		if elapsed := time.Since(start); elapsed != want {
++			t.Fatalf("second reader took %s, want %s from shared budget", elapsed, want)
++		}
++	})
++}
++
++func TestHrayUplinkCancellationReleasesWaitingReader(t *testing.T) {
++	t.Setenv("hray.uplink.kibps", "32")
++	pacer := newHrayUplinkPacer(context.Background())
++	synctest.Test(t, func(t *testing.T) {
++		defer pacer.cancel()
++		pacer.limiter.AllowN(time.Now(), buf.Size)
++		reader := hrayPacedReader{
++			ctx: pacer.ctx, conn: bytes.NewReader(make([]byte, buf.Size)), pacer: pacer,
++		}
++		result := make(chan error, 1)
++		go func() {
++			blocks, err := reader.ReadMultiBuffer()
++			buf.ReleaseMulti(blocks)
++			result <- err
++		}()
++		synctest.Wait()
++		pacer.cancel()
++		if err := <-result; !errors.Is(err, context.Canceled) {
++			t.Fatalf("blocked reader returned %v, want cancellation", err)
++		}
++	})
++}
+--- a/transport/internet/tcp/dialer.go
++++ b/transport/internet/tcp/dialer.go
+@@ -5,10 +5,12 @@
+ 	gotls "crypto/tls"
+ 	"slices"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/xtls/xray-core/common"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/platform"
+ 	"github.com/xtls/xray-core/common/session"
+ 	"github.com/xtls/xray-core/transport/internet"
+ 	"github.com/xtls/xray-core/transport/internet/reality"
+@@ -19,6 +21,14 @@
+ // Dial dials a new TCP connection to the given destination.
+ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+ 	errors.LogInfo(ctx, "dialing TCP to ", dest)
++	tlsSettings := tls.ConfigFromStreamSettings(streamSettings)
++	realitySettings := reality.ConfigFromStreamSettings(streamSettings)
++	if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" &&
++		(tlsSettings != nil || realitySettings != nil) {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, 6*time.Second)
++		defer cancel()
++	}
+ 	var conn net.Conn
+ 	var err error
+ 	if streamSettings.FinalMask != nil {
+@@ -29,8 +39,7 @@
+ 	if err != nil {
+ 		return nil, errors.New("failed to dial to dest").Base(err)
+ 	}
+-
+-	if config := tls.ConfigFromStreamSettings(streamSettings); config != nil {
++	if config := tlsSettings; config != nil {
+ 		mitmServerName := session.MitmServerNameFromContext(ctx)
+ 		mitmAlpn11 := session.MitmAlpn11FromContext(ctx)
+ 		var tlsConfig *gotls.Config
+@@ -82,6 +91,7 @@
+ 			err = conn.(*tls.Conn).HandshakeContext(ctx)
+ 		}
+ 		if err != nil {
++			conn.Close()
+ 			if isFromMitmVerify {
+ 				return nil, errors.New("MITM freedom RAW TLS: failed to verify Domain Fronting certificate from " + mitmServerName).Base(err)
+ 			}
+@@ -92,7 +102,7 @@
+ 			conn.Close()
+ 			return nil, errors.New("MITM freedom RAW TLS: unexpected Negotiated Protocol (" + negotiatedProtocol + ") with " + mitmServerName)
+ 		}
+-	} else if config := reality.ConfigFromStreamSettings(streamSettings); config != nil {
++	} else if config := realitySettings; config != nil {
+ 		if conn, err = reality.UClient(conn, config, ctx, dest); err != nil {
+ 			return nil, err
+ 		}
+--- a/transport/internet/reality/reality.go
++++ b/transport/internet/reality/reality.go
+@@ -199,6 +199,7 @@
+ 		copy(hello.Raw[39:], hello.SessionId)
+ 	}
+ 	if err := uConn.HandshakeContext(ctx); err != nil {
++		uConn.Close()
+ 		return nil, err
+ 	}
+ 	if config.Show {

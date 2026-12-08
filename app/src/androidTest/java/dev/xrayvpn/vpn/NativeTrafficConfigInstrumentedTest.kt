@@ -57,15 +57,24 @@ class NativeTrafficConfigInstrumentedTest {
         validate(compiled, "imported graph")
     }
 
+    @Test fun uplinkPacingExportsAnExplicitOffValueForTheNextCoreStart() {
+        fun limit(config: String) = JSONObject(config).getJSONObject("env").getString("hray.uplink.kibps")
+        val paced = XrayConfig.create(node, CoreTrafficOptions(tcpUplinkKibPerSecond = 470))
+        assertEquals("470", limit(paced))
+        assertEquals("0", limit(XrayConfig.create(node)))
+        validate(paced, "TCP uplink pacing")
+    }
+
     @Test fun fastOpenIsOptInAndDisabledWithFragmentation() {
         val vision = node.copy(flow = "xtls-rprx-vision")
         val experiment = CoreTrafficOptions(fastTcpHandshake = true)
-        val config = XrayConfig.create(vision, experiment, dns = CoreDnsOptions(enabled = true))
+        val config = XrayConfig.create(node, experiment, dns = CoreDnsOptions(enabled = true))
         val json = JSONObject(config)
         assertTrue(json.getJSONArray("outbounds").getJSONObject(0).getJSONObject("streamSettings")
             .getJSONObject("sockopt").getBoolean("tcpFastOpen"))
-        assertTrue(!XrayConfig.create(vision).contains("tcpFastOpen"))
-        assertTrue(!XrayConfig.create(vision, experiment.copy(fragmentEnabled = true)).contains("tcpFastOpen"))
+        assertTrue(!XrayConfig.create(node).contains("tcpFastOpen"))
+        assertTrue(!XrayConfig.create(vision, experiment).contains("tcpFastOpen"))
+        assertTrue(!XrayConfig.create(node, experiment.copy(fragmentEnabled = true)).contains("tcpFastOpen"))
         validate(config, "TCP Fast Open")
     }
 
@@ -87,9 +96,32 @@ class NativeTrafficConfigInstrumentedTest {
         assertEquals(1, rule.getJSONArray("process").length())
         assertEquals("10200", rule.getJSONArray("process").getString(0))
         assertTrue(!XrayConfig.create(reality, appPolicies = owners).contains(TELEGRAM_WARM_TAG))
-        assertTrue(!XrayConfig.create(reality, experimental.copy(fastTcpHandshake = true), appPolicies = owners)
+        assertTrue(XrayConfig.create(reality, experimental.copy(fastTcpHandshake = true), appPolicies = owners)
             .contains(TELEGRAM_WARM_TAG))
         validate(config, "Telegram startup warm")
+    }
+
+    @Test fun appOverridesDoNotShareTheWarmOutboundTag() {
+        val reality = node.copy(security = "reality", flow = "xtls-rprx-vision",
+            fingerprint = "chrome", serverName = "example.com",
+            publicKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        val owners = listOf(
+            AppTcpPolicy(10200, false, false, "org.telegram.messenger", warmTelegram = true),
+            AppTcpPolicy(10201, false, false, "org.hgram", warmTelegram = true, server = node),
+            AppTcpPolicy(10202, false, false, "com.android.chrome", warmTelegram = true, fragment = true),
+        )
+        val config = XrayConfig.create(reality, CoreTrafficOptions(warmTelegramOnConnect = true), appPolicies = owners)
+        val root = JSONObject(config)
+        val outbounds = root.getJSONArray("outbounds")
+        val tags = (0 until outbounds.length()).map { outbounds.getJSONObject(it).getString("tag") }
+        assertEquals(tags.size, tags.toSet().size)
+        assertTrue(TELEGRAM_WARM_TAG in tags)
+        val rules = root.getJSONObject("routing").getJSONArray("rules")
+        val warmRules = (0 until rules.length()).map(rules::getJSONObject)
+            .filter { it.optString("outboundTag") == TELEGRAM_WARM_TAG }
+        assertEquals(1, warmRules.size)
+        assertEquals("10200", warmRules.single().getJSONArray("process").getString(0))
+        validate(config, "warm and app overrides")
     }
 
     private fun validate(config: String, label: String) {

@@ -213,10 +213,9 @@ internal fun SettingsListScreen(
                 latencyReport?.let { report ->
                     Text(
                         if (report.degraded) {
-                            "Много соединений дольше секунды — так выглядит потеря первых SYN " +
-                                "у оператора или узла. Попробуйте другой узел и повторите замер."
+                            "Много медленных или неудачных соединений. Сравните с другим узлом или сетью."
                         } else {
-                            "Задержка ровная: новые соединения не ждут повторных SYN."
+                            "В этой серии большинство новых соединений установилось быстро."
                         },
                         style = MaterialTheme.typography.bodySmall.copy(letterSpacing = 0.sp),
                         color = if (report.degraded) MaterialTheme.colorScheme.error

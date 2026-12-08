@@ -18,6 +18,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal class XrayEngine(
     private val service: VpnService,
     private val tun: ParcelFileDescriptor,
+    private val tunMtu: Int,
     bootstrapDns: String,
     policies: List<AppTcpPolicy>,
 ) : VpnCoreEngine {
@@ -38,6 +39,7 @@ internal class XrayEngine(
     override fun start(config: CoreConfig, capture: JournalCapture?) {
         check(!nativeMayBeRunning && !dnsNeedsReset)
         val xrayConfig = TraceLogger.measure(TraceLayer.TRANS, "xray_config_parse") { JSONObject(config.json) }
+        xrayConfig.applyEstablishedTunMtu(tunMtu)
         val environment = xrayConfig.optJSONObject("env") ?: JSONObject()
         TraceLogger.measure(TraceLayer.ADAPTER, "geodata_prepare") {
             SubscriptionGeoData.installIfNeeded(service, xrayConfig)

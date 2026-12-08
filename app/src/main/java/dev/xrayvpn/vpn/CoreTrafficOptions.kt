@@ -25,6 +25,7 @@ internal data class CoreTrafficOptions(
     val icmpUdp443: Boolean = false,
     val udpMux: Boolean = false,
     val fastDialBudget: Boolean = false,
+    val tcpUplinkKibPerSecond: Int = 0,
 ) {
     fun validate() {
         require(muxTcp in -1..128) { "TCP Mux concurrency must be between -1 and 128" }
@@ -43,6 +44,9 @@ internal data class CoreTrafficOptions(
             "TCP keepalive cannot be disabled and overridden at the same time"
         }
         require(tcpUserTimeoutMs in 0..600_000) { "TCP user timeout must be between 0 and 600000 ms" }
+        require(tcpUplinkKibPerSecond == 0 || tcpUplinkKibPerSecond in 32..32_768) {
+            "TCP uplink limit must be zero or between 32 and 32768 KiB/s"
+        }
     }
 
     internal fun validateFor(profile: VlessProfile) {

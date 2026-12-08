@@ -95,6 +95,7 @@ internal object XrayConfig {
                 "hray.warm.refill" to options.warmRefill.toString(),
                 "hray.dial.fast" to options.fastDialBudget.toString(),
                 "hray.icmp.reject443" to icmpReject.toString(),
+                "hray.uplink.kibps" to options.tcpUplinkKibPerSecond.toString(),
                 "hray.settings" to featureLine,
             ),
             "policy" to json("levels" to json("0" to advanced.policy.toNative())),

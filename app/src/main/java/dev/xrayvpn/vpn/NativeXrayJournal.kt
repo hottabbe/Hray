@@ -599,6 +599,7 @@ private val HRAY_TRACE_TAGS = listOf(
     "hray.settings" to "xray_hray_settings",
     "hray.flow" to "xray_hray_flow",
     "hray.dial.fast" to "xray_hray_dial_fast",
+    "hray.uplink.pacing" to "xray_hray_uplink_pacing",
     "hray.icmp.reject443" to "xray_hray_icmp_reject443",
     "hray.udp443.icmp" to "xray_hray_udp443_icmp",
     "hray.udp443.predial" to "xray_hray_udp443_predial",

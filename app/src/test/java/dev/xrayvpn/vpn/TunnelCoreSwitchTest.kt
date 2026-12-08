@@ -27,6 +27,14 @@ class TunnelCoreSwitchTest {
         assertEquals(listOf("stop", "start:recovery"), core.calls.takeLast(2))
     }
 
+    @Test fun underlayRecoveryRestartsLastCommittedProfileAfterSwitch() {
+        val core = FakeCore()
+        assertEquals(SwitchResult.Committed, core.switchTo("second") { false })
+
+        assertEquals(SwitchResult.Committed, core.manager.restartCurrent { false })
+        assertEquals(listOf("start:first", "stop", "start:second", "stop", "start:second"), core.calls)
+    }
+
     @Test fun unconfirmedStopPreventsStartingAnyCandidate() {
         val core = FakeCore()
         core.failStop = { true }
