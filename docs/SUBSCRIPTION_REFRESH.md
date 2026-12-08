@@ -1,6 +1,8 @@
 # HWID and subscription refresh
 
-Hray sends `x-device-os: Android`, `x-ver-os` and `x-device-model` alongside `x-hwid` on requests for subscriptions imported with device binding. Starting with 0.8.9-test, new imports use a stable 36-character UUID derived from the installation secret and exact subscription URL. Existing subscriptions without a stored format continue using their original 64-character ID on manual and scheduled refreshes. All device headers stay on the initial HTTPS origin, including port. No IMEI, serial, Android ID, or spoofed user agent is used.
+Hray sends `x-device-os: Android`, `x-ver-os` and `x-device-model` alongside `x-hwid` on requests for subscriptions imported with device binding. New bindings use a 36-character UUID derived from a hash of Android's `ANDROID_ID` and the exact subscription URL. The raw Android ID is never sent. Android scopes it to the device, Android user profile and app signing key. It normally survives app updates and reinstalls with the same signing key, but can change after a factory reset or a signing-key change. All device headers stay on the initial HTTPS origin, including port. No IMEI, serial, or spoofed user agent is used.
+
+Existing saved subscriptions continue sending their original HWID on manual and scheduled refreshes. Older bindings derived from a random installation secret cannot be reconstructed from Android ID if the original data is gone. For a saved subscription in that state, manual refresh lets you recover the binding by supplying the original HWID.
 
 The compact ID leaves more room in Telegram's 64-byte `callback_data` for bots that embed a full HWID with an action prefix. It does not fix every callback layout or remove existing device rows from the panel. Do not delete/re-add a bound subscription without first checking the provider's device quota and ability to remove the old row.
 

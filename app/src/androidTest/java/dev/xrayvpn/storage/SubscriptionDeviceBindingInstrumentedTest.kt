@@ -3,6 +3,7 @@ package dev.xrayvpn.storage
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.SharedPreferences
+import android.provider.Settings
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import java.util.UUID
@@ -40,6 +41,25 @@ class SubscriptionDeviceBindingInstrumentedTest {
             assertEquals(subscriptionDeviceId(seed, url, row.hwidFormat), reopened.deviceIdForRefresh(row))
             assertNotEquals(subscriptionDeviceId("different-installation", url, row.hwidFormat), row.boundDeviceId)
         }
+    }
+
+    @Test
+    fun newBindingsUseAndroidIdAndSurviveLossOfAppPreferences() = withStore { context, prefs ->
+        val url = "https://example.com/sub"
+        val format = HwidFormat.COMPACT_UUID
+        val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        assertTrue(!androidId.isNullOrBlank())
+        val expected = subscriptionDeviceId("android-id:$androidId", url, format)
+
+        assertTrue(prefs.edit().putString("seed", "legacy-installation")
+            .putString("newBindingSeed", "previous-installation").commit())
+        assertEquals(expected, SubscriptionStore(context).deviceIdForImport(url, format))
+
+        assertTrue(prefs.edit().clear().commit())
+        val reopened = SubscriptionStore(context)
+        assertEquals(expected, reopened.deviceIdForImport(url, format))
+        assertNotEquals(expected, reopened.deviceIdForImport("$url/other", format))
+        assertTrue(prefs.all.isEmpty())
     }
 
     @Test

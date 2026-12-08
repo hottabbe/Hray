@@ -1,6 +1,7 @@
 package dev.xrayvpn.storage
 
 import android.content.Context
+import android.provider.Settings
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.AtomicFile
@@ -11,7 +12,6 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileNotFoundException
 import java.security.KeyStore
-import java.util.UUID
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -85,18 +85,16 @@ internal object SavedSubscriptionJson {
 
 internal class MissingSubscriptionDeviceId : IllegalStateException()
 
-internal class SubscriptionStore(context: Context) {
+internal class SubscriptionStore(private val context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "subscriptions.v1"))
     private val prefs = context.getSharedPreferences("subscription_device", Context.MODE_PRIVATE)
 
-    // A random installation secret, not Android ID, IMEI, serial, or device model.
-    // Keep it even after a failed import so retrying does not use another slot.
+    // On API 26+ ANDROID_ID is scoped to the signing key, Android user and device.
+    // Only the subscription-specific hash is sent to the provider.
     fun deviceIdForImport(url: String, format: HwidFormat): String {
-        val seed = legacyDeviceSeed() ?: prefs.getString("newBindingSeed", null) ?: UUID.randomUUID().toString().also {
-            // A new import must not replace the legacy seed used to recover older bindings.
-            check(prefs.edit().putString("newBindingSeed", it).commit())
-        }
-        return subscriptionDeviceId(seed, url, format)
+        val androidId = Settings.Secure.getString(context.contentResolver, Settings.Secure.ANDROID_ID)
+        check(!androidId.isNullOrBlank()) { "Android ID unavailable for a new subscription binding" }
+        return subscriptionDeviceId("android-id:$androidId", url, format)
     }
 
     fun deviceIdForRefresh(source: SavedSubscription, originalDeviceId: String? = null): String? {

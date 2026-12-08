@@ -55,7 +55,7 @@ internal class SubscriptionRepository(context: Context) {
         id: String, url: String, bindDevice: Boolean, hwidFormat: HwidFormat, nodesOnly: Boolean,
         parse: (String, Boolean) -> Unit,
     ): SavedSubscription {
-        val deviceId = if (bindDevice) synchronized(deviceLock) { store.deviceIdForImport(url, hwidFormat) } else null
+        val deviceId = if (bindDevice) store.deviceIdForImport(url, hwidFormat) else null
         return download(id, url, deviceId, hwidFormat, nodesOnly, parse)
     }
 
@@ -92,7 +92,6 @@ internal class SubscriptionRepository(context: Context) {
     companion object {
         private val mutex = Mutex()
         private val refreshMutex = Mutex()
-        private val deviceLock = Any()
         private val mutableChanges = MutableStateFlow(0L)
         val changes = mutableChanges.asStateFlow()
     }
