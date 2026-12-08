@@ -26,6 +26,7 @@ internal class SavedSubscription(
     val refreshedAtMillis: Long = 0,
     val hwidFormat: HwidFormat = HwidFormat.LEGACY_HEX,
     val nodesOnly: Boolean = false,
+    val boundDeviceId: String? = null,
 )
 
 internal object SavedSubscriptionJson {
@@ -39,11 +40,13 @@ internal object SavedSubscriptionJson {
         hwidFormat = if (row.has("hwidFormat")) HwidFormat.fromWireValue(row.getInt("hwidFormat"))
             else HwidFormat.LEGACY_HEX,
         nodesOnly = row.optBoolean("nodesOnly"),
+        boundDeviceId = (row.opt("boundDeviceId") as? String)?.takeIf { it.isNotBlank() },
     )
 
     fun encode(source: SavedSubscription): JSONObject =
         JSONObject().put("id", source.id).put("url", source.url).put("body", source.body)
             .put("bindDevice", source.bindDevice).apply {
+                if (source.bindDevice) put("boundDeviceId", source.boundDeviceId)
                 if (source.hwidFormat != HwidFormat.LEGACY_HEX) put("hwidFormat", source.hwidFormat.wireValue)
                 if (source.nodesOnly) put("nodesOnly", true)
                 if (source.refreshedAtMillis > 0) put("refreshedAtMillis", source.refreshedAtMillis)
@@ -80,18 +83,30 @@ internal object SavedSubscriptionJson {
     }
 }
 
+internal class MissingSubscriptionDeviceId : IllegalStateException()
+
 internal class SubscriptionStore(context: Context) {
     private val file = AtomicFile(File(context.noBackupFilesDir, "subscriptions.v1"))
     private val prefs = context.getSharedPreferences("subscription_device", Context.MODE_PRIVATE)
 
     // A random installation secret, not Android ID, IMEI, serial, or device model.
     // Keep it even after a failed import so retrying does not use another slot.
-    fun deviceId(url: String, format: HwidFormat): String {
-        val seed = prefs.getString("seed", null) ?: UUID.randomUUID().toString().also {
-            check(prefs.edit().putString("seed", it).commit())
+    fun deviceIdForImport(url: String, format: HwidFormat): String {
+        val seed = legacyDeviceSeed() ?: prefs.getString("newBindingSeed", null) ?: UUID.randomUUID().toString().also {
+            // A new import must not replace the legacy seed used to recover older bindings.
+            check(prefs.edit().putString("newBindingSeed", it).commit())
         }
         return subscriptionDeviceId(seed, url, format)
     }
+
+    fun deviceIdForRefresh(source: SavedSubscription): String? {
+        if (!source.bindDevice) return null
+        source.boundDeviceId?.let { return it }
+        val seed = legacyDeviceSeed() ?: throw MissingSubscriptionDeviceId()
+        return subscriptionDeviceId(seed, source.url, source.hwidFormat)
+    }
+
+    private fun legacyDeviceSeed(): String? = prefs.getString("seed", null)?.takeIf { it.isNotBlank() }
 
     fun read(): List<SavedSubscription> {
         val bytes = try {

@@ -38,6 +38,7 @@ import dev.xrayvpn.profiles.XrayJsonSubscription
 import dev.xrayvpn.profiles.XrayYamlImport
 import dev.xrayvpn.storage.SavedSubscription
 import dev.xrayvpn.storage.HwidFormat
+import dev.xrayvpn.storage.MissingSubscriptionDeviceId
 import dev.xrayvpn.storage.NotificationSettings
 import dev.xrayvpn.storage.NotificationSettingsStore
 import dev.xrayvpn.storage.ServerSettingsStore
@@ -563,7 +564,7 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
             }
             val source = withContext(Dispatchers.IO) {
                 importStage("загрузка подписки") {
-                    subscriptions.download(UUID.randomUUID().toString(), url, bindDevice, HwidFormat.COMPACT_UUID,
+                    subscriptions.downloadNew(UUID.randomUUID().toString(), url, bindDevice, HwidFormat.COMPACT_UUID,
                         nodesOnly, ::parseDownloadedProfiles)
                 }
             }
@@ -734,6 +735,8 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 work()
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (_: MissingSubscriptionDeviceId) {
+                error = "Прежний HWID недоступен. Подписка и узлы сохранены, новый слот не занят"
             } catch (failure: FetchFailure) {
                 error = failure.userMessage()
             } catch (failure: ImportFailure) {

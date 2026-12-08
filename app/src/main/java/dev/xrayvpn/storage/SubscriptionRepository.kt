@@ -41,19 +41,28 @@ internal class SubscriptionRepository(context: Context) {
                     old.refreshedAtMillis, System.currentTimeMillis(), automaticInterval,
                 )
             ) return@withLock
-            val updated = download(old.id, old.url, old.bindDevice, old.hwidFormat, old.nodesOnly, parse)
+            val updated = download(
+                old.id, old.url, store.deviceIdForRefresh(old), old.hwidFormat, old.nodesOnly, parse,
+            )
             currentCoroutineContext().ensureActive()
             // Re-read at commit time: a foreground deletion must not resurrect a subscription.
             change { rows -> rows.map { if (it.id == old.id) updated else it } }
         }
     }
 
-    fun download(
+    fun downloadNew(
         id: String, url: String, bindDevice: Boolean, hwidFormat: HwidFormat, nodesOnly: Boolean,
         parse: (String, Boolean) -> Unit,
     ): SavedSubscription {
-        val deviceId = if (bindDevice) synchronized(deviceLock) { store.deviceId(url, hwidFormat) } else null
-        val metadata = if (bindDevice) HwidMetadata(
+        val deviceId = if (bindDevice) synchronized(deviceLock) { store.deviceIdForImport(url, hwidFormat) } else null
+        return download(id, url, deviceId, hwidFormat, nodesOnly, parse)
+    }
+
+    private fun download(
+        id: String, url: String, deviceId: String?, hwidFormat: HwidFormat, nodesOnly: Boolean,
+        parse: (String, Boolean) -> Unit,
+    ): SavedSubscription {
+        val metadata = if (deviceId != null) HwidMetadata(
             osVersion = Build.VERSION.RELEASE?.takeUnless { it.isBlank() || it.equals("unknown", true) }
                 ?: Build.VERSION.SDK_INT.toString(),
             deviceModel = Build.MODEL?.takeUnless { it.isBlank() || it.equals("unknown", true) } ?: "Android device",
@@ -61,7 +70,8 @@ internal class SubscriptionRepository(context: Context) {
         val content = SubscriptionFetcher.fetchDetails(url, deviceId, metadata)
         parse(content.body, nodesOnly)
         return SavedSubscription(
-            id, url, content.body, bindDevice, content.metadata, System.currentTimeMillis(), hwidFormat, nodesOnly,
+            id, url, content.body, deviceId != null, content.metadata, System.currentTimeMillis(), hwidFormat, nodesOnly,
+            boundDeviceId = deviceId,
         )
     }
 
