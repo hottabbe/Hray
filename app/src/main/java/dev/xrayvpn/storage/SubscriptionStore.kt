@@ -99,11 +99,11 @@ internal class SubscriptionStore(context: Context) {
         return subscriptionDeviceId(seed, url, format)
     }
 
-    fun deviceIdForRefresh(source: SavedSubscription): String? {
+    fun deviceIdForRefresh(source: SavedSubscription, originalDeviceId: String? = null): String? {
         if (!source.bindDevice) return null
         source.boundDeviceId?.let { return it }
-        val seed = legacyDeviceSeed() ?: throw MissingSubscriptionDeviceId()
-        return subscriptionDeviceId(seed, source.url, source.hwidFormat)
+        legacyDeviceSeed()?.let { return subscriptionDeviceId(it, source.url, source.hwidFormat) }
+        return originalDeviceId?.takeIf(source.hwidFormat::accepts) ?: throw MissingSubscriptionDeviceId()
     }
 
     private fun legacyDeviceSeed(): String? = prefs.getString("seed", null)?.takeIf { it.isNotBlank() }

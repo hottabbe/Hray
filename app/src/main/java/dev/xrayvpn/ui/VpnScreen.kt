@@ -466,6 +466,34 @@ internal fun VpnScreen(
             }
         detail?.takeIf { external == null }?.let { profile -> ProfileDetails(profile, { detail = null }, { detail = null; qr = profile }) }
         qr?.takeIf { external == null }?.let { ProfileQr(it) { qr = null } }
+        model.hwidRecoveryGroup?.takeIf { external == null }?.let { group ->
+            var originalId by remember(group.source.id) { mutableStateOf("") }
+            val id = originalId.trim()
+            AlertDialog(
+                onDismissRequest = model::dismissHwidRecovery,
+                title = { Text("Восстановить HWID") },
+                text = {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text("Введите полный прежний HWID этого устройства из кабинета провайдера. Hray отправит его при обновлении и сохранит только после успешной загрузки подписки.")
+                        TextField(
+                            value = originalId,
+                            onValueChange = { originalId = it },
+                            label = { Text("Прежний HWID") },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                            visualTransformation = PasswordVisualTransformation(),
+                        )
+                    }
+                },
+                dismissButton = { TextButton(onClick = model::dismissHwidRecovery) { Text("Отмена") } },
+                confirmButton = {
+                    TextButton(
+                        onClick = { model.refresh(group, originalDeviceId = id) },
+                        enabled = !model.busy && group.source.hwidFormat.accepts(id),
+                    ) { Text("Обновить подписку") }
+                },
+            )
+        }
         deletion?.takeIf { external == null }?.let { group ->
             AlertDialog(
                 onDismissRequest = { deletion = null },

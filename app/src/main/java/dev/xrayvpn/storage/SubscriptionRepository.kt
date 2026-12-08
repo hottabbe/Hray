@@ -31,6 +31,7 @@ internal class SubscriptionRepository(context: Context) {
     suspend fun refresh(
         id: String,
         automaticInterval: Int? = null,
+        originalDeviceId: String? = null,
         parse: (String, Boolean) -> Unit = { body, nodesOnly ->
             require(SubscriptionParser.parse(body, nodesOnly).isNotEmpty())
         },
@@ -42,7 +43,7 @@ internal class SubscriptionRepository(context: Context) {
                 )
             ) return@withLock
             val updated = download(
-                old.id, old.url, store.deviceIdForRefresh(old), old.hwidFormat, old.nodesOnly, parse,
+                old.id, old.url, store.deviceIdForRefresh(old, originalDeviceId), old.hwidFormat, old.nodesOnly, parse,
             )
             currentCoroutineContext().ensureActive()
             // Re-read at commit time: a foreground deletion must not resurrect a subscription.

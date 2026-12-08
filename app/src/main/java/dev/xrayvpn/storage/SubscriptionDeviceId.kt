@@ -4,8 +4,11 @@ import java.nio.ByteBuffer
 import java.security.MessageDigest
 import java.util.UUID
 
-internal enum class HwidFormat(val wireValue: Int) {
-    LEGACY_HEX(1), COMPACT_UUID(2);
+internal enum class HwidFormat(val wireValue: Int, private val pattern: Regex) {
+    LEGACY_HEX(1, Regex("[0-9a-f]{64}")),
+    COMPACT_UUID(2, Regex("[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"));
+
+    fun accepts(value: String): Boolean = pattern.matches(value)
 
     companion object {
         fun fromWireValue(value: Int): HwidFormat = entries.first { it.wireValue == value }

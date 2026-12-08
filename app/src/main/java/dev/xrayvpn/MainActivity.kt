@@ -364,6 +364,8 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     var busy by mutableStateOf(false)
         private set
     var error by mutableStateOf<String?>(null)
+    var hwidRecoveryGroup by mutableStateOf<ProfileGroup?>(null)
+        private set
     var canRetryNodesOnly by mutableStateOf(false)
         private set
     // Keep just the latest rejected foreground response in memory, not in logs or preferences.
@@ -574,12 +576,24 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
             importRevision++
         }
 
-    fun refresh(group: ProfileGroup) {
+    fun dismissHwidRecovery() {
+        hwidRecoveryGroup = null
+    }
+
+    fun refresh(group: ProfileGroup, originalDeviceId: String? = null) {
         // A refresh may run while the tunnel is Active, but never during a tunnel transition.
         if (TunnelSession.status.value !in listOf(TunnelStatus.Idle, TunnelStatus.Failed, TunnelStatus.Active)) return
         runOperation("Не удалось обновить подписку. Предыдущие узлы сохранены") {
             if (group.source.url.isEmpty()) return@runOperation
-            subscriptions.refresh(group.source.id, parse = ::parseDownloadedProfiles)
+            hwidRecoveryGroup = null
+            try {
+                subscriptions.refresh(
+                    group.source.id, originalDeviceId = originalDeviceId, parse = ::parseDownloadedProfiles,
+                )
+            } catch (_: MissingSubscriptionDeviceId) {
+                hwidRecoveryGroup = group
+                return@runOperation
+            }
             reloadGroups()
             validateSelection()
         }
@@ -735,8 +749,6 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 work()
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: MissingSubscriptionDeviceId) {
-                error = "Прежний HWID недоступен. Подписка и узлы сохранены, новый слот не занят"
             } catch (failure: FetchFailure) {
                 error = failure.userMessage()
             } catch (failure: ImportFailure) {

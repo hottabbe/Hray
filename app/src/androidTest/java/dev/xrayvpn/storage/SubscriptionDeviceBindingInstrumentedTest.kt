@@ -56,6 +56,28 @@ class SubscriptionDeviceBindingInstrumentedTest {
         assertNull(reopened.deviceIdForRefresh(SavedSubscription("unbound", url, "cached")))
     }
 
+    @Test
+    fun usesTheSuppliedOriginalIdOnlyForAnUnrecoverableBinding() = withStore { context, prefs ->
+        val url = "https://example.com/sub"
+        val store = SubscriptionStore(context)
+        for (format in HwidFormat.entries) {
+            val old = SavedSubscription(format.name, url, "cached", bindDevice = true, hwidFormat = format)
+            val original = subscriptionDeviceId("lost-seed", url, format)
+            assertThrows(MissingSubscriptionDeviceId::class.java) {
+                store.deviceIdForRefresh(old, "not-an-original-id")
+            }
+            assertEquals(original, store.deviceIdForRefresh(old, original))
+            val recovered = SavedSubscription(
+                old.id, old.url, "refreshed", bindDevice = true, hwidFormat = format, boundDeviceId = original,
+            )
+            store.write(listOf(recovered))
+            val reopened = SubscriptionStore(context)
+            assertEquals(original, reopened.deviceIdForRefresh(reopened.read().single()))
+            assertEquals(original, reopened.deviceIdForRefresh(reopened.read().single(), "not-an-original-id"))
+        }
+        assertNull(prefs.getString("seed", null))
+    }
+
     private fun withStore(test: (Context, SharedPreferences) -> Unit) {
         val app = InstrumentationRegistry.getInstrumentation().targetContext
         val name = "subscription_test_${UUID.randomUUID()}"
