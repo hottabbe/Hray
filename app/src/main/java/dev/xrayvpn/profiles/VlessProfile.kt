@@ -49,6 +49,8 @@ data class VlessProfile(
     val mkcp: MkcpSettings? = null,
     /** Optional display-only heading imported from a non-connectable JSON description. */
     val section: String? = null,
+    val realitySpiderPath: String = "",
+    val realityMldsa65Verify: String = "",
 ) {
     internal var subscriptionPlan: SubscriptionPlan? = null
         private set

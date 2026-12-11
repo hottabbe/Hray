@@ -467,12 +467,14 @@ internal object XrayJsonSubscription {
             }
         } else if (security == "reality") {
             (params ?: throw UnsupportedConfig).apply {
-                only("serverName", "fingerprint", "publicKey", "password", "shortId", "spiderX", "show")
-                checkSupported(!bool("show") && string("spiderX") in setOf("", "/"))
+                only("serverName", "fingerprint", "publicKey", "password", "shortId", "spiderX", "mldsa65Verify", "show")
+                checkSupported(!bool("show"))
                 options["sni"] = string("serverName") // Required: the profile cannot infer a REALITY name.
                 options["fp"] = string("fingerprint").lowercase(Locale.ROOT)
                 options["pbk"] = oneString("password", "publicKey")
                 options["sid"] = string("shortId")
+                options["spx"] = string("spiderX")
+                options["pqv"] = string("mldsa65Verify")
             }
         }
         return options

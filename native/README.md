@@ -6,6 +6,12 @@ The upstream baseline is [XTLS/libXray v26.11.9 for Android](https://github.com/
 
 The optional `hray.uplink.kibps` setting paces TCP payload read from the TUN before outbound routing. All TUN TCP flows share one budget, including direct routes, and reads wait in chunks of at most 8 KiB. UDP and transport overhead are outside this budget. The setting is off at `0`; the app supplies it on every core start. See the [field results](../docs/PERF_FIELD_2026-12-08.md).
 
+The build also applies [the strict TLS 1.2 patch](hray-tls12.patch). When a TLS config explicitly sets both `minVersion` and `maxVersion` to `1.2`, it uses Go TLS rather than a uTLS browser preset, which would otherwise supply its own advertised versions. Certificate validation stays enabled according to the original config. The patch also rejects ECH and XHTTP with HTTP/3 in this mode. It leaves normal negotiation unchanged. To exercise the version bounds against local servers in the patched core, run `go test ./infra/conf -run '^TestHrayTLS12'`.
+
+[The XHTTP/2 patch](hray-tls12-http2.patch) makes an exception for strict XHTTP with `yandex` and HTTP/2: it retains that uTLS ClientHello and requires the actual connection to negotiate TLS 1.2 and `h2` before sending HTTP. Certificate verification remains in place. Separate download settings and the external browser dialer are rejected for that path.
+
+[The Yandex fingerprint patch](hray-yandex-fingerprint.patch) pins `fp=yandex` to uTLS `HelloChrome_155`. All 20 initial TCP ClientHellos from Yandex Browser Android 26.12.1.118, installed from Google Play and captured at a local endpoint, matched the normalized preset. The comparison covered ordered ciphers and signature algorithms, key-share groups and lengths, ALPN, ALPS, Trust Anchor IDs and GREASE ECH. The browser randomized extension order in every sample. The older `HelloChrome_133` preset did not match. This covers the measured initial TCP handshake; it does not describe QUIC or session resumption.
+
 | File | SHA-256 |
 | --- | --- |
 | `libxray-android.zip` (matches GitHub release digest) | `1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48` |
@@ -16,6 +22,7 @@ The optional `hray.uplink.kibps` setting paces TCP payload read from the TUN bef
 | Hray patched `libXray.aar` with warm pool, accurate flow tx (0.8.6-test, NDK 29.0.14206865) | `bb22b70a01c6bcf3a21caacebf11b401b66c8a6f32c834ad145fb71e77365c61` |
 | Hray patched `libXray.aar` with warm refill, ICMP UDP/443, fast dial budget (0.8.7-test, NDK 29.0.14206865) | `ec07f377ee72aad0fefb7e930521d7f38d9bc55e14dc1cf875a9f4c7cca4d2f0` |
 | Hray patched `libXray.aar` with uplink pacing, warm-pool recovery and RAW handshake deadline (NDK 29.0.14206865) | `a23c2a75213d0c700992a60fa468ef266dbca8293a4bb783af9834264e48d0b2` |
+| Hray patched `libXray.aar` with strict TLS 1.2, XHTTP/2 and Yandex fingerprint (NDK 29.0.14206865) | `441d5fa4b341a46c545d86780169406666ea2df5758165501f9675acfc214608` |
 
 Restore the **unmodified** baseline with `bash native/fetch-libxray.sh`. A byte-for-byte reproducible build is not claimed. See the [upstream recipe](https://github.com/XTLS/libXray/blob/v26.11.9/README.md#build). libXray is MIT; Xray-core is MPL-2.0. See the corresponding licenses in this directory and the [exact Xray-core source](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0).
 

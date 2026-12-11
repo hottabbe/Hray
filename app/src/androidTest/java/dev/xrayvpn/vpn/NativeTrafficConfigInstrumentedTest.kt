@@ -6,11 +6,38 @@ import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.Base64
 
 class NativeTrafficConfigInstrumentedTest {
     private val node = SubscriptionParser.parse(
         "vless://01234567-89ab-4cde-8fab-0123456789ab@vpn.example:443?security=tls&type=tcp",
     ).single()
+
+    @Test fun yandexFingerprintIsAcceptedForTlsAndReality() {
+        val link = "vless://01234567-89ab-4cde-8fab-0123456789ab@vpn.example:443?type=tcp&fp=yandex"
+        val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
+        for ((security, parameters) in listOf("tls" to "", "reality" to "&sni=cover.example&pbk=$key")) {
+            val profile = SubscriptionParser.parse("$link&security=$security$parameters").single()
+            val config = XrayConfig.create(profile)
+            assertTrue(config.contains("\"fingerprint\":\"yandex\""))
+            validate(config, "$security with the Yandex fingerprint")
+        }
+    }
+
+    @Test fun pinnedCoreAcceptsRealityFallbackPathAndVerificationKey() {
+        val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
+        val verify = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(1952) { 1 })
+        val profile = SubscriptionParser.parse(
+            "vless://${node.uuid}@vpn.example:443?security=reality&sni=cover.example&pbk=$key" +
+                "&spx=%2Fdocs%3Fp%3D0-64&pqv=$verify",
+        ).single()
+        val config = XrayConfig.create(profile)
+        val settings = JSONObject(config).getJSONArray("outbounds").getJSONObject(0)
+            .getJSONObject("streamSettings").getJSONObject("realitySettings")
+        assertEquals("/docs?p=0-64", settings.getString("spiderX"))
+        assertEquals(verify, settings.getString("mldsa65Verify"))
+        validate(config, "REALITY fallback path and ML-DSA-65")
+    }
 
     @Test fun pinnedCoreAcceptsDefaultAndAdvancedConfigsWithoutStartingTunnel() {
         validate(XrayConfig.create(node), "baseline")

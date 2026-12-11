@@ -28,6 +28,7 @@ internal object XrayConfig {
         options.validateFor(profile)
         require(mtu in 1280..9000) { "TUN MTU must be between 1280 and 9000 bytes" }
         val plan = profile.subscriptionPlan
+        val nodesByTag = plan?.nodes.orEmpty().associateBy { it.tag }
         val tags = mutableMapOf<String, String>()
         plan?.nodes?.forEachIndexed { i, node ->
             tags[node.tag] = if (node.tag == plan.defaultTag) "proxy"
@@ -40,15 +41,23 @@ internal object XrayConfig {
         val needsDirect = userRules.any { it.action == UserRouteAction.DIRECT }
         val needsBlock = userRules.any { it.action == UserRouteAction.BLOCK }
         val outbounds = if (plan == null) JSONArray().apply {
-            put(outbound(profile, options, "proxy", advanced = advanced))
+            put(outbound(profile, options, "proxy", advanced = advanced, forceTls12 = options.forceTls12))
             if (needsDirect) put(json("tag" to "direct", "protocol" to "freedom"))
             if (needsBlock) put(json("tag" to "block", "protocol" to "blackhole"))
         } else JSONArray().apply {
             plan.nodes.forEach { node ->
                 val dialer = node.dialerTag?.let(tags::getValue)
+                val relay = nodesByTag[node.dialerTag]
+                val overTls12Relay = relay != null && relay.dialerTag == null &&
+                    (relay.profile.transport == VlessTransport.TCP || relay.profile.isHttp2Tls()) &&
+                    relay.profile.security == "tls" && relay.profile.flow.isEmpty()
                 val local = if (node.tag == plan.defaultTag) options else CoreTrafficOptions()
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
-                put(outbound(node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy))
+                put(outbound(
+                    node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
+                    forceTls12 = options.forceTls12,
+                    overTls12Relay = overTls12Relay,
+                ))
             }
             plan.blockTags.forEach { put(json("tag" to tags.getValue(it), "protocol" to "blackhole")) }
             plan.directTags.forEach { put(json("tag" to tags.getValue(it), "protocol" to "freedom")) }
@@ -168,7 +177,7 @@ internal object XrayConfig {
                 sniffing = sniffingEnabled,
                 routeOnly = routeOnly,
             )) { target, targetOptions, tag ->
-                outbound(target.endpointProfile(), targetOptions, tag, advanced = advanced)
+                outbound(target.endpointProfile(), targetOptions, tag, advanced = advanced, forceTls12 = options.forceTls12)
             }
         }.toString()
     }
@@ -188,6 +197,10 @@ internal object XrayConfig {
             ?: this
     }
 
+    private fun VlessProfile.isHttp2Tls(): Boolean =
+        transport == VlessTransport.XHTTP && security == "tls" &&
+            (alpn.isEmpty() || alpn.first() == "h2")
+
     private fun outbound(
         profile: VlessProfile,
         options: CoreTrafficOptions,
@@ -196,7 +209,21 @@ internal object XrayConfig {
         importedFragment: SubscriptionFragment? = null,
         advanced: XrayAdvancedOptions,
         socketStrategy: SocketDomainStrategy = SocketDomainStrategy.AsIs,
+        forceTls12: Boolean,
+        overTls12Relay: Boolean = false,
     ): JSONObject {
+        val needsTls13 = profile.security == "reality" || profile.flow.isNotEmpty()
+        val retainInnerTls13 = overTls12Relay && needsTls13 && profile.transport == VlessTransport.TCP
+        if (forceTls12) {
+            when {
+                needsTls13 && !retainInnerTls13 -> throw Tls12IncompatibleProfile(
+                    "${if (profile.security == "reality") "REALITY" else "Vision"} требует TLS 1.3; " +
+                        "для внешнего TLS 1.2 нужен TLS-ретранслятор (TCP или XHTTP через HTTP/2).",
+                )
+                profile.transport == VlessTransport.XHTTP && profile.alpn == listOf("h3") ->
+                    throw Tls12IncompatibleProfile("XHTTP через HTTP/3 требует TLS 1.3")
+            }
+        }
         val stream = json("security" to profile.security)
         when (profile.transport) {
             VlessTransport.TCP -> stream.put("network", "tcp")
@@ -248,17 +275,32 @@ internal object XrayConfig {
             }
         }
         val settings = json("serverName" to profile.serverName)
-        val fingerprint = advanced.fingerprintFor(profile.fingerprint, profile.security, primary = tag == "proxy")
+        val clampTls = forceTls12 && !retainInnerTls13
+        val browserTls12 = clampTls && profile.isHttp2Tls()
+        val fingerprint = if (clampTls && profile.security == "tls") {
+            if (browserTls12) "yandex" else "unsafe"
+        } else {
+            advanced.fingerprintFor(profile.fingerprint, profile.security, primary = tag == "proxy")
+        }
         if (fingerprint.isNotEmpty() && profile.transport != VlessTransport.MKCP) settings.put("fingerprint", fingerprint)
         when (profile.security) {
             "reality" -> {
                 settings.put("password", profile.publicKey)
                 settings.put("shortId", profile.shortId)
-                // Leave spiderX at the core default; its parser does not handle invalid URLs safely.
+                if (profile.realitySpiderPath.isNotEmpty()) settings.put("spiderX", profile.realitySpiderPath)
+                if (profile.realityMldsa65Verify.isNotEmpty()) settings.put("mldsa65Verify", profile.realityMldsa65Verify)
                 stream.put("realitySettings", settings)
             }
             "tls" -> {
-                if (profile.alpn.isNotEmpty()) settings.put("alpn", JSONArray(profile.alpn))
+                if (browserTls12) {
+                    settings.put("alpn", JSONArray(listOf("h2")))
+                } else if (profile.alpn.isNotEmpty()) {
+                    settings.put("alpn", JSONArray(profile.alpn))
+                }
+                if (clampTls) {
+                    settings.put("minVersion", "1.2")
+                    settings.put("maxVersion", "1.2")
+                }
                 stream.put("tlsSettings", settings)
             }
             "none" -> Unit

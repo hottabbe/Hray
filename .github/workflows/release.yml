@@ -79,6 +79,12 @@ jobs:
             gh release upload "$GITHUB_REF_NAME" \
               Hray-arm64.apk \
               --repo "$GITHUB_REPOSITORY" --clobber
+          elif [[ "$version" == *-chimera.* ]]; then
+            gh release create "$GITHUB_REF_NAME" \
+              Hray-arm64.apk \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false \
+              --title "Hray ${version} — Chimera Preview" \
+              --notes "Chimera находится в тестировании, ещё не готова для повседневного использования и не прошла полноценную проверку. [Документация и ограничения](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_REF_NAME/docs/CHIMERA.md)."
           else
             gh release create "$GITHUB_REF_NAME" \
               Hray-arm64.apk \

@@ -1,0 +1,127 @@
+--- a/infra/conf/transport_security.go
++++ b/infra/conf/transport_security.go
+@@ -356,6 +356,14 @@
+ 	if config.Fingerprint != "unsafe" && tls.GetFingerprint(config.Fingerprint) == nil {
+ 		return nil, errors.New(`unknown "fingerprint": `, config.Fingerprint)
+ 	}
++	if c.MinVersion == "1.2" && c.MaxVersion == "1.2" {
++		if c.ECHConfigList != "" {
++			return nil, errors.New("ECH requires TLS 1.3")
++		}
++		// Browser presets build their own ClientHello and can ignore the version
++		// bounds. Use the standard TLS dialer, with normal certificate verification.
++		config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
++	}
+ 	config.RejectUnknownSni = c.RejectUnknownSNI
+ 	config.MasterKeyLog = c.MasterKeyLog
+ 
+--- a/infra/conf/transport_internet.go
++++ b/infra/conf/transport_internet.go
+@@ -98,6 +98,11 @@
+ 		if tlsSettings == nil {
+ 			tlsSettings = &TLSConfig{}
+ 		}
++		if tlsSettings.MinVersion == "1.2" && tlsSettings.MaxVersion == "1.2" &&
++			config.ProtocolName == "splithttp" && tlsSettings.ALPN != nil &&
++			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
++			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
++		}
+ 		ts, err := tlsSettings.Build()
+ 		if err != nil {
+ 			return nil, errors.New("Failed to build TLS config.").Base(err)
+--- a/infra/conf/hray_tls12_test.go
++++ b/infra/conf/hray_tls12_test.go
+@@ -0,0 +1,93 @@
++package conf
++
++import (
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"testing"
++	"time"
++
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestHrayTLS12Negotiation(t *testing.T) {
++	tests := []struct {
++		name        string
++		strict      bool
++		serverMin   uint16
++		wantVersion uint16
++	}{
++		{"default can negotiate 1.3", false, tls.VersionTLS12, tls.VersionTLS13},
++		{"strict selects 1.2", true, tls.VersionTLS12, tls.VersionTLS12},
++		{"strict rejects a 1.3-only server", true, tls.VersionTLS13, 0},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			server := httptest.NewUnstartedServer(http.NotFoundHandler())
++			server.TLS = &tls.Config{MinVersion: tt.serverMin}
++			server.StartTLS()
++			defer server.Close()
++
++			settings := TLSConfig{Fingerprint: "chrome", ServerName: "127.0.0.1"}
++			if tt.strict {
++				settings.MinVersion, settings.MaxVersion = "1.2", "1.2"
++			}
++			built, err := settings.Build()
++			if err != nil {
++				t.Fatal(err)
++			}
++			config := built.(*xraytls.Config)
++			tlsConfig := config.GetTLSConfig()
++			tlsConfig.RootCAs = x509.NewCertPool()
++			tlsConfig.RootCAs.AddCert(server.Certificate())
++
++			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++			defer cancel()
++			raw, err := new(net.Dialer).DialContext(ctx, "tcp", server.Listener.Addr().String())
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer raw.Close()
++			conn := xraytls.Client(raw, tlsConfig)
++			if fp := xraytls.GetFingerprint(config.Fingerprint); fp != nil {
++				conn = xraytls.UClient(raw, tlsConfig, fp)
++			}
++			client := conn.(interface {
++				HandshakeContext(context.Context) error
++				ConnectionState() tls.ConnectionState
++			})
++			err = client.HandshakeContext(ctx)
++			if tt.wantVersion == 0 {
++				if err == nil {
++					t.Fatal("strict client unexpectedly connected to a TLS 1.3-only server")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := client.ConnectionState().Version; got != tt.wantVersion {
++				t.Fatalf("negotiated 0x%04x; want 0x%04x", got, tt.wantVersion)
++			}
++		})
++	}
++}
++
++func TestHrayTLS12RejectsHTTP3(t *testing.T) {
++	protocol := TransportProtocol("xhttp")
++	settings := StreamConfig{
++		Network:  &protocol,
++		Security: "tls",
++		TLSSettings: &TLSConfig{
++			MinVersion: "1.2",
++			MaxVersion: "1.2",
++			ALPN:       &StringList{"h3"},
++		},
++	}
++	if _, err := settings.Build(); err == nil {
++		t.Fatal("XHTTP/3 unexpectedly accepted TLS 1.2")
++	}
++}

@@ -7,6 +7,8 @@ internal data class NotificationSettings(
     val ping: Boolean = false,
     val speed: Boolean = true,
     val pingIntervalSeconds: Int = 15,
+    val showServerName: Boolean = true,
+    val showRoutingMode: Boolean = true,
 )
 
 internal class NotificationSettingsStore(context: Context) {
@@ -17,6 +19,8 @@ internal class NotificationSettingsStore(context: Context) {
         ping = prefs.getBoolean("ping", false),
         speed = prefs.getBoolean("speed", true),
         pingIntervalSeconds = prefs.getInt("pingInterval", 15).coerceIn(5, 300),
+        showServerName = prefs.getBoolean("showServerName", true),
+        showRoutingMode = prefs.getBoolean("showRoutingMode", true),
     )
 
     fun write(value: NotificationSettings) {
@@ -25,6 +29,8 @@ internal class NotificationSettingsStore(context: Context) {
             .putBoolean("ping", value.ping)
             .putBoolean("speed", value.speed)
             .putInt("pingInterval", value.pingIntervalSeconds.coerceIn(5, 300))
+            .putBoolean("showServerName", value.showServerName)
+            .putBoolean("showRoutingMode", value.showRoutingMode)
             .apply()
     }
 }

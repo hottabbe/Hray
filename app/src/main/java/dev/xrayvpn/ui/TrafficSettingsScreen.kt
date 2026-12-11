@@ -445,6 +445,17 @@ internal fun TrafficSettingsScreen(
             }
         }
         if (showGlobal && showPro) {
+            item("tls-version") {
+                TrafficCard("Версия TLS") {
+                    TrafficToggle(
+                        "Только TLS 1.2",
+                        "Для внешнего TLS к VPN-серверу. XHTTP через HTTP/2 сохраняет отпечаток Яндекс Браузера. " +
+                            "TCP Vision и REALITY требуют отдельного TLS-ретранслятора. " +
+                            "HTTP/3 несовместим. Применяется после переподключения.",
+                        core.forceTls12,
+                    ) { update { draft.copy(core = core.copy(forceTls12 = it)) } }
+                }
+            }
             item("global-mux") {
                 TrafficCard("Мультиплексирование") {
                     TrafficToggle(
@@ -741,7 +752,9 @@ private const val SNIFF_HINT = "Для подписок с правилами п
 
 private fun fingerprintChoices(reality: Boolean): Map<String, String> = buildMap {
     put("", "Из профиля")
-    SubscriptionParser.fingerprints.filter { SubscriptionParser.validFingerprint(it, reality) }.forEach { put(it, it) }
+    SubscriptionParser.fingerprints.filter { SubscriptionParser.validFingerprint(it, reality) }.forEach {
+        put(it, if (it == "yandex") "Яндекс Браузер" else it)
+    }
 }
 
 @Composable

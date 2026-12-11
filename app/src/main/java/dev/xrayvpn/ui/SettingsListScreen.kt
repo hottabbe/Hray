@@ -30,7 +30,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,7 +71,6 @@ internal fun SettingsListScreen(
     val notifications = model.notificationSettings
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var notificationOptions by rememberSaveable { mutableStateOf(false) }
     var autoUpdates by remember { mutableStateOf(UpdateManager.autoCheckEnabled(context)) }
     var checkingUpdates by remember { mutableStateOf(false) }
     var updateMessage by remember { mutableStateOf<String?>(null) }
@@ -145,31 +143,35 @@ internal fun SettingsListScreen(
                     "${model.userRules.size} ${rulesWord(model.userRules.size)}",
                     openRules,
                 )
+                SettingsLink(
+                    "Автообновление подписок",
+                    if (model.subscriptionSchedule.enabled) "Включено" else "Выключено",
+                    openSchedule,
+                )
             }
         }
         item("notifications") {
-            SettingsCard("Уведомление и пинг", onTitleClick = { notificationOptions = !notificationOptions }) {
+            SettingsCard("Уведомление VPN") {
+                SettingsToggle("Постоянное уведомление", "Показывать даже без подключения", notifications.enabled) {
+                    model.saveNotificationSettings(model.notificationSettings.copy(enabled = it))
+                }
+                SettingsToggle("Имя сервера", "Показывать выбранный сервер", notifications.showServerName) {
+                    model.saveNotificationSettings(model.notificationSettings.copy(showServerName = it))
+                }
+                SettingsToggle("Режим маршрутизации", "Весь трафик или выбранные приложения", notifications.showRoutingMode) {
+                    model.saveNotificationSettings(model.notificationSettings.copy(showRoutingMode = it))
+                }
+                SettingsToggle("Скорость соединения", "Показывать при активном VPN", notifications.speed) {
+                    model.saveNotificationSettings(model.notificationSettings.copy(speed = it))
+                }
+                SettingsToggle("Пинг сервера", "Замерять и показывать при активном VPN", notifications.ping) {
+                    model.saveNotificationSettings(model.notificationSettings.copy(ping = it))
+                }
                 HapticScrubber(
                     "Интервал пинга", notifications.pingIntervalSeconds, listOf(5, 10, 15, 30, 60, 300), 15,
-                    { model.saveNotificationSettings(notifications.copy(pingIntervalSeconds = it)) },
+                    { model.saveNotificationSettings(model.notificationSettings.copy(pingIntervalSeconds = it)) },
                     formatValue = { if (it == 300) "5м" else "${it}с" },
                 )
-                if (notificationOptions) {
-                    SettingsToggle("Постоянное уведомление", "Статус VPN и текущий сервер", notifications.enabled) {
-                        model.saveNotificationSettings(notifications.copy(enabled = it))
-                    }
-                    SettingsToggle("Пинг сервера", "Проверка при активном VPN", notifications.ping) {
-                        model.saveNotificationSettings(notifications.copy(ping = it))
-                    }
-                    SettingsToggle("Скорость соединения", "Показывать в уведомлении", notifications.speed) {
-                        model.saveNotificationSettings(notifications.copy(speed = it))
-                    }
-                    SettingsLink(
-                        "Автообновление подписок",
-                        if (model.subscriptionSchedule.enabled) "Включено" else "Выключено",
-                        openSchedule,
-                    )
-                }
             }
         }
         item("appearance") {
@@ -311,7 +313,6 @@ internal fun SettingsListScreen(
 @Composable
 private fun SettingsCard(
     title: String,
-    onTitleClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Surface(
@@ -325,9 +326,6 @@ private fun SettingsCard(
         ) {
             Text(
                 title.uppercase(),
-                modifier = if (onTitleClick == null) Modifier else Modifier.fillMaxWidth().clickable(
-                    role = Role.Button, onClickLabel = "Настройки уведомлений и подписок", onClick = onTitleClick,
-                ),
                 style = MaterialTheme.typography.labelMedium.copy(
                     fontWeight = FontWeight.SemiBold,
                     letterSpacing = 0.5.sp,

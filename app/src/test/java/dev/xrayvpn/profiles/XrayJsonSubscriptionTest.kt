@@ -334,6 +334,19 @@ class XrayJsonSubscriptionTest {
     }
 
     @Test
+    fun importsRealityClientOptionsAndRejectsServerAndKeyLoggingFields() {
+        val verify = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(1952) { 1 })
+        val settings = reality.replace("\"spiderX\":\"/\"", "\"spiderX\":\"/docs?p=0-64\",\"mldsa65Verify\":\"$verify\"")
+        val profile = SubscriptionParser.parse(config(outbound(""""network":"tcp",$settings"""))).single()
+        assertEquals("/docs?p=0-64", profile.realitySpiderPath)
+        assertEquals(verify, profile.realityMldsa65Verify)
+        for (field in listOf("\"masterKeyLog\":\"/tmp/tls.log\"", "\"privateKey\":\"$key\"")) {
+            val unsafe = settings.replace("\"mldsa65Verify\"", "$field,\"mldsa65Verify\"")
+            assertTrue(SubscriptionParser.parse(config(outbound(""""network":"tcp",$unsafe"""))).isEmpty())
+        }
+    }
+
+    @Test
     fun convertsRawRealityWsTlsAndXhttpAliases() {
         val raw = outbound(
             stream = """"method":"raw","rawSettings":{"header":{"type":"none"}},$reality""",
@@ -495,7 +508,7 @@ class XrayJsonSubscriptionTest {
             """"security":"tls","tlsSettings":{"pinnedPeerCertSha256":"unknown"}""",
             """"security":"tls","tlsSettings":{"alpn":["h2,http/1.1"]}""",
             """"security":"tls","tlsSettings":{"alpn":["h3"]}""",
-            reality.replace("\"/\"", "\"/nondefault\""),
+            reality.replace("\"/\"", "\"//external.example/path\""),
             reality.replace("\"password\":", "\"publicKey\":\"$key\",\"password\":"),
         )
         invalidStreams.forEachIndexed { index, stream ->

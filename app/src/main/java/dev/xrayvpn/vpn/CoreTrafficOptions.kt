@@ -26,6 +26,7 @@ internal data class CoreTrafficOptions(
     val udpMux: Boolean = false,
     val fastDialBudget: Boolean = false,
     val tcpUplinkKibPerSecond: Int = 0,
+    val forceTls12: Boolean = false,
 ) {
     fun validate() {
         require(muxTcp in -1..128) { "TCP Mux concurrency must be between -1 and 128" }
@@ -72,3 +73,6 @@ internal data class CoreTrafficOptions(
         val NUMBER_OR_RANGE = Regex("([0-9]{1,4})(?:-([0-9]{1,4}))?")
     }
 }
+
+internal class Tls12IncompatibleProfile(reason: String) :
+    IllegalArgumentException("Для этого подключения нельзя включить «Только TLS 1.2»: $reason.")

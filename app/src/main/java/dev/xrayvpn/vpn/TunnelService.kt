@@ -21,6 +21,7 @@ import android.os.Process
 import android.os.SystemClock
 import dev.xrayvpn.MainActivity
 import dev.xrayvpn.R
+import dev.xrayvpn.storage.NotificationSettings
 import dev.xrayvpn.storage.NotificationSettingsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Deferred
@@ -108,6 +109,9 @@ class TunnelService : VpnService() {
     private val journalScope = CoroutineScope(Dispatchers.Main)
     private var statusScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var statusJob: Job? = null
+    private val notificationSettingsStore by lazy { NotificationSettingsStore(this) }
+    private var foregroundRoutingMode: AppRoutingMode? = null // Main-thread only.
+    private var lastNotificationDetails: String? = null // Main-thread only.
     private var underlayCallback: ConnectivityManager.NetworkCallback? = null // Main-thread only.
     private var underlayMonitor: UnderlayNetworkMonitor? = null // Main-thread only.
     private var underlayNetwork: Network? = null // Main-thread only.
@@ -483,7 +487,7 @@ class TunnelService : VpnService() {
                     stopSelf()
                 }
                 TunnelSession.update(finalStatus)
-                if (NotificationSettingsStore(this@TunnelService).read().enabled) {
+                if (notificationSettingsStore.read().enabled) {
                     StatusNotification.post(this@TunnelService, false, TunnelSession.serverName)
                 }
             }
@@ -509,34 +513,36 @@ class TunnelService : VpnService() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
         )
-        startForeground(1, buildNotification(mode, null, null, NotificationSettingsStore(this).read().ping))
-        startStatusUpdates(mode)
+        val details = vpnNotificationDetails(
+            notificationSettingsStore.read(), TunnelSession.serverName, mode, TunnelTelemetry(),
+        )
+        startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification(details))
+        foregroundRoutingMode = mode
+        lastNotificationDetails = details
+        startStatusUpdates()
     }
 
-    private fun buildNotification(
-        mode: AppRoutingMode,
-        ping: Int?,
-        speed: String?,
-        showPing: Boolean = false,
-    ): Notification {
+    private fun refreshForegroundNotification(settings: NotificationSettings) {
+        val mode = foregroundRoutingMode ?: return
+        if (closing.get()) return
+        val details = vpnNotificationDetails(settings, TunnelSession.serverName, mode, TunnelSession.telemetry.value)
+        if (details == lastNotificationDetails) return
+        getSystemService(NotificationManager::class.java).notify(FOREGROUND_NOTIFICATION_ID, buildNotification(details))
+        lastNotificationDetails = details
+    }
+
+    private fun buildNotification(details: String?): Notification {
         val open = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
         )
         val stop = PendingIntent.getService(
             this, 1, Intent(this, TunnelService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE,
         )
-        val routing = if (mode == AppRoutingMode.ALL) "весь трафик" else "выбранные приложения"
-        val pingText = if (showPing) "${ping?.toString() ?: "—"} мс" else null
-        val details = listOfNotNull(
-            TunnelSession.serverName?.takeIf { it.isNotBlank() } ?: "Сервер не выбран",
-            routing,
-            pingText,
-            speed,
-        ).joinToString(" · ")
         return Notification.Builder(this, CHANNEL)
             .setContentTitle("Hray · VPN активен")
-            .setContentText(details)
-            .setStyle(Notification.BigTextStyle().bigText(details))
+            .apply {
+                if (details != null) setContentText(details).setStyle(Notification.BigTextStyle().bigText(details))
+            }
             .setSmallIcon(R.drawable.ic_hray_vpn_status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -546,20 +552,18 @@ class TunnelService : VpnService() {
             .build()
     }
 
-    private fun startStatusUpdates(mode: AppRoutingMode) {
+    private fun startStatusUpdates() {
         statusJob?.cancel()
-        val settingsStore = NotificationSettingsStore(this)
         statusJob = statusScope.launch {
             var lastPingAt = 0L
             var lastPing: Int? = null
             var lastServer: Pair<String?, Int?>? = null
             var probe: Deferred<Int?>? = null
-            var lastNotificationText: CharSequence? = null
             var lastRx = uidRx()
             var lastTx = uidTx()
             var lastAt = SystemClock.elapsedRealtime()
             while (isActive) {
-                val settings = settingsStore.read()
+                val settings = notificationSettingsStore.read()
                 val now = SystemClock.elapsedRealtime()
                 val server = withContext(Dispatchers.Main) {
                     if (TunnelSession.status.value == TunnelStatus.Active) TunnelSession.serverHost to TunnelSession.serverPort else null
@@ -603,12 +607,7 @@ class TunnelService : VpnService() {
                         server == (TunnelSession.serverHost to TunnelSession.serverPort)
                     ) {
                         TunnelSession.updateTelemetry(speed, lastPing)
-                        val notification = buildNotification(mode, lastPing, speed.takeIf { settings.speed }, settings.ping)
-                        val text = notification.extras.getCharSequence(Notification.EXTRA_TEXT)
-                        if (text != lastNotificationText) {
-                            getSystemService(NotificationManager::class.java).notify(1, notification)
-                            lastNotificationText = text
-                        }
+                        refreshForegroundNotification(notificationSettingsStore.read())
                     }
                 }
                 delay(1000L)
@@ -675,11 +674,17 @@ class TunnelService : VpnService() {
     internal companion object {
         const val TUN_MTU = 1400
         private const val CHANNEL = "vpn"
+        private const val FOREGROUND_NOTIFICATION_ID = 1
         private const val ACTION_START = "dev.xrayvpn.START_TUNNEL"
         internal const val ACTION_STOP = "dev.xrayvpn.STOP_TUNNEL"
         private const val MIN_UNDERLAY_RECOVERY_INTERVAL_MS = 2_500L
         private val worker = Executors.newSingleThreadExecutor()
         private var currentService: TunnelService? = null // Main-thread only.
+
+        fun refreshNotification(settings: NotificationSettings) {
+            check(Looper.myLooper() == Looper.getMainLooper())
+            currentService?.refreshForegroundNotification(settings)
+        }
 
         private fun finishStartupJournal(outcome: TunnelStartOutcome) {
             val startup = TunnelSession.startupJournal

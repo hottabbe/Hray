@@ -31,6 +31,8 @@ object ProfileShare {
         }
         appendParameter("pbk", profile.publicKey)
         appendParameter("sid", profile.shortId)
+        appendParameter("spx", profile.realitySpiderPath)
+        appendParameter("pqv", profile.realityMldsa65Verify)
         appendParameter("fp", profile.fingerprint)
         appendParameter("flow", profile.flow)
         appendParameter("alpn", profile.alpn.joinToString(","))

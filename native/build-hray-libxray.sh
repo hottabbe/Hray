@@ -23,6 +23,9 @@ core_dir="$(go env GOMODCACHE)/github.com/xtls/xray-core@$core_version"
 cp -a "$core_dir/." "$work/core/"
 chmod -R u+w "$work/core"
 patch --batch -d "$work/core" -p1 < "$root/hray-core.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-tls12.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-yandex-fingerprint.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-tls12-http2.patch"
 go mod edit -replace="github.com/xtls/xray-core=$work/core"
 go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 gomobile bind -target android/arm64,android/amd64,android/arm,android/386 -androidapi 21 -trimpath \

@@ -23,6 +23,8 @@ One subscription, typed Xray controls, no extra noise.
 
 </div>
 
+> **Chimera is an experimental transport.** It is not ready for daily use and has not been fully tested. [Documentation (Russian)](docs/CHIMERA.md) · [Pre-release](https://github.com/hottabbe/Hray/releases/tag/v1.2.0-chimera.1).
+
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Hray uses Android's `VpnService`, so the system asks for VPN permission on the first connection. APKs from **Releases** are signed with the Hray release key; debug builds must be uninstalled before installing a release build.
 

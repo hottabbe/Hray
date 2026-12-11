@@ -1,0 +1,11 @@
+--- a/transport/internet/tls/tls.go
++++ b/transport/internet/tls/tls.go
+@@ -254,6 +254,8 @@
+ var PresetFingerprints = map[string]*utls.ClientHelloID{
+ 	// Recommended preset options in GUI clients
+ 	"chrome":           &utls.HelloChrome_Auto,
++	// Matches the measured Android Yandex Browser 26.12.1.118 TCP ClientHello.
++	"yandex":           &utls.HelloChrome_155,
+ 	"firefox":          &utls.HelloFirefox_Auto,
+ 	"safari":           &utls.HelloSafari_Auto,
+ 	"ios":              &utls.HelloIOS_Auto,

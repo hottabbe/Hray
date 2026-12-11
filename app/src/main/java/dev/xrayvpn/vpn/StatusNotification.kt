@@ -8,6 +8,25 @@ import android.content.Context
 import android.content.Intent
 import dev.xrayvpn.MainActivity
 import dev.xrayvpn.R
+import dev.xrayvpn.storage.NotificationSettings
+import dev.xrayvpn.storage.NotificationSettingsStore
+
+internal fun vpnNotificationDetails(
+    settings: NotificationSettings,
+    serverName: String?,
+    mode: AppRoutingMode,
+    telemetry: TunnelTelemetry,
+): String? = buildList {
+    if (settings.showServerName) add(notificationServerName(serverName))
+    if (settings.showRoutingMode) {
+        add(if (mode == AppRoutingMode.ALL) "весь трафик" else "выбранные приложения")
+    }
+    if (settings.ping) add("${telemetry.pingMillis ?: "—"} мс")
+    if (settings.speed) telemetry.speed?.let { add(it) }
+}.joinToString(" · ").takeIf { it.isNotEmpty() }
+
+private fun notificationServerName(serverName: String?): String =
+    serverName?.takeIf { it.isNotBlank() } ?: "Сервер не выбран"
 
 internal object StatusNotification {
     const val CHANNEL = "hray_status"
@@ -24,11 +43,13 @@ internal object StatusNotification {
         )
         val builder = Notification.Builder(context, CHANNEL)
             .setContentTitle(if (connected) "Hray · подключено" else "Hray · не подключено")
-            .setContentText(serverName?.takeIf { it.isNotBlank() } ?: "Сервер не выбран")
             .setSmallIcon(R.drawable.ic_hray_vpn_status)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
+        if (NotificationSettingsStore(context).read().showServerName) {
+            builder.setContentText(notificationServerName(serverName))
+        }
         if (connected) {
             val stop = PendingIntent.getService(
                 context, 11,

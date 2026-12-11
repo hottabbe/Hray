@@ -61,6 +61,7 @@ import dev.xrayvpn.vpn.ConnectionTuning
 import dev.xrayvpn.vpn.AppTcpPolicy
 import dev.xrayvpn.vpn.StatusNotification
 import dev.xrayvpn.vpn.SwitchResult
+import dev.xrayvpn.vpn.Tls12IncompatibleProfile
 import dev.xrayvpn.vpn.TraceLayer
 import dev.xrayvpn.vpn.TraceLevel
 import dev.xrayvpn.vpn.TraceLogger
@@ -217,6 +218,9 @@ class MainActivity : ComponentActivity() {
                 model.pendingRequest = PendingStart(launch, setup)
                 consent.launch(request)
             }
+        } catch (error: Tls12IncompatibleProfile) {
+            model.pendingRequest = null
+            model.error = error.message
         } catch (_: Exception) {
             TraceLogger.event(TraceLayer.APP, "connect_preparation_failed", level = TraceLevel.WARN)
             model.pendingRequest = null
@@ -259,6 +263,9 @@ class MainActivity : ComponentActivity() {
                 TraceLogger.event(TraceLayer.APP, "switch_requested", "transport=${profile.transport.name}")
                 val config = try {
                     buildConfig(profile, traffic)
+                } catch (error: Tls12IncompatibleProfile) {
+                    model.error = error.message
+                    return
                 } catch (_: Exception) {
                     TraceLogger.event(TraceLayer.APP, "switch_preparation_failed", level = TraceLevel.WARN)
                     model.error = "Настройки работающего туннеля несовместимы с этим узлом"
@@ -403,8 +410,16 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun saveNotificationSettings(value: NotificationSettings) {
+        val serverNameVisibilityChanged = notificationSettings.showServerName != value.showServerName
         notificationStore.write(value)
         notificationSettings = value
+        TunnelService.refreshNotification(value)
+        val tunnelStatus = TunnelSession.status.value
+        if (serverNameVisibilityChanged && value.enabled &&
+            (tunnelStatus == TunnelStatus.Idle || tunnelStatus == TunnelStatus.Failed)
+        ) {
+            StatusNotification.post(getApplication<Application>(), false, selectedName())
+        }
     }
 
     fun selectedName(): String? = selected?.let { (groupId, profileId) ->

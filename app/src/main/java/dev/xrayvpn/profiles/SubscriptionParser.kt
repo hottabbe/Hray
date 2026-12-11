@@ -21,11 +21,14 @@ object SubscriptionParser {
     private val uuidPattern = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
     private val shortIdPattern = Regex("(?:[0-9a-fA-F]{2}){0,8}")
     private val publicKeyPattern = Regex("[A-Za-z0-9_-]{43}=?")
+    private val mldsa65KeyPattern = Regex("[A-Za-z0-9_-]{2603}=?")
+    private val spiderRangePattern = Regex("[0-9]{1,5}(?:-[0-9]{1,5})?")
+    private val spiderLimits = mapOf("p" to 4096, "c" to 4, "t" to 8, "i" to 5000, "r" to 5000)
     internal val fingerprints = setOf(
-        "chrome", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized",
+        "chrome", "yandex", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized",
     )
     private val parameters = setOf(
-        "type", "security", "encryption", "flow", "sni", "pbk", "sid", "fp", "spx", "headerType",
+        "type", "security", "encryption", "flow", "sni", "pbk", "sid", "fp", "spx", "pqv", "headerType",
         "alpn", "allowInsecure", "host", "path", "mode", "extra", "packetEncoding", "serviceName", "authority",
     )
     private val xhttpModes = setOf("auto", "packet-up", "stream-up", "stream-one")
@@ -213,6 +216,9 @@ object SubscriptionParser {
 
         val publicKey: String
         val shortId: String
+        val spiderPath = query["spx"].orEmpty()
+        val mldsa65Verify = query["pqv"].orEmpty()
+        if (security != "reality" && (spiderPath.isNotEmpty() || mldsa65Verify.isNotEmpty())) return null
         val alpn: List<String>
         when (security) {
             "reality" -> {
@@ -222,12 +228,11 @@ object SubscriptionParser {
                 val rawShortId = query["sid"].orEmpty()
                 if (!shortIdPattern.matches(rawShortId)) return null
                 shortId = rawShortId.lowercase(Locale.ROOT)
-                val spiderX = query["spx"].orEmpty()
-                if (spiderX.isNotEmpty() && (!spiderX.startsWith('/') || spiderX.startsWith("//"))) return null
+                if (!validSpiderPath(spiderPath)) return null
                 alpn = emptyList()
             }
             "tls" -> {
-                if (listOf("pbk", "sid", "spx").any { !query[it].isNullOrEmpty() }) return null
+                if (listOf("pbk", "sid").any { !query[it].isNullOrEmpty() }) return null
                 publicKey = ""
                 shortId = ""
                 alpn = query["alpn"].orEmpty().takeIf { it.isNotEmpty() }?.split(',').orEmpty()
@@ -236,7 +241,7 @@ object SubscriptionParser {
                 if (transport == VlessTransport.GRPC && alpn.isNotEmpty() && alpn != listOf("h2")) return null
             }
             "none" -> {
-                if (listOf("sni", "pbk", "sid", "spx", "fp", "alpn").any { !query[it].isNullOrEmpty() }) {
+                if (listOf("sni", "pbk", "sid", "fp", "alpn").any { !query[it].isNullOrEmpty() }) {
                     return null
                 }
                 publicKey = ""
@@ -256,6 +261,10 @@ object SubscriptionParser {
             (webSocketHeartbeatSeconds != 0 && transport != VlessTransport.WEBSOCKET)
         ) return null
         val advanced = mutableListOf<String>()
+        val verificationKey = if (mldsa65Verify.isEmpty()) "" else {
+            if (!mldsa65KeyPattern.matches(mldsa65Verify)) return null
+            canonicalEncodedKey(mldsa65Verify, 1952) ?: return null
+        }
         when {
             grpc != null -> advanced += listOf(transport.name, grpc.serviceName, grpc.authority,
                 grpc.multiMode.toString(), grpc.idleTimeout.toString(), grpc.healthCheckTimeout.toString(),
@@ -271,12 +280,16 @@ object SubscriptionParser {
         if (transport == VlessTransport.MKCP) mkcp?.wireFields()?.forEach { (key, value) ->
             advanced += "$key=$value"
         }
+        // Keep existing node IDs when only the fallback URL changes.
+        if (verificationKey.isNotEmpty()) advanced += "pqv=$verificationKey"
         val id = stableId(*identity, *advanced.toTypedArray())
         return VlessProfile(
             id, name.ifEmpty { host }, host, port, uuid, security, serverName, publicKey, shortId,
             fingerprint, flow, alpn, transport, transportHost, transportPath, xhttpMode, xudp, sourceFormat, grpc,
             webSocketHeartbeatSeconds, if (transport == VlessTransport.XHTTP) xhttpSettings ?: XhttpSettings() else null,
             if (transport == VlessTransport.MKCP) mkcp ?: MkcpSettings() else null,
+            realitySpiderPath = spiderPath.takeUnless { it == "/" }.orEmpty(),
+            realityMldsa65Verify = verificationKey,
         )
     }
 
@@ -401,10 +414,38 @@ object SubscriptionParser {
 
     private fun canonicalPublicKey(value: String): String? {
         if (!publicKeyPattern.matches(value)) return null
+        return canonicalEncodedKey(value, 32)
+    }
+
+    private fun canonicalEncodedKey(value: String, size: Int): String? {
         val bytes = Base64.getUrlDecoder().decode(value)
-        if (bytes.size != 32 || bytes.all { it == 0.toByte() }) return null
+        if (bytes.size != size || bytes.all { it == 0.toByte() }) return null
         val canonical = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes)
         return canonical.takeIf { it == value.removeSuffix("=") }
+    }
+
+    private fun validSpiderPath(value: String): Boolean {
+        if (value.isEmpty()) return true
+        if (value.length > 2048 || !value.startsWith('/') || value.startsWith("//")) return false
+        val uri = try {
+            URI(value)
+        } catch (_: URISyntaxException) {
+            return false
+        }
+        if (uri.rawFragment != null || decodeComponent(uri.rawPath) == null) return false
+        val rawQuery = uri.rawQuery ?: return true
+        if (';' in rawQuery) return false
+        val seen = mutableSetOf<String>()
+        for (parameter in rawQuery.split('&')) {
+            val name = decodeComponent(parameter.substringBefore('=')) ?: return false
+            val argument = decodeComponent(parameter.substringAfter('=', "")) ?: return false
+            val limit = spiderLimits[name] ?: continue
+            if (!seen.add(name) || !spiderRangePattern.matches(argument)) return false
+            val start = argument.substringBefore('-').toInt()
+            val end = argument.substringAfter('-').toInt()
+            if (start > end || end > limit) return false
+        }
+        return true
     }
 
     private fun stableId(vararg fields: String): String {

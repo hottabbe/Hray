@@ -15,6 +15,65 @@ import org.junit.Test
 
 class XrayConfigInstrumentedTest {
     @Test
+    fun constrainsOnlyTheOuterRelayForRealityAndVision() {
+        val body = """
+            {"outbounds":[
+              {"tag":"edge","protocol":"vless",
+               "settings":{"address":"edge.example","port":443,
+                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none","flow":"xtls-rprx-vision"},
+               "streamSettings":{"security":"reality","sockopt":{"dialerProxy":"relay"},
+                 "realitySettings":{"serverName":"cover.example","fingerprint":"chrome",
+                    "publicKey":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortId":"0123456789abcdef"}}},
+              {"tag":"relay","protocol":"vless",
+               "settings":{"address":"relay.example","port":443,
+                 "id":"00000000-0000-4000-8000-000000000002","encryption":"none"},
+               "streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}}
+            ]}
+        """.trimIndent()
+        val profile = SubscriptionParser.parse(body).single()
+        val normal = JSONObject(XrayConfig.create(profile)).getJSONArray("outbounds")
+        val forced = JSONObject(XrayConfig.create(profile, CoreTrafficOptions(forceTls12 = true)))
+            .getJSONArray("outbounds")
+        val edge = forced.getJSONObject(0).getJSONObject("streamSettings")
+        val relay = forced.getJSONObject(1)
+        assertEquals(normal.getJSONObject(0).getJSONObject("streamSettings").toString(), edge.toString())
+        assertEquals(relay.getString("tag"), edge.getJSONObject("sockopt").getString("dialerProxy"))
+        val tls = relay.getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertEquals("1.2", tls.getString("minVersion"))
+        assertEquals("1.2", tls.getString("maxVersion"))
+        assertEquals("unsafe", tls.getString("fingerprint"))
+        assertFalse(normal.getJSONObject(1).getJSONObject("streamSettings").getJSONObject("tlsSettings").has("maxVersion"))
+
+        val http2Relay = body.replace(
+            """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
+            """"streamSettings":{"network":"xhttp","security":"tls",
+                "xhttpSettings":{"host":"relay.example","path":"/api/stream","mode":"stream-up"},
+                "tlsSettings":{"serverName":"relay.example","alpn":["h2"]}}""",
+        )
+        val http2Outbounds = JSONObject(XrayConfig.create(
+            SubscriptionParser.parse(http2Relay).single(),
+            CoreTrafficOptions(forceTls12 = true),
+        )).getJSONArray("outbounds")
+        val http2Edge = http2Outbounds.getJSONObject(0).getJSONObject("streamSettings")
+        val http2Stream = http2Outbounds.getJSONObject(1).getJSONObject("streamSettings")
+        assertEquals(edge.toString(), http2Edge.toString())
+        val http2Tls = http2Stream.getJSONObject("tlsSettings")
+        assertEquals("yandex", http2Tls.getString("fingerprint"))
+        assertEquals("1.2", http2Tls.getString("minVersion"))
+        assertEquals("1.2", http2Tls.getString("maxVersion"))
+        assertEquals("[\"h2\"]", http2Tls.getJSONArray("alpn").toString())
+
+        val withoutTls = body.replace(
+            """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
+            """"streamSettings":{"security":"none"}""",
+        )
+        val insecureRelay = SubscriptionParser.parse(withoutTls).single()
+        assertThrows(Tls12IncompatibleProfile::class.java) {
+            XrayConfig.create(insecureRelay, CoreTrafficOptions(forceTls12 = true))
+        }
+    }
+
+    @Test
     fun importedDirectRoutesAndScopedBootstrapKeepProviderRoutingSeparate() {
         val node = """{"address":"edge.example","port":443,
                  "id":"00000000-0000-4000-8000-000000000001","encryption":"none"}"""
@@ -49,6 +108,13 @@ class XrayConfigInstrumentedTest {
         assertEquals("proxy", choice.getString("fallbackTag"))
         assertEquals("[\"proxy\",\"subscription-node-1-end\"]", choice.getJSONArray("selector").toString())
         assertEquals(3, native.getJSONObject("burstObservatory").getJSONObject("pingConfig").getInt("sampling"))
+        val forced = JSONObject(XrayConfig.create(parsed, CoreTrafficOptions(forceTls12 = true)))
+            .getJSONArray("outbounds")
+        for (index in 0..1) {
+            val tls = forced.getJSONObject(index).getJSONObject("streamSettings").getJSONObject("tlsSettings")
+            assertEquals("1.2", tls.getString("minVersion"))
+            assertEquals("1.2", tls.getString("maxVersion"))
+        }
     }
 
     @Test
@@ -342,6 +408,42 @@ class XrayConfigInstrumentedTest {
         assertThrows(IllegalArgumentException::class.java) {
             CoreTrafficOptions(tcpUserTimeoutMs = 600_001).validate()
         }
+    }
+
+    @Test
+    fun forceTls12AppliesOnlyWhenEnabledOnSupportedTransports() {
+        for (transport in VlessTransport.entries) {
+            val endpoint = profile.copy(transport = transport, grpc = GrpcSettings(), fingerprint = "chrome")
+            for (enabled in listOf(false, true)) {
+                val tls = JSONObject(XrayConfig.create(endpoint, CoreTrafficOptions(forceTls12 = enabled)))
+                    .proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
+                assertEquals(enabled, tls.has("minVersion"))
+                assertEquals(enabled, tls.has("maxVersion"))
+                if (enabled) {
+                    assertEquals("1.2", tls.getString("minVersion"))
+                    assertEquals("1.2", tls.getString("maxVersion"))
+                }
+            }
+        }
+    }
+
+    @Test
+    fun tls12RejectsTls13OnlyModesWithoutChangingTheSelectedTransport() {
+        val options = CoreTrafficOptions(forceTls12 = true)
+        val incompatible = listOf(
+            profile.copy(security = "reality") to "REALITY",
+            profile.copy(flow = "xtls-rprx-vision") to "Vision",
+            profile.copy(transport = VlessTransport.XHTTP, alpn = listOf("h3")) to "HTTP/3",
+        )
+        for ((endpoint, reason) in incompatible) {
+            assertTrue(XrayConfig.create(endpoint).isNotEmpty())
+            val error = assertThrows(Tls12IncompatibleProfile::class.java) { XrayConfig.create(endpoint, options) }
+            assertTrue(error.message.orEmpty().contains(reason))
+        }
+        val plain = JSONObject(XrayConfig.create(profile.copy(security = "none"), options))
+            .proxy().getJSONObject("streamSettings")
+        assertEquals("none", plain.getString("security"))
+        assertFalse(plain.has("tlsSettings"))
     }
 
     private fun JSONObject.tun() = getJSONArray("inbounds").getJSONObject(0)

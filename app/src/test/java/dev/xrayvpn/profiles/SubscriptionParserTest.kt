@@ -1,5 +1,6 @@
 package dev.xrayvpn.profiles
 
+import dev.xrayvpn.share.ProfileShare
 import java.util.Base64
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -74,10 +75,19 @@ class SubscriptionParserTest {
     }
 
     @Test
-    fun spiderPathIsNotPartOfTheRuntimeProfile() {
+    fun realityOptionsSurviveLinkExportAndKeepLegacyPathOnlyIds() {
         val standard = SubscriptionParser.parse(reality).single()
         val withOptionalPath = SubscriptionParser.parse("$reality&spx=%2Fpath%3Fq%3Da+b").single()
-        assertEquals(standard, withOptionalPath)
+        assertEquals(standard.id, withOptionalPath.id)
+        assertEquals("/path?q=a+b", withOptionalPath.realitySpiderPath)
+        val verify = Base64.getUrlEncoder().encodeToString(ByteArray(1952) { (it + 1).toByte() })
+        val profile = SubscriptionParser.parse("$reality&pqv=$verify&spx=%2Fpath%3Fp%3D0-64").single()
+        assertEquals(verify.removeSuffix("="), profile.realityMldsa65Verify)
+        assertEquals(profile, SubscriptionParser.parse(ProfileShare.toUri(profile)).single())
+        assertTrue(SubscriptionParser.parse("$reality&pqv=$key").isEmpty())
+        for (path in listOf("%2F%25zz", "%2Fx%3Fc%3D9999", "%2Fx%3Ft%3D3-2", "%2Fx%3Fr%3D1%26%2572%3D2")) {
+            assertTrue(SubscriptionParser.parse("$reality&spx=$path").isEmpty())
+        }
     }
 
     @Test
