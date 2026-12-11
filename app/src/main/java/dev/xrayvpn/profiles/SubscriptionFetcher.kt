@@ -1,11 +1,5 @@
 package dev.xrayvpn.profiles
 
-import dev.xrayvpn.vpn.ByeDpiEndpoint
-import okhttp3.Dns
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import java.util.concurrent.TimeUnit
-
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
@@ -37,7 +31,7 @@ class SubscriptionDetails(val body: String, val metadata: SubscriptionMetadata) 
     override fun toString(): String = "SubscriptionDetails(redacted)"
 }
 
-internal object SubscriptionFetcher {
+object SubscriptionFetcher {
     private const val MAX_REDIRECTS = 3
     private const val MAX_URL_CHARS = 8192
     private const val TIMEOUT_MILLIS = 10_000
@@ -65,16 +59,13 @@ internal object SubscriptionFetcher {
 
     /** Device headers are sent only with a valid, opted-in [deviceId] on the original HTTPS origin. */
     @Throws(IOException::class)
-    fun fetchDetails(
-        url: String, deviceId: String?, hwidMetadata: HwidMetadata?, byeDpi: ByeDpiEndpoint? = null,
-    ): SubscriptionDetails =
-        SubscriptionDiagnostics.capture { download(url, deviceId, hwidMetadata, byeDpi, it) }
+    fun fetchDetails(url: String, deviceId: String?, hwidMetadata: HwidMetadata?): SubscriptionDetails =
+        SubscriptionDiagnostics.capture { download(url, deviceId, hwidMetadata, it) }
 
     private fun download(
         url: String,
         deviceId: String?,
         hwidMetadata: HwidMetadata?,
-        byeDpi: ByeDpiEndpoint?,
         diagnostics: SubscriptionDiagnostics.Attempt,
     ): SubscriptionDetails {
         try {
@@ -89,43 +80,54 @@ internal object SubscriptionFetcher {
                     throw FetchFailure(FetchProblem.Destination, "Subscription destination is not public.")
                 }
                 checkBudget(started)
+                val connection = target.toURL().openConnection(Proxy.NO_PROXY) as HttpsURLConnection
+                try {
+                    connection.sslSocketFactory = PeerCheckingFactory(context.socketFactory, addresses)
+                    connection.instanceFollowRedirects = false
+                    connection.useCaches = false
+                    connection.connectTimeout = TIMEOUT_MILLIS
+                    connection.readTimeout = TIMEOUT_MILLIS
+                    connection.requestMethod = "GET"
+                    connection.setRequestProperty("User-Agent", "XrayVPN/0.1 (Android)")
+                    connection.setRequestProperty("Accept", "text/plain, application/octet-stream, */*")
+                    connection.setRequestProperty("Accept-Encoding", "gzip")
+                    connection.setRequestProperty("Connection", "close")
                     val headers = deviceHeaders(origin, target, deviceId, hwidMetadata)
-                val requestHeaders = mapOf(
-                    "User-Agent" to "XrayVPN/0.1 (Android)",
-                    "Accept" to "text/plain, application/octet-stream, */*",
-                    "Accept-Encoding" to "gzip",
-                    "Connection" to "close",
-                ) + headers
-                diagnostics.requestStarted(headers.isNotEmpty())
-                withResponse(target, context, addresses, requestHeaders, byeDpi) { status, fields, header, openBody ->
+                    for ((name, value) in headers) {
+                        connection.setRequestProperty(name, value)
+                    }
+                    diagnostics.requestStarted(headers.isNotEmpty())
+                    val status = connection.responseCode
                     if (status in 100..599) {
-                        diagnostics.responseReceived(status, headers.keys, fields)
+                        diagnostics.responseReceived(status, headers.keys, connection.headerFields.keys)
                     }
                     checkBudget(started)
                     when {
                         status in redirectStatuses -> {
                             if (hop == MAX_REDIRECTS) throw FetchFailure(FetchProblem.Redirect, "Too many subscription redirects.")
-                            val next = redirectTarget(target, header("Location"))
+                            val next = redirectTarget(target, connection.getHeaderField("Location"))
                             if (!sameHttpsOrigin(target, next)) diagnostics.crossOriginRedirect()
                             target = next
                         }
                         else -> {
-                            deviceProblem(header)?.let {
+                            deviceProblem(connection::getHeaderField)?.let {
                                 throw FetchFailure(it, "Subscription device binding was refused.")
                             }
                             if (status != 200) throw FetchFailure(
                                 FetchProblem.Http, "Subscription server did not return a successful response.",
                                 status.takeIf { it in 100..599 },
                             )
-                            if ((header("Content-Length")?.toLongOrNull() ?: 0L) > MAX_SUBSCRIPTION_BYTES) {
+                            if ((connection.getHeaderField("Content-Length")?.toLongOrNull() ?: 0L) > MAX_SUBSCRIPTION_BYTES) {
                                 throw FetchFailure(FetchProblem.Size, "Subscription is too large.")
                             }
-                            val body = openBody().use {
-                                readEncodedBody(it, header("Content-Encoding")) { checkBudget(started) }
+                            val body = connection.inputStream.use {
+                                readEncodedBody(it, connection.contentEncoding) { checkBudget(started) }
                             }
-                            return SubscriptionDetails(body, SubscriptionMetadataParser.parse(header))
+                            return SubscriptionDetails(body, SubscriptionMetadataParser.parse(connection::getHeaderField))
                         }
                     }
+                } finally {
+                    connection.disconnect()
                 }
             }
             throw FetchFailure(FetchProblem.Redirect, "Too many subscription redirects.")
@@ -143,61 +145,6 @@ internal object SubscriptionFetcher {
         } catch (_: Exception) {
             // Platform/network exceptions can embed the full URL, path, host or certificate.
             throw FetchFailure(FetchProblem.Network, "Could not download subscription.")
-        }
-    }
-
-    private inline fun withResponse(
-        target: URI,
-        context: SSLContext,
-        addresses: Set<InetAddress>,
-        headers: Map<String, String>,
-        byeDpi: ByeDpiEndpoint?,
-        consume: (Int, Set<String?>, (String) -> String?, () -> InputStream) -> Unit,
-    ) {
-        if (byeDpi != null) {
-            val client = OkHttpClient.Builder()
-                .proxy(Proxy.NO_PROXY)
-                .socketFactory(byeDpi.pinnedSocketFactory())
-                .dns(object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        if (!hostname.equals(target.host.removeSurrounding("[", "]"), ignoreCase = true)) {
-                            throw UnknownHostException(hostname)
-                        }
-                        return addresses.toList()
-                    }
-                })
-                .connectTimeout(TIMEOUT_MILLIS.toLong(), TimeUnit.MILLISECONDS)
-                .readTimeout(TIMEOUT_MILLIS.toLong(), TimeUnit.MILLISECONDS)
-                .callTimeout(TIMEOUT_MILLIS.toLong(), TimeUnit.MILLISECONDS)
-                .followRedirects(false)
-                .followSslRedirects(false)
-                .build()
-            val request = Request.Builder().url(target.toString()).apply {
-                headers.forEach { (name, value) -> header(name, value) }
-            }.build()
-            try {
-                client.newCall(request).execute().use { response ->
-                    consume(response.code, response.headers.names(), { response.header(it) }, {
-                        response.body?.byteStream() ?: throw IOException("Missing response body")
-                    })
-                }
-            } finally {
-                client.connectionPool.evictAll()
-            }
-            return
-        }
-        val connection = target.toURL().openConnection(Proxy.NO_PROXY) as HttpsURLConnection
-        try {
-            connection.sslSocketFactory = PeerCheckingFactory(context.socketFactory, addresses)
-            connection.instanceFollowRedirects = false
-            connection.useCaches = false
-            connection.connectTimeout = TIMEOUT_MILLIS
-            connection.readTimeout = TIMEOUT_MILLIS
-            connection.requestMethod = "GET"
-            headers.forEach(connection::setRequestProperty)
-            consume(connection.responseCode, connection.headerFields.keys, connection::getHeaderField, connection::getInputStream)
-        } finally {
-            connection.disconnect()
         }
     }
 

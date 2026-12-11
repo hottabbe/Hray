@@ -24,7 +24,6 @@ internal object XrayConfig {
         appPolicies: List<AppTcpPolicy> = emptyList(),
         advanced: XrayAdvancedOptions = XrayAdvancedOptions(),
         userRules: List<UserRouteRule> = emptyList(),
-        byeDpi: ByeDpiEndpoint? = null,
     ): String {
         options.validateFor(profile)
         require(mtu in 1280..9000) { "TUN MTU must be between 1280 and 9000 bytes" }
@@ -170,22 +169,6 @@ internal object XrayConfig {
                 routeOnly = routeOnly,
             )) { target, targetOptions, tag ->
                 outbound(target.endpointProfile(), targetOptions, tag, advanced = advanced)
-            }
-            if (byeDpi != null) {
-                for (index in 0 until outbounds.length()) {
-                    val outbound = outbounds.getJSONObject(index)
-                    if (outbound.optString("protocol") != "vless") continue
-                    val stream = outbound.optJSONObject("streamSettings") ?: json().also {
-                        outbound.put("streamSettings", it)
-                    }
-                    val socket = stream.optJSONObject("sockopt") ?: json().also { stream.put("sockopt", it) }
-                    // Keep subscription chains intact: send the outermost socket through SOCKS.
-                    if (socket.optString("dialerProxy").isEmpty()) socket.put("dialerProxy", BYE_DPI_TAG)
-                    stream.remove("finalmask")
-                }
-                outbounds.put(json("tag" to BYE_DPI_TAG, "protocol" to "socks", "settings" to json(
-                    "servers" to array(json("address" to byeDpi.coreHost, "port" to byeDpi.port)),
-                )))
             }
         }.toString()
     }

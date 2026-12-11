@@ -52,33 +52,6 @@ class AppRoutingTest {
     }
 
     @Test
-    fun proxyModeKeepsHrayInsideTheTunnelAndDisallowsOnlyTheProxy() {
-        val disallowed = mutableListOf<String>()
-        val settings = AppRoutingSettings(AppRoutingMode.ALL, setOf(selected))
-        applyAppRouting(settings, own, { error("Unexpected allow") }, { disallowed.add(it) }, "byedpi")
-
-        assertEquals(listOf("byedpi"), disallowed)
-    }
-
-    @Test
-    fun proxyModeNeverPutsTheProxyIntoAnAllowlist() {
-        val allowed = mutableListOf<String>()
-        val settings = AppRoutingSettings(AppRoutingMode.INCLUDE, setOf(own, "byedpi", selected))
-        applyAppRouting(settings, own, { it != unavailable && allowed.add(it) }, { error("Unexpected disallow") }, "byedpi")
-
-        assertEquals(listOf(own, selected), allowed)
-    }
-
-    @Test
-    fun proxyModeExcludesTheProxyEvenIfItWasSelected() {
-        val disallowed = mutableListOf<String>()
-        val settings = AppRoutingSettings(AppRoutingMode.EXCLUDE, setOf(own, "byedpi", selected))
-        applyAppRouting(settings, own, { error("Unexpected allow") }, { disallowed.add(it) }, "byedpi")
-
-        assertEquals(listOf(selected, "byedpi"), disallowed)
-    }
-
-    @Test
     fun excludeDoesNotDisallowOwnPackageAndSkipsMissingApplications() {
         val disallowed = mutableListOf<String>()
         val settings = AppRoutingSettings(AppRoutingMode.EXCLUDE, setOf(own, unavailable, selected))

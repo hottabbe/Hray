@@ -68,7 +68,6 @@ internal fun SettingsListScreen(
     openJournal: () -> Unit,
     openSchedule: () -> Unit,
     openRules: () -> Unit,
-    onReconnect: () -> Unit,
 ) {
     val notifications = model.notificationSettings
     val context = LocalContext.current
@@ -147,9 +146,6 @@ internal fun SettingsListScreen(
                     openRules,
                 )
             }
-        }
-        item("byedpi") {
-            ByeDpiSettingsCard(model, tunnelStatus, onReconnect)
         }
         item("notifications") {
             SettingsCard("Уведомление и пинг", onTitleClick = { notificationOptions = !notificationOptions }) {
@@ -313,7 +309,7 @@ internal fun SettingsListScreen(
 }
 
 @Composable
-internal fun SettingsCard(
+private fun SettingsCard(
     title: String,
     onTitleClick: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
@@ -344,7 +340,7 @@ internal fun SettingsCard(
 }
 
 @Composable
-internal fun SettingsLink(title: String, subtitle: String, onClick: () -> Unit) {
+private fun SettingsLink(title: String, subtitle: String, onClick: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
@@ -371,7 +367,7 @@ internal fun SettingsLink(title: String, subtitle: String, onClick: () -> Unit) 
 }
 
 @Composable
-internal fun SettingsToggle(
+private fun SettingsToggle(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -388,7 +384,7 @@ internal fun SettingsToggle(
 }
 
 @Composable
-internal fun SettingsRowText(title: String, subtitle: String, modifier: Modifier = Modifier) {
+private fun SettingsRowText(title: String, subtitle: String, modifier: Modifier = Modifier) {
     Column(modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Text(
             title,
