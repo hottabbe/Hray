@@ -229,12 +229,24 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
     val outbounds = optJSONArray("outbounds")
     val all = (0 until (outbounds?.length() ?: 0)).mapNotNull { outbounds?.optJSONObject(it) }
     val vless = all.filter { it.optString("protocol") == "vless" }
-    val proxy = vless.firstOrNull()
+    val proxy = vless.firstOrNull { it.optString("tag") == "proxy" } ?: vless.firstOrNull()
     val stream = proxy?.optJSONObject("streamSettings")
     val mux = proxy?.optJSONObject("mux")?.takeIf { it.optBoolean("enabled") }
     val tcpMux = mux?.optInt("concurrency", -1)?.let { it >= 0 } == true
     val udpMux = mux?.optInt("xudpConcurrency", -1)?.let { it >= 0 } == true
     val keepalive = stream?.optJSONObject("sockopt")
+    val dialerTag = keepalive?.optString("dialerProxy").orEmpty()
+    val relay = if (dialerTag.isEmpty()) stream else
+        vless.firstOrNull { it.optString("tag") == dialerTag }?.optJSONObject("streamSettings")
+    val relayTls = relay?.optJSONObject("tlsSettings")
+    val chimera = when {
+        relay?.optString("network") != "xhttp" || relayTls?.optString("fingerprint") != "yandex" ||
+            relayTls.optString("minVersion") != "1.2" || relayTls.optString("maxVersion") != "1.2" ||
+            relayTls.optJSONArray("alpn")?.optString(0) != "h2" -> JournalChimera.Off
+        relay.optJSONObject("xhttpSettings")?.optString("mode") == "chimera-16kb" -> JournalChimera.Breaker
+        dialerTag.isNotEmpty() -> JournalChimera.A2
+        else -> JournalChimera.A1
+    }
     val user = proxy?.optJSONObject("settings")?.optJSONArray("vnext")?.optJSONObject(0)
         ?.optJSONArray("users")?.optJSONObject(0)
     val idle = keepalive?.optInt("tcpKeepAliveIdle") ?: 0
@@ -293,5 +305,6 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
             it.optJSONObject("streamSettings")?.optJSONObject("sockopt")?.optBoolean("tcpFastOpen") == true
         },
         telegramWarm = vless.any { it.optString("tag") == TELEGRAM_WARM_TAG },
+        chimera = chimera,
     )
 }

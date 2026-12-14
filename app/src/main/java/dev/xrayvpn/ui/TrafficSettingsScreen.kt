@@ -454,6 +454,19 @@ internal fun TrafficSettingsScreen(
                             "HTTP/3 несовместим. Применяется после переподключения.",
                         core.forceTls12,
                     ) { update { draft.copy(core = core.copy(forceTls12 = it)) } }
+                    TrafficToggle(
+                        "Chimera · TLS 1.2 + HTTP/2",
+                        "Для совместимых профилей A1 и A2. Включает XHTTP stream-one. Применяется после переподключения.",
+                        core.chimeraEnabled,
+                    ) { update { draft.copy(core = core.copy(chimeraEnabled = it)) } }
+                    if (core.requireOuterTls12) {
+                        TrafficToggle(
+                            "Обход 16 КБ блокировок (16KB-Breaker)",
+                            "Экспериментальный аварийный режим Chimera. Требует отдельной поддержки на ретрансляторе; " +
+                                "повышает расход трафика и батареи. Применяется после переподключения.",
+                            core.chimeraBreakerEnabled,
+                        ) { update { draft.copy(core = core.copy(chimeraBreakerEnabled = it)) } }
+                    }
                 }
             }
             item("global-mux") {

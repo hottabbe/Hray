@@ -59,6 +59,16 @@ class CoreTrafficOptionsTest {
         }
     }
 
+    @Test
+    fun explicitChimeraRejectsNonHttp2RelaysAndIncompatibleModes() {
+        val options = defaults.copy(chimeraEnabled = true)
+        val relay = tcpProfile.copy(transport = VlessTransport.XHTTP, alpn = listOf("h2"))
+        options.validateFor(relay)
+        assertThrows(IllegalArgumentException::class.java) { options.validateFor(tcpProfile) }
+        assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(alpn = listOf("h3"))) }
+        assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(xhttpMode = "packet-up")) }
+    }
+
     private val tcpProfile = VlessProfile(
         id = "id", name = "name", host = "example.com", port = 443,
         uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", security = "tls", serverName = "example.com",

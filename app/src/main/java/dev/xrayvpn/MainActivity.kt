@@ -191,6 +191,9 @@ class MainActivity : ComponentActivity() {
         val traffic = model.trafficSettings
         try {
             TraceLogger.measure(TraceLayer.ADAPTER, "profile_options_validate") { traffic.core.validateFor(profile) }
+        } catch (error: Tls12IncompatibleProfile) {
+            model.error = error.message
+            return
         } catch (_: IllegalArgumentException) {
             TraceLogger.event(TraceLayer.APP, "profile_options_rejected", level = TraceLevel.WARN)
             model.error = "Настройки трафика несовместимы с этим узлом. Проверь фрагментирование и TCP keepalive или сбрось настройки."

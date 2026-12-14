@@ -27,7 +27,10 @@ internal data class CoreTrafficOptions(
     val fastDialBudget: Boolean = false,
     val tcpUplinkKibPerSecond: Int = 0,
     val forceTls12: Boolean = false,
+    val chimeraEnabled: Boolean = false,
+    val chimeraBreakerEnabled: Boolean = false,
 ) {
+    val requireOuterTls12: Boolean get() = forceTls12 || chimeraEnabled
     fun validate() {
         require(muxTcp in -1..128) { "TCP Mux concurrency must be between -1 and 128" }
         require(muxXudp in -1..1024) { "XUDP concurrency must be between -1 and 1024" }
@@ -52,6 +55,22 @@ internal data class CoreTrafficOptions(
 
     internal fun validateFor(profile: VlessProfile) {
         validate()
+        if (chimeraEnabled) {
+            val plan = profile.subscriptionPlan
+            val node = plan?.nodes?.firstOrNull { it.tag == plan.defaultTag }
+            val relay = node?.dialerTag?.let { tag -> plan.nodes.firstOrNull { it.tag == tag } }
+            val compatible = when {
+                plan == null -> profile.supportsChimera
+                node?.dialerTag == null -> node?.profile?.supportsChimera == true
+                else -> relay?.dialerTag == null && relay?.profile?.supportsChimera == true &&
+                    node.profile.transport == VlessTransport.TCP && node.profile.security == "reality" &&
+                    node.profile.flow.isEmpty()
+            }
+            if (!compatible) throw Tls12IncompatibleProfile(
+                "нужен XHTTP/TLS-ретранслятор A1 или каскад A2 с REALITY без Vision",
+                "Chimera",
+            )
+        }
         val http3 = profile.transport == VlessTransport.XHTTP &&
             profile.security == "tls" && profile.alpn == listOf("h3")
         require(!http3 || (!fragmentEnabled && tcpKeepAliveIdle == 0 && tcpKeepAliveInterval == 0)) {
@@ -74,5 +93,9 @@ internal data class CoreTrafficOptions(
     }
 }
 
-internal class Tls12IncompatibleProfile(reason: String) :
-    IllegalArgumentException("Для этого подключения нельзя включить «Только TLS 1.2»: $reason.")
+internal val VlessProfile.supportsChimera: Boolean
+    get() = isHttp2Tls && flow.isEmpty() &&
+        (xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode } in setOf("", "auto", "stream-one"))
+
+internal class Tls12IncompatibleProfile(reason: String, option: String = "Только TLS 1.2") :
+    IllegalArgumentException("Для этого подключения нельзя включить «$option»: $reason.")

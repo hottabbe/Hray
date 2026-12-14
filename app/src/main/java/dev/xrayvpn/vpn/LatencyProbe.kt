@@ -1,11 +1,16 @@
 package dev.xrayvpn.vpn
 
+import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.net.URI
+import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -23,6 +28,7 @@ internal object LatencyProbe {
 
     private const val CONNECT_TIMEOUT_MS = 5_000
     private const val READ_TIMEOUT_MS = 5_000
+    private const val DOWNLOAD_TIMEOUT_MS = 7_000
 
     /** Runs [samples] sequential handshakes. Failed attempts are counted, not timed. */
     suspend fun run(samples: Int = DEFAULT_SAMPLES): LatencyReport = withContext(Dispatchers.IO) {
@@ -35,6 +41,72 @@ internal object LatencyProbe {
             if (elapsed == null) failures++ else values.add(elapsed)
         }
         LatencyReport.of(values, failures)
+    }
+
+    fun downloadProbeOrigin(value: String): URI? {
+        val uri = runCatching { URI(value.trim()) }.getOrNull() ?: return null
+        return uri.takeIf {
+            it.scheme.equals("https", ignoreCase = true) && it.host != null &&
+                (it.port == -1 || it.port in 1..65535) && it.userInfo == null &&
+                it.rawQuery == null && it.rawFragment == null && it.rawPath in listOf("", "/")
+        }
+    }
+
+    /** Run only while this app is routed through the active VPN. */
+    suspend fun checkDownload(origin: URI): DownloadProbeReport = withContext(Dispatchers.IO) {
+        suspend fun request(path: String, inspect: suspend (HttpsURLConnection) -> Unit) {
+            val connection = origin.resolve(path).toURL().openConnection() as HttpsURLConnection
+            try {
+                connection.connectTimeout = CONNECT_TIMEOUT_MS
+                connection.readTimeout = DOWNLOAD_TIMEOUT_MS
+                connection.instanceFollowRedirects = false
+                connection.useCaches = false
+                connection.setRequestProperty("Accept-Encoding", "identity")
+                connection.setRequestProperty("Connection", "close")
+                inspect(connection)
+            } finally {
+                connection.disconnect()
+            }
+        }
+
+        var healthRttMs: Long? = null
+        var received = 0
+        var completed = false
+        var stalled = false
+        try {
+            request("/generate_204") { connection ->
+                val started = System.nanoTime()
+                if (connection.responseCode == 204) {
+                    healthRttMs = (System.nanoTime() - started) / 1_000_000L
+                }
+            }
+            ensureActive()
+            if (healthRttMs != null) {
+                request("/probe-64k.bin") { connection ->
+                    val deadline = System.nanoTime() + DOWNLOAD_TIMEOUT_MS * 1_000_000L
+                    if (connection.responseCode == 200 && connection.contentLength == DownloadProbeReport.EXPECTED_BYTES &&
+                        connection.contentEncoding?.equals("identity", ignoreCase = true) != false
+                    ) {
+                        connection.inputStream.use { input ->
+                            val buffer = ByteArray(4096)
+                            while (received < DownloadProbeReport.EXPECTED_BYTES) {
+                                val timeLeft = (deadline - System.nanoTime()) / 1_000_000L
+                                if (timeLeft <= 0) throw SocketTimeoutException()
+                                val count = input.read(buffer, 0, minOf(buffer.size, DownloadProbeReport.EXPECTED_BYTES - received))
+                                if (count < 0) break
+                                received += count
+                            }
+                            completed = received == DownloadProbeReport.EXPECTED_BYTES
+                        }
+                    }
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            stalled = true
+        } catch (_: IOException) {
+            // An HTTP/TLS error, EOF or reset does not establish a silent stall.
+        }
+        DownloadProbeReport(healthRttMs, received, completed, stalled)
     }
 
     private fun measureOnce(): Long {
@@ -59,6 +131,28 @@ internal object LatencyProbe {
             runCatching { raw.close() }
         }
         return (System.nanoTime() - started) / 1_000_000L
+    }
+}
+
+internal enum class DownloadProbeStatus { OK, FROZEN_16KB, UNREACHABLE }
+
+internal data class DownloadProbeReport(
+    val healthRttMs: Long?,
+    val receivedBytes: Int,
+    val completed: Boolean,
+    val timedOut: Boolean,
+) {
+    val status: DownloadProbeStatus
+        get() = when {
+            healthRttMs == null -> DownloadProbeStatus.UNREACHABLE
+            completed && receivedBytes == EXPECTED_BYTES -> DownloadProbeStatus.OK
+            // A partial outer TLS record may leave zero decrypted body bytes.
+            timedOut && receivedBytes in 0..(25 * 1024) -> DownloadProbeStatus.FROZEN_16KB
+            else -> DownloadProbeStatus.UNREACHABLE
+        }
+
+    companion object {
+        const val EXPECTED_BYTES = 64 * 1024
     }
 }
 

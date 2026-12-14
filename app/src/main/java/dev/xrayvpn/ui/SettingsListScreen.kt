@@ -20,9 +20,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
@@ -48,6 +51,8 @@ import dev.xrayvpn.BuildConfig
 import dev.xrayvpn.HomeModel
 import dev.xrayvpn.update.InstallResult
 import dev.xrayvpn.update.UpdateManager
+import dev.xrayvpn.vpn.DownloadProbeReport
+import dev.xrayvpn.vpn.DownloadProbeStatus
 import dev.xrayvpn.vpn.LatencyProbe
 import dev.xrayvpn.vpn.LatencyReport
 import dev.xrayvpn.vpn.TRACE_XRAY_CORE_VERSION
@@ -56,6 +61,8 @@ import dev.xrayvpn.vpn.TunnelStatus
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable
@@ -83,6 +90,56 @@ internal fun SettingsListScreen(
     var latencyRunning by remember { mutableStateOf(false) }
     var latencyReport by remember { mutableStateOf<LatencyReport?>(null) }
     var latencyError by remember { mutableStateOf<String?>(null) }
+    var showDownloadProbe by remember { mutableStateOf(false) }
+    var downloadProbeOrigin by remember { mutableStateOf("") }
+    var downloadProbeRunning by remember { mutableStateOf(false) }
+    var downloadProbeReport by remember { mutableStateOf<DownloadProbeReport?>(null) }
+    if (showDownloadProbe) {
+        val origin = LatencyProbe.downloadProbeOrigin(downloadProbeOrigin)
+        AlertDialog(
+            onDismissRequest = { showDownloadProbe = false },
+            title = { Text("Проверка загрузки 64 КиБ") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Укажите свой HTTPS-сервер с /generate_204 и /probe-64k.bin.")
+                    OutlinedTextField(
+                        value = downloadProbeOrigin,
+                        onValueChange = { downloadProbeOrigin = it },
+                        label = { Text("https://probe.example") },
+                        singleLine = true,
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = origin != null && tunnelStatus == TunnelStatus.Active && !downloadProbeRunning,
+                    onClick = {
+                        if (origin != null && TunnelSession.status.value == TunnelStatus.Active) {
+                            showDownloadProbe = false
+                            downloadProbeRunning = true
+                            downloadProbeReport = null
+                            scope.launch probe@{
+                                val stop = launch {
+                                    TunnelSession.status.first { it != TunnelStatus.Active }
+                                    this@probe.cancel()
+                                }
+                                try {
+                                    val report = LatencyProbe.checkDownload(origin)
+                                    if (TunnelSession.status.value == TunnelStatus.Active) {
+                                        downloadProbeReport = report
+                                    }
+                                } finally {
+                                    stop.cancel()
+                                    downloadProbeRunning = false
+                                }
+                            }
+                        }
+                    },
+                ) { Text("Проверить") }
+            },
+            dismissButton = { TextButton(onClick = { showDownloadProbe = false }) { Text("Отмена") } },
+        )
+    }
     fun installDownloaded(tag: String) {
         val file = UpdateManager.downloadedUpdate(context)?.takeIf { it.tag == tag }?.file
         if (file == null) {
@@ -224,6 +281,20 @@ internal fun SettingsListScreen(
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
+                SettingsLink(
+                    if (downloadProbeRunning) "Идёт проверка загрузки…" else "Проверка 16 КБ",
+                    downloadProbeReport?.let { report ->
+                        val outcome = when (report.status) {
+                            DownloadProbeStatus.OK -> "OK: загрузка прошла"
+                            DownloadProbeStatus.FROZEN_16KB ->
+                                "Возможен обрыв на ~16 КБ. Если сервер поддерживает 16KB-Breaker, включите его или смените узел."
+                            DownloadProbeStatus.UNREACHABLE -> "Недоступен: проверьте адрес диагностики или смените узел."
+                        }
+                        "$outcome · получено ${report.receivedBytes} Б" +
+                            (report.healthRttMs?.let { " · HTTP 204 за $it мс" } ?: "")
+                    } ?: if (connected) "HTTP 204 и файл с вашего HTTPS-сервера" else "Включите туннель",
+                    onClick = { if (connected && !downloadProbeRunning) showDownloadProbe = true },
+                )
             }
         }
         item("updates") {

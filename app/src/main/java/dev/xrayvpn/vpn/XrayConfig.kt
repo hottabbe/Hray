@@ -41,7 +41,7 @@ internal object XrayConfig {
         val needsDirect = userRules.any { it.action == UserRouteAction.DIRECT }
         val needsBlock = userRules.any { it.action == UserRouteAction.BLOCK }
         val outbounds = if (plan == null) JSONArray().apply {
-            put(outbound(profile, options, "proxy", advanced = advanced, forceTls12 = options.forceTls12))
+            put(outbound(profile, options, "proxy", advanced = advanced, forceTls12 = options.requireOuterTls12))
             if (needsDirect) put(json("tag" to "direct", "protocol" to "freedom"))
             if (needsBlock) put(json("tag" to "block", "protocol" to "blackhole"))
         } else JSONArray().apply {
@@ -49,18 +49,22 @@ internal object XrayConfig {
                 val dialer = node.dialerTag?.let(tags::getValue)
                 val relay = nodesByTag[node.dialerTag]
                 val overTls12Relay = relay != null && relay.dialerTag == null &&
-                    (relay.profile.transport == VlessTransport.TCP || relay.profile.isHttp2Tls()) &&
+                    (relay.profile.transport == VlessTransport.TCP || relay.profile.isHttp2Tls) &&
                     relay.profile.security == "tls" && relay.profile.flow.isEmpty()
                 val local = when {
                     node.tag == plan.defaultTag -> options
-                    options.forceTls12 && dialer == null && node.profile.isHttp2Tls() ->
-                        CoreTrafficOptions(tcpUserTimeoutMs = options.tcpUserTimeoutMs)
+                    options.requireOuterTls12 && dialer == null && node.profile.isHttp2Tls ->
+                        CoreTrafficOptions(
+                            tcpUserTimeoutMs = options.tcpUserTimeoutMs,
+                            chimeraEnabled = options.chimeraEnabled,
+                            chimeraBreakerEnabled = options.chimeraBreakerEnabled,
+                        )
                     else -> CoreTrafficOptions()
                 }
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
                 put(outbound(
                     node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
-                    forceTls12 = options.forceTls12,
+                    forceTls12 = options.requireOuterTls12,
                     overTls12Relay = overTls12Relay,
                 ))
             }
@@ -202,10 +206,6 @@ internal object XrayConfig {
             ?: this
     }
 
-    private fun VlessProfile.isHttp2Tls(): Boolean =
-        transport == VlessTransport.XHTTP && security == "tls" &&
-            (alpn.isEmpty() || alpn.first() == "h2")
-
     private fun outbound(
         profile: VlessProfile,
         options: CoreTrafficOptions,
@@ -281,11 +281,34 @@ internal object XrayConfig {
         }
         val settings = json("serverName" to profile.serverName)
         val clampTls = forceTls12 && !retainInnerTls13
-        val browserTls12 = clampTls && profile.isHttp2Tls()
+        val browserTls12 = clampTls && profile.isHttp2Tls
+        val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
+        val chimeraRelay = browserTls12 && dialer == null && profile.supportsChimera
+        if (relayToken.isNotEmpty() && !chimeraRelay) {
+            throw Tls12IncompatibleProfile("токен ретранслятора требует XHTTP поверх TLS 1.2 и HTTP/2", "Chimera")
+        }
         if (browserTls12) {
             val xhttp = stream.getJSONObject("xhttpSettings")
             val xmux = xhttp.optJSONObject("xmux") ?: JSONObject().also { xhttp.put("xmux", it) }
             xmux.put("hKeepAlivePeriod", -1)
+            if (chimeraRelay && (options.chimeraEnabled || relayToken.isNotEmpty())) {
+                xhttp.put("mode", "stream-one")
+                if (!xmux.has("maxConcurrency") && !xmux.has("maxConnections")) {
+                    xmux.put("maxConcurrency", "8-16")
+                }
+                if (!xmux.has("hMaxRequestTimes")) xmux.put("hMaxRequestTimes", "100-300")
+                if (!xmux.has("hMaxReusableSecs")) xmux.put("hMaxReusableSecs", "300-600")
+            }
+            if (relayToken.isNotEmpty()) {
+                xhttp.put("headers", json("Authorization" to "Bearer $relayToken"))
+            }
+            if (options.chimeraBreakerEnabled && chimeraRelay) {
+                val path = xhttp.getString("path")
+                val queryIndex = path.indexOf('?')
+                val query = if (queryIndex >= 0) path.substring(queryIndex) else ""
+                xhttp.put("path", path.substringBefore('?').trimEnd('/') + "/16kb/" + query)
+                xhttp.put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
+            }
         }
         val fingerprint = if (clampTls && profile.security == "tls") {
             if (browserTls12) "yandex" else "unsafe"

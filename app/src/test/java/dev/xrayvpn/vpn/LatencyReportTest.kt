@@ -2,10 +2,32 @@ package dev.xrayvpn.vpn
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LatencyReportTest {
+    @Test
+    fun downloadProbeRequiresBothHealthAndTheRightPartialTimeout() {
+        assertEquals(DownloadProbeStatus.OK, DownloadProbeReport(12, 65536, true, false).status)
+        assertEquals(DownloadProbeStatus.FROZEN_16KB, DownloadProbeReport(12, 16384, false, true).status)
+        assertEquals(DownloadProbeStatus.UNREACHABLE, DownloadProbeReport(null, 16384, false, true).status)
+        assertEquals(DownloadProbeStatus.UNREACHABLE, DownloadProbeReport(12, 16384, false, false).status)
+        assertEquals(DownloadProbeStatus.FROZEN_16KB, DownloadProbeReport(12, 0, false, true).status)
+        assertEquals(DownloadProbeStatus.UNREACHABLE, DownloadProbeReport(12, 30000, false, true).status)
+    }
+
+    @Test
+    fun downloadProbeAcceptsOnlyAnHttpsOrigin() {
+        assertNotNull(LatencyProbe.downloadProbeOrigin("https://probe.example:8443/"))
+        for (invalid in listOf("http://probe.example", "https://probe.example/path", "https://user@probe.example",
+            "https://probe.example/?x=1", "https://probe.example/#fragment", "https://probe.example:65536")
+        ) {
+            assertNull(invalid, LatencyProbe.downloadProbeOrigin(invalid))
+        }
+    }
+
     @Test
     fun emptyRunIsNotDegraded() {
         val report = LatencyReport.of(emptyList())

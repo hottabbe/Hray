@@ -59,6 +59,10 @@ data class VlessProfile(
         get() = subscriptionPlan == null && grpc?.linkCompatible != false && webSocketHeartbeatSeconds == 0 &&
             xhttpSettings?.isEmpty != false && mkcp?.wireFields()?.isNotEmpty() != true
 
+    internal val isHttp2Tls: Boolean
+        get() = transport == VlessTransport.XHTTP && security == "tls" &&
+            (alpn.isEmpty() || alpn.first() == "h2")
+
     internal fun withSubscriptionPlan(id: String, plan: SubscriptionPlan): VlessProfile =
         copy(id = id).also { it.subscriptionPlan = plan }
 

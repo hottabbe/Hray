@@ -67,6 +67,22 @@ class XrayJsonSubscriptionTest {
         assertTrue(SubscriptionParser.parse(config(xhttp("""{"uplinkHTTPMethod":"GET"}""", mode = "auto"))).isEmpty())
     }
 
+    @Test
+    fun importsOnlyBearerAuthorizationForTheTlsRelay() {
+        fun relay(headers: String, security: String = tls, mode: String = "stream-one") =
+            config(outbound(stream = """$security,"network":"xhttp",
+                "xhttpSettings":{"path":"/api/stream/","mode":"$mode","headers":$headers}"""))
+        val profile = SubscriptionParser.parse(relay("""{"Authorization":"Bearer test-credential"}""")).single()
+        assertEquals("test-credential", profile.xhttpSettings?.relayBearerToken)
+        assertEquals("/api/stream/", profile.transportPath)
+        assertFalse(profile.canShareLink)
+        assertFalse(profile.xhttpSettings.toString().contains("test-credential"))
+        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Basic token"}""")).isEmpty())
+        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token\r\nX-A: b"}""")).isEmpty())
+        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token"}""", reality)).isEmpty())
+        assertTrue(SubscriptionParser.parse(relay("{}", mode = "chimera-16kb")).isEmpty())
+    }
+
     private val uuid = "123e4567-e89b-12d3-a456-426614174000"
     private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
     private val node = """{"address":"Edge.Example","port":443,"users":[{"id":"$uuid","encryption":"none"}]}"""

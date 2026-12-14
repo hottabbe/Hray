@@ -406,7 +406,6 @@ internal object XrayJsonSubscription {
                 only("network", "method", "security", securityField, "xhttpSettings", "splithttpSettings")
                 oneObject("xhttpSettings", "splithttpSettings")?.apply {
                     only("host", "path", "mode", "extra", "headers", *advancedKeys.toTypedArray())
-                    checkSupported(obj("headers")?.fields.orEmpty().isEmpty())
                     options["host"] = string("host")
                     options["path"] = string("path")
                     options["mode"] = string("mode")
@@ -420,8 +419,11 @@ internal object XrayJsonSubscription {
                         extra.fields.filterKeys { it in advancedKeys }
                     }
                     try {
+                        val token = XhttpSettings.readRelayAuthorization(obj("headers"))
+                        checkSupported(token.isEmpty() || (security == "tls" && extra == null))
                         readXhttpSettings(
-                            XhttpSettings.read(Object(source), string("mode").ifEmpty { "auto" }),
+                            XhttpSettings.read(Object(source), string("mode").ifEmpty { "auto" })
+                                .copy(relayBearerToken = token),
                         )
                     } catch (_: UnsupportedXhttp) {
                         throw UnsupportedConfig

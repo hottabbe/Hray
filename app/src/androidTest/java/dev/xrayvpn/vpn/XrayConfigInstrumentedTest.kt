@@ -66,7 +66,8 @@ class XrayConfigInstrumentedTest {
         assertFalse(http2Edge.getJSONObject("sockopt").has("tcpUserTimeout"))
 
         val withoutVision = SubscriptionParser.parse(
-            http2Relay.replace(""","flow":"xtls-rprx-vision"""", ""),
+            http2Relay.replace(""","flow":"xtls-rprx-vision"""", "")
+                .replace(""""mode":"stream-up"""", """"mode":"stream-one""""),
         ).single()
         val noVisionOutbounds = JSONObject(XrayConfig.create(
             withoutVision,
@@ -79,6 +80,14 @@ class XrayConfigInstrumentedTest {
         assertEquals(edge.toString(), noVisionEdge.getJSONObject("streamSettings").toString())
         assertEquals(12_000, noVisionOutbounds.getJSONObject(1).getJSONObject("streamSettings")
             .getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        val breakerOutbounds = JSONObject(XrayConfig.create(
+            withoutVision,
+            CoreTrafficOptions(chimeraEnabled = true, chimeraBreakerEnabled = true),
+        )).getJSONArray("outbounds")
+        assertEquals(edge.toString(), breakerOutbounds.getJSONObject(0).getJSONObject("streamSettings").toString())
+        val breakerRelay = breakerOutbounds.getJSONObject(1).getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        assertEquals("/api/stream/16kb/", breakerRelay.getString("path"))
+        assertEquals("chimera-16kb", breakerRelay.getString("mode"))
 
         val withoutTls = body.replace(
             """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
@@ -110,6 +119,44 @@ class XrayConfigInstrumentedTest {
         val ordinaryStream = JSONObject(XrayConfig.create(endpoint)).proxy().getJSONObject("streamSettings")
         assertFalse(ordinaryStream.optJSONObject("sockopt")?.has("tcpUserTimeout") == true)
         assertFalse(ordinaryStream.getJSONObject("xhttpSettings").has("xmux"))
+    }
+
+    @Test
+    fun enablesBreakerOnlyWithStrictChimeraAndPreservesQuery() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.XHTTP,
+            transportPath = "/api/stream/?site=1",
+            xhttpSettings = XhttpSettings(mode = "stream-one"),
+        )
+        val options = CoreTrafficOptions(chimeraBreakerEnabled = true)
+        val previous = JSONObject(XrayConfig.create(endpoint, options)).proxy()
+            .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        assertEquals("stream-one", previous.getString("mode"))
+        assertEquals("/api/stream/?site=1", previous.getString("path"))
+        val enabled = JSONObject(XrayConfig.create(endpoint, options.copy(forceTls12 = true))).proxy()
+            .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        assertEquals("chimera-16kb", enabled.getString("mode"))
+        assertEquals("/api/stream/16kb/?site=1", enabled.getString("path"))
+    }
+
+    @Test
+    fun explicitChimeraUsesStreamOneXmuxAndTheImportedBearerToken() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.XHTTP,
+            transportPath = "/api/stream/",
+            xhttpSettings = XhttpSettings(relayBearerToken = "test-credential"),
+        )
+        val options = CoreTrafficOptions(chimeraEnabled = true)
+        val proxy = JSONObject(XrayConfig.create(endpoint, options)).proxy()
+        val xhttp = proxy.getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        assertEquals("stream-one", xhttp.getString("mode"))
+        assertEquals("8-16", xhttp.getJSONObject("xmux").getString("maxConcurrency"))
+        assertEquals("Bearer test-credential", xhttp.getJSONObject("headers").getString("Authorization"))
+        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(endpoint) }
+        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(profile, options) }
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(endpoint.copy(alpn = listOf("h3")), options)
+        }
     }
 
     @Test
