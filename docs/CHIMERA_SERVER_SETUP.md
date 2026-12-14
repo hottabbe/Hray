@@ -149,3 +149,36 @@ python3 check-http.py "https://$CHIMERA_HOST"
 Ожидается `2 200` для `/` и одинаковый `404` для неизвестного пути и `GET`/`POST` к `/api/stream` и `/api/stream/` без токена. Скрипт проверяет статус, тело и заголовки (учитывая секундную точность `Date`) и выводит медианы TTFB для сравнения. Если внешний токен верен, но внутренний UUID неверен, VLESS обнаружит это уже после начала двустороннего стрима: идентичный `404` для этого случая не гарантируется.
 
 С активным Hray скачайте через браузер файл 2 МиБ с независимого HTTPS-источника, хеш которого вы знаете. Сравните SHA‑256 сохранённого файла с исходным, например `adb shell sha256sum /sdcard/Download/bench-2m.bin`. Замеры локального стенда см. в [итогах Раунда 2](CHIMERA_LAB.md#итоги-раунда-2).
+
+## Как включить аварийный режим 16KB-Breaker
+
+Используйте этот раздел только для клиента и сервера с патчем Раунда 3. Обычный вход из предыдущих шагов сохраните. При выключенной опции Hray продолжит обращаться к нему.
+
+1. Из корня репозитория соберите совместимую версию Xray. Для ARM64 замените `linux-amd64` на `linux-arm64`.
+
+   ```sh
+   HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$repo/xray-chimera-16kb"
+   sudo install -m 0755 "$repo/xray-chimera-16kb" /usr/local/bin/xray-chimera-16kb
+   ```
+
+2. Добавьте второй loopback-вход, сохранив исходящий маршрут вашей схемы A1 или A2. Выберите свободный порт, отличный от `CHIMERA_BACKEND_PORT`.
+
+   ```sh
+   export CHIMERA_BREAKER_PORT=10081
+   jq --argjson port "$CHIMERA_BREAKER_PORT" '
+     .inbounds[0] as $base |
+     .inbounds += [($base | .port = $port |
+       .streamSettings.xhttpSettings.path = "/api/stream/16kb/" |
+       .streamSettings.xhttpSettings.mode = "chimera-16kb")]
+   ' "$config/relay.json" > "$config/relay-16kb.json"
+   /usr/local/bin/xray-chimera-16kb run -test -config "$config/relay-16kb.json"
+   ```
+
+3. Из каталога `docs/chimera-relay` подставьте порт в [фрагмент Nginx](chimera-relay/nginx-16kb.conf.template). Вставьте результат в существующий TLS-блок `server`. Фрагмент включает TLS 1.2 Session Tickets и кеш сессий; если соответствующие директивы уже есть в этом блоке, оставьте по одной. Нужны существующий `map $http_authorization` и обработчик `@not_found` из основного шаблона.
+
+   ```sh
+   envsubst '${CHIMERA_BREAKER_PORT}' < nginx-16kb.conf.template > "$config/nginx-16kb.snippet"
+   sudo "$NGINX" -t -c "$config/nginx.conf"
+   ```
+
+4. Перезапустите Xray с новым бинарником и `relay-16kb.json` (с `HRAY_LAB_COALESCE=1` для обычного входа) и перезагрузите Nginx. В Hray оставьте прежний импортированный профиль. Под переключателем **Только TLS 1.2** включите **16KB-Breaker** и переподключитесь: Hray сам добавит `/16kb/` к пути. Проверьте скачивание с известным SHA‑256 сначала с опцией, затем без неё. [Результаты и издержки лабораторного режима](CHIMERA_16KB.md).

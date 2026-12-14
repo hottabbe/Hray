@@ -1,0 +1,17 @@
+# Include inside the existing TLS server block after rendering the upstream port.
+ssl_session_cache shared:chimera16:10m;
+ssl_session_timeout 10m;
+ssl_session_tickets on;
+
+location = /api/stream/16kb/ {
+    if ($relay_authorized = 0) { return 404; }
+    client_max_body_size 12k;
+    proxy_http_version 2;
+    proxy_set_header Host $http_host;
+    proxy_set_header Authorization "";
+    proxy_buffering off;
+    proxy_request_buffering off;
+    proxy_read_timeout 30s;
+    proxy_intercept_errors on;
+    proxy_pass http://127.0.0.1:${CHIMERA_BREAKER_PORT};
+}

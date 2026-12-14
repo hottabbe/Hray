@@ -49,6 +49,7 @@ done
 patch --batch -d "$work/xnet" -p1 < "$root/hray-chimera-h2.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-chimera-h2-dialer.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-chimera-upload.patch"
+patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-chimera-16kb.patch"
 if [[ "$target" = linux-* ]]; then
   git -C "$work/core" apply "$root/hray-chimera-server-lab.patch"
   if [[ "${HRAY_BUILD_LAB_DOWNLINK:-0}" == 1 ]]; then
