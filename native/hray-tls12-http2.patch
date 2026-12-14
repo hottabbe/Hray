@@ -39,7 +39,19 @@
  		}
 --- a/transport/internet/splithttp/dialer.go
 +++ b/transport/internet/splithttp/dialer.go
-@@ -133,10 +133,19 @@
+@@ -98,6 +98,11 @@
+ 	return "2"
+ }
+ 
++func isHrayBrowserTLS12(config *tls.Config) bool {
++	return config != nil && config.Fingerprint == "yandex" &&
++		config.MinVersion == "1.2" && config.MaxVersion == "1.2"
++}
++
+ func createHTTPClient(dest net.Destination, streamSettings *internet.MemoryStreamConfig) DialerClient {
+ 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
+ 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
+@@ -133,10 +138,19 @@
  
  		if gotlsConfig != nil {
  			if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
@@ -61,15 +73,100 @@
  			} else {
  				conn = tls.Client(conn, gotlsConfig)
  			}
-@@ -300,6 +309,11 @@
+@@ -273,14 +287,20 @@
+ 		}
+ 	}
+ 
++	httpClient := &http.Client{Transport: transport}
++	if isHrayBrowserTLS12(tlsConfig) {
++		// The dialer and certificate verification use the configured relay.
++		// Do not send relay requests to a redirected scheme, authority, or path.
++		httpClient.CheckRedirect = func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		}
++	}
+ 	client := &DefaultDialerClient{
+ 		transportConfig: transportConfig,
+-		client: &http.Client{
+-			Transport: transport,
+-		},
+-		httpVersion:    httpVersion,
+-		uploadRawPool:  &sync.Pool{},
+-		dialUploadConn: dialContext,
++		client:          httpClient,
++		httpVersion:     httpVersion,
++		uploadRawPool:   &sync.Pool{},
++		dialUploadConn:  dialContext,
+ 	}
+ 
+ 	return client
+@@ -300,6 +320,10 @@
  	}
  
  	transportConfiguration := streamSettings.ProtocolSettings.(*Config)
-+	if tlsConfig != nil && tlsConfig.Fingerprint == "yandex" &&
-+		tlsConfig.MinVersion == "1.2" && tlsConfig.MaxVersion == "1.2" &&
++	if isHrayBrowserTLS12(tlsConfig) &&
 +		(browser_dialer.HasBrowserDialer() || transportConfiguration.DownloadSettings != nil) {
 +		return nil, errors.New("XHTTP TLS 1.2 relay does not support a browser dialer or separate download settings")
 +	}
  	var requestURL url.URL
  
  	if tlsConfig != nil || realityConfig != nil {
+--- a/transport/internet/splithttp/hray_redirect_test.go
++++ b/transport/internet/splithttp/hray_redirect_test.go
+@@ -0,0 +1,56 @@
++package splithttp
++
++import (
++	"net/http"
++	"testing"
++
++	"github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++type redirectTestTransport func(*http.Request) (*http.Response, error)
++
++func (f redirectTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
++	return f(r)
++}
++
++func TestHrayRelayRedirectPolicy(t *testing.T) {
++	for _, tc := range []struct {
++		name     string
++		security *tls.Config
++		requests int
++		status   int
++	}{
++		{"chimera", &tls.Config{Fingerprint: "yandex", MinVersion: "1.2", MaxVersion: "1.2", NextProtocol: []string{"h2"}}, 1, http.StatusFound},
++		{"normal XHTTP", &tls.Config{Fingerprint: "yandex", NextProtocol: []string{"h2"}}, 2, http.StatusOK},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			dest := net.TCPDestination(net.DomainAddress("relay.example"), 443)
++			client := createHTTPClient(dest, &internet.MemoryStreamConfig{
++				ProtocolSettings: &Config{},
++				SecuritySettings: tc.security,
++			}).(*DefaultDialerClient).client
++			requests := 0
++			client.Transport = redirectTestTransport(func(r *http.Request) (*http.Response, error) {
++				requests++
++				if requests == 1 {
++					return &http.Response{
++						StatusCode: http.StatusFound,
++						Header:     http.Header{"Location": {"https://other.example/"}},
++						Body:       http.NoBody,
++					}, nil
++				}
++				return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
++			})
++			response, err := client.Get("https://relay.example/stream")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer response.Body.Close()
++			if requests != tc.requests || response.StatusCode != tc.status {
++				t.Fatalf("got %d requests and status %d; want %d and %d", requests, response.StatusCode, tc.requests, tc.status)
++			}
++		})
++	}
++}

@@ -51,7 +51,12 @@ internal object XrayConfig {
                 val overTls12Relay = relay != null && relay.dialerTag == null &&
                     (relay.profile.transport == VlessTransport.TCP || relay.profile.isHttp2Tls()) &&
                     relay.profile.security == "tls" && relay.profile.flow.isEmpty()
-                val local = if (node.tag == plan.defaultTag) options else CoreTrafficOptions()
+                val local = when {
+                    node.tag == plan.defaultTag -> options
+                    options.forceTls12 && dialer == null && node.profile.isHttp2Tls() ->
+                        CoreTrafficOptions(tcpUserTimeoutMs = options.tcpUserTimeoutMs)
+                    else -> CoreTrafficOptions()
+                }
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
                 put(outbound(
                     node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
@@ -277,6 +282,11 @@ internal object XrayConfig {
         val settings = json("serverName" to profile.serverName)
         val clampTls = forceTls12 && !retainInnerTls13
         val browserTls12 = clampTls && profile.isHttp2Tls()
+        if (browserTls12) {
+            val xhttp = stream.getJSONObject("xhttpSettings")
+            val xmux = xhttp.optJSONObject("xmux") ?: JSONObject().also { xhttp.put("xmux", it) }
+            xmux.put("hKeepAlivePeriod", -1)
+        }
         val fingerprint = if (clampTls && profile.security == "tls") {
             if (browserTls12) "yandex" else "unsafe"
         } else {
@@ -315,8 +325,10 @@ internal object XrayConfig {
         }
         // Kernel aborts an outer TCP socket whose transmitted data stays
         // unacknowledged for this long. Milliseconds, physical sockets only.
-        if (options.tcpUserTimeoutMs > 0 && dialer == null && profile.transport != VlessTransport.MKCP) {
-            sockopt.put("tcpUserTimeout", options.tcpUserTimeoutMs)
+        if (dialer == null && profile.transport != VlessTransport.MKCP) {
+            val tcpUserTimeout = options.tcpUserTimeoutMs.takeIf { it > 0 }
+                ?: if (browserTls12) 8_000 else 0
+            if (tcpUserTimeout > 0) sockopt.put("tcpUserTimeout", tcpUserTimeout)
         }
         // Apply only on the physical RAW socket and never combine with fragmentation.
         // Vision cannot use TFO: the measured counter TCPFastOpenActive stays 0 while

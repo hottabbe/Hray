@@ -62,6 +62,23 @@ class XrayConfigInstrumentedTest {
         assertEquals("1.2", http2Tls.getString("minVersion"))
         assertEquals("1.2", http2Tls.getString("maxVersion"))
         assertEquals("[\"h2\"]", http2Tls.getJSONArray("alpn").toString())
+        assertEquals(8_000, http2Stream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertFalse(http2Edge.getJSONObject("sockopt").has("tcpUserTimeout"))
+
+        val withoutVision = SubscriptionParser.parse(
+            http2Relay.replace(""","flow":"xtls-rprx-vision"""", ""),
+        ).single()
+        val noVisionOutbounds = JSONObject(XrayConfig.create(
+            withoutVision,
+            CoreTrafficOptions(forceTls12 = true, tcpUserTimeoutMs = 12_000),
+        )).getJSONArray("outbounds")
+        val noVisionEdge = noVisionOutbounds.getJSONObject(0)
+        val noVisionUser = noVisionEdge.getJSONObject("settings").getJSONArray("vnext")
+            .getJSONObject(0).getJSONArray("users").getJSONObject(0)
+        assertEquals("", noVisionUser.optString("flow"))
+        assertEquals(edge.toString(), noVisionEdge.getJSONObject("streamSettings").toString())
+        assertEquals(12_000, noVisionOutbounds.getJSONObject(1).getJSONObject("streamSettings")
+            .getJSONObject("sockopt").getInt("tcpUserTimeout"))
 
         val withoutTls = body.replace(
             """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
@@ -71,6 +88,28 @@ class XrayConfigInstrumentedTest {
         assertThrows(Tls12IncompatibleProfile::class.java) {
             XrayConfig.create(insecureRelay, CoreTrafficOptions(forceTls12 = true))
         }
+    }
+
+    @Test
+    fun constrainsStandaloneXhttpWithoutAddingAClientSideCascade() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.XHTTP,
+            xhttpSettings = XhttpSettings(mode = "stream-up"),
+        )
+        val proxy = JSONObject(XrayConfig.create(endpoint, CoreTrafficOptions(forceTls12 = true))).proxy()
+        val stream = proxy.getJSONObject("streamSettings")
+        val tls = stream.getJSONObject("tlsSettings")
+        assertFalse(stream.optJSONObject("sockopt")?.has("dialerProxy") == true)
+        assertEquals("xhttp", stream.getString("network"))
+        assertEquals("yandex", tls.getString("fingerprint"))
+        assertEquals("1.2", tls.getString("minVersion"))
+        assertEquals("1.2", tls.getString("maxVersion"))
+        assertEquals("h2", tls.getJSONArray("alpn").getString(0))
+        assertEquals(8_000, stream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertEquals(-1, stream.getJSONObject("xhttpSettings").getJSONObject("xmux").getInt("hKeepAlivePeriod"))
+        val ordinaryStream = JSONObject(XrayConfig.create(endpoint)).proxy().getJSONObject("streamSettings")
+        assertFalse(ordinaryStream.optJSONObject("sockopt")?.has("tcpUserTimeout") == true)
+        assertFalse(ordinaryStream.getJSONObject("xhttpSettings").has("xmux"))
     }
 
     @Test

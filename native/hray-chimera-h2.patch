@@ -1,0 +1,303 @@
+--- a/http2/chimera/flow.go
++++ b/http2/chimera/flow.go
+@@ -17,8 +17,9 @@
+ // It tracks both the latest window sent to the peer (used for enforcement)
+ // and the accumulated unsent window.
+ type inflow struct {
+-	avail  int32
+-	unsent int32
++	avail      int32
++	unsent     int32
++	minRefresh int32
+ }
+ 
+ // init sets the initial window.
+@@ -45,7 +46,11 @@
+ 		panic("flow control update exceeds maximum window size")
+ 	}
+ 	f.unsent = int32(unsent)
+-	if f.unsent < inflowMinRefresh && f.unsent < f.avail {
++	minRefresh := f.minRefresh
++	if minRefresh == 0 {
++		minRefresh = inflowMinRefresh
++	}
++	if f.unsent < minRefresh && f.unsent < f.avail {
+ 		// If there aren't at least inflowMinRefresh bytes of window to send,
+ 		// and this update won't at least double the window, buffer the update for later.
+ 		return 0
+--- a/http2/chimera/transport.go
++++ b/http2/chimera/transport.go
+@@ -2,7 +2,6 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-
+ // Transport code.
+ 
+ package http2
+@@ -201,11 +200,11 @@
+ 	idleTimeout time.Duration // or 0 for never
+ 	idleTimer   *time.Timer
+ 
+-	mu               sync.Mutex // guards following
+-	cond             *sync.Cond // hold mu; broadcast on flow/closed changes
++	mu               sync.Mutex  // guards following
++	cond             *sync.Cond  // hold mu; broadcast on flow/closed changes
+ 	flow             connOutflow // our conn-level flow control quota (cs.outflow is per stream)
+-	inflow           inflow     // peer's conn-level flow control
+-	doNotReuse       bool       // whether conn is marked to not be reused for any future requests
++	inflow           inflow      // peer's conn-level flow control
++	doNotReuse       bool        // whether conn is marked to not be reused for any future requests
+ 	closing          bool
+ 	closed           bool
+ 	closedOnIdle     bool                     // true if conn was closed for idleness
+@@ -465,6 +464,9 @@
+ 
+ func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook func()) (*ClientConn, error) {
+ 	conf := configFromTransport(t)
++	conf.MaxUploadBufferPerStream = 6 << 20
++	conf.MaxUploadBufferPerConnection = (15 << 20) - initialWindowSize
++	conf.MaxDecoderHeaderTableSize = 65536
+ 	cc := &ClientConn{
+ 		t:                           t,
+ 		tconn:                       c,
+@@ -506,13 +508,13 @@
+ 	})
+ 	cc.br = bufio.NewReader(c)
+ 	cc.fr = NewFramer(cc.bw, cc.br)
+-	cc.fr.SetMaxReadFrameSize(conf.MaxReadFrameSize)
++	cc.fr.SetMaxReadFrameSize(16384)
+ 	if t.CountError != nil {
+ 		cc.fr.countError = t.CountError
+ 	}
+ 	maxHeaderTableSize := conf.MaxDecoderHeaderTableSize
+ 	cc.fr.ReadMetaHeaders = hpack.NewDecoder(maxHeaderTableSize, nil)
+-	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
++	cc.fr.MaxHeaderListSize = 262144
+ 
+ 	cc.henc = hpack.NewEncoder(&cc.hbuf)
+ 	cc.henc.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
+@@ -524,21 +526,17 @@
+ 	}
+ 
+ 	initialSettings := []Setting{
++		{ID: SettingHeaderTableSize, Val: maxHeaderTableSize},
+ 		{ID: SettingEnablePush, Val: 0},
+ 		{ID: SettingInitialWindowSize, Val: uint32(cc.initialStreamRecvWindowSize)},
+-	}
+-	initialSettings = append(initialSettings, Setting{ID: SettingMaxFrameSize, Val: conf.MaxReadFrameSize})
+-	if max := t.maxHeaderListSize(); max != 0 {
+-		initialSettings = append(initialSettings, Setting{ID: SettingMaxHeaderListSize, Val: max})
+-	}
+-	if maxHeaderTableSize != initialHeaderTableSize {
+-		initialSettings = append(initialSettings, Setting{ID: SettingHeaderTableSize, Val: maxHeaderTableSize})
++		{ID: SettingMaxHeaderListSize, Val: 262144},
+ 	}
+ 
+ 	cc.bw.Write(clientPreface)
+ 	cc.fr.WriteSettings(initialSettings...)
+ 	cc.fr.WriteWindowUpdate(0, uint32(conf.MaxUploadBufferPerConnection))
+ 	cc.inflow.init(conf.MaxUploadBufferPerConnection + initialWindowSize)
++	cc.inflow.minRefresh = 2 << 20
+ 	cc.bw.Flush()
+ 	if cc.werr != nil {
+ 		cc.Close()
+@@ -1265,12 +1263,31 @@
+ 	// sent by writeRequestBody below, along with any Trailers,
+ 	// again in form HEADERS{1}, CONTINUATION{0,})
+ 	cc.hbuf.Reset()
++	pseudo := make(map[string]string, 5)
++	writePseudo := func() {
++		for _, name := range []string{":method", ":authority", ":scheme", ":path", ":protocol"} {
++			if value, ok := pseudo[name]; ok {
++				cc.writeHeader(name, value)
++			}
++		}
++		clear(pseudo)
++	}
+ 	res, err := encodeRequestHeaders(req, cs.requestedGzip, cc.peerMaxHeaderListSize, func(name, value string) {
++		if len(name) != 0 && name[0] == ':' {
++			pseudo[name] = value
++			return
++		}
++		if len(pseudo) != 0 {
++			writePseudo()
++		}
+ 		cc.writeHeader(name, value)
+ 	})
+ 	if err != nil {
+ 		return fmt.Errorf("http2: %w", err)
+ 	}
++	if len(pseudo) != 0 {
++		writePseudo()
++	}
+ 	hdrs := cc.hbuf.Bytes()
+ 
+ 	// Write the request.
+@@ -1531,8 +1548,11 @@
+ 	maxFrameSize := int(cc.maxFrameSize)
+ 	cc.mu.Unlock()
+ 
++	// Leave room for the DATA header in a single TLS plaintext record.
++	maxDataSize := min(maxFrameSize, (16<<10)-9)
++
+ 	// Scratch buffer for reading into & writing from.
+-	scratchLen := cs.frameScratchBufferLen(maxFrameSize)
++	scratchLen := cs.frameScratchBufferLen(maxDataSize)
+ 	var buf []byte
+ 	index := bufPoolIndex(scratchLen)
+ 	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
+@@ -1584,7 +1604,7 @@
+ 		remain := buf[:n]
+ 		for len(remain) > 0 && err == nil {
+ 			var allowed int32
+-			allowed, err = cs.awaitFlowControl(len(remain))
++			allowed, err = cs.awaitFlowControl(min(len(remain), maxDataSize))
+ 			if err != nil {
+ 				return err
+ 			}
+@@ -1743,6 +1763,7 @@
+ func (cc *ClientConn) addStreamLocked(cs *clientStream) {
+ 	cs.flow.conn = &cc.flow
+ 	cs.inflow.init(cc.initialStreamRecvWindowSize)
++	cs.inflow.minRefresh = 2 << 20
+ 	cs.ID = cc.nextStreamID
+ 	cc.nextStreamID += 2
+ 	cc.streams[cs.ID] = cs
+--- a/http2/chimera/hray_test.go
++++ b/http2/chimera/hray_test.go
+@@ -0,0 +1,134 @@
++package http2
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"slices"
++	"testing"
++	"time"
++
++	standardh2 "golang.org/x/net/http2"
++)
++
++func TestHrayChimeraH2LargeDownload(t *testing.T) {
++	block := []byte("Chimera test data\n")
++	payload := bytes.Repeat(block, (50<<20)/len(block)+1)[:50<<20]
++	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		n := len(payload)
++		if r.URL.Path == "/10" {
++			n = 10 << 20
++		}
++		_, _ = w.Write(payload[:n])
++	}))
++	server.EnableHTTP2 = true
++	server.StartTLS()
++	defer server.Close()
++	config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
++	transport := &Transport{TLSClientConfig: config}
++	defer transport.CloseIdleConnections()
++	for _, trial := range []struct {
++		path string
++		mib  int
++	}{{"/10", 10}, {"/50", 50}} {
++		t.Run(trial.path[1:]+"MiB", func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
++			defer cancel()
++			req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL+trial.path, nil)
++			if err != nil {
++				t.Fatal(err)
++			}
++			resp, err := transport.RoundTrip(req)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer resp.Body.Close()
++			hash := sha256.New()
++			length, err := io.Copy(hash, resp.Body)
++			n := trial.mib << 20
++			expected := sha256.Sum256(payload[:n])
++			if err != nil || resp.StatusCode != http.StatusOK || length != int64(n) ||
++				!bytes.Equal(hash.Sum(nil), expected[:]) {
++				t.Fatalf("status=%d bytes=%d expected=%d error=%v", resp.StatusCode, length, n, err)
++			}
++		})
++	}
++}
++
++func TestHrayInitialSettings(t *testing.T) {
++	actual, increment := initialFrames(t, func(c net.Conn) error {
++		_, err := (&Transport{}).NewClientConn(c)
++		return err
++	})
++	expected := []Setting{
++		{SettingHeaderTableSize, 65536},
++		{SettingEnablePush, 0},
++		{SettingInitialWindowSize, 6291456},
++		{SettingMaxHeaderListSize, 262144},
++	}
++	if !slices.Equal(actual, expected) || increment != 15663105 {
++		t.Fatalf("Chimera initial frames = %v, %d; want %v, 15663105", actual, increment, expected)
++	}
++}
++
++func TestHrayChimeraH2Isolation(t *testing.T) {
++	actual, increment := initialFrames(t, func(c net.Conn) error {
++		_, err := (&standardh2.Transport{}).NewClientConn(c)
++		return err
++	})
++	if slices.Contains(actual, Setting{SettingInitialWindowSize, 6291456}) || increment == 15663105 {
++		t.Fatalf("ordinary H2 unexpectedly used the Chimera windows: %v, %d", actual, increment)
++	}
++
++	var stock, custom inflow
++	stock.init(6 << 20)
++	custom.init(6 << 20)
++	custom.minRefresh = 2 << 20
++	if stock.add(4096) != 4096 || custom.add(4096) != 0 || custom.add((2<<20)-4096) != 2<<20 {
++		t.Fatal("custom credit threshold leaked into the default window or failed to refresh")
++	}
++}
++
++func initialFrames(t *testing.T, connect func(net.Conn) error) ([]Setting, uint32) {
++	t.Helper()
++	client, peer := net.Pipe()
++	defer client.Close()
++	defer peer.Close()
++	peer.SetDeadline(time.Now().Add(3 * time.Second))
++	errs := make(chan error, 1)
++	go func() { errs <- connect(client) }()
++	preface := make([]byte, len(clientPreface))
++	if _, err := io.ReadFull(peer, preface); err != nil || !slices.Equal(preface, clientPreface) {
++		t.Fatalf("preface = %q, err = %v", preface, err)
++	}
++	fr := NewFramer(nil, peer)
++	frame, err := fr.ReadFrame()
++	if err != nil {
++		t.Fatal(err)
++	}
++	settings, ok := frame.(*SettingsFrame)
++	if !ok {
++		t.Fatalf("first frame = %T", frame)
++	}
++	var actual []Setting
++	settings.ForeachSetting(func(s Setting) error {
++		actual = append(actual, s)
++		return nil
++	})
++	frame, err = fr.ReadFrame()
++	if err != nil {
++		t.Fatal(err)
++	}
++	update, ok := frame.(*WindowUpdateFrame)
++	if !ok || update.StreamID != 0 {
++		t.Fatalf("initial connection credit = %v", frame)
++	}
++	if err := <-errs; err != nil {
++		t.Fatal(err)
++	}
++	return actual, update.Increment
++}

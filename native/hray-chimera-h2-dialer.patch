@@ -1,0 +1,36 @@
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -33,6 +33,7 @@
+ 	"github.com/xtls/xray-core/transport/internet/tls"
+ 	"github.com/xtls/xray-core/transport/pipe"
+ 	"golang.org/x/net/http2"
++	chimerah2 "golang.org/x/net/http2/chimera"
+ )
+ 
+ type dialerConf struct {
+@@ -291,12 +292,19 @@
+ 		if keepAlivePeriod < 0 {
+ 			keepAlivePeriod = 0
+ 		}
+-		transport = &http2.Transport{
+-			DialTLSContext: func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
+-				return dialContext(ctxInner)
+-			},
+-			IdleConnTimeout: net.ConnIdleTimeout,
+-			ReadIdleTimeout: keepAlivePeriod,
++		dialH2 := func(ctxInner context.Context, network string, addr string, cfg *gotls.Config) (net.Conn, error) {
++			return dialContext(ctxInner)
++		}
++		if isHrayBrowserTLS12(tlsConfig) {
++			transport = &chimerah2.Transport{
++				DialTLSContext: dialH2, IdleConnTimeout: net.ConnIdleTimeout,
++				ReadIdleTimeout: keepAlivePeriod,
++			}
++		} else {
++			transport = &http2.Transport{
++				DialTLSContext: dialH2, IdleConnTimeout: net.ConnIdleTimeout,
++				ReadIdleTimeout: keepAlivePeriod,
++			}
+ 		}
+ 	} else {
+ 		httpDialContext := func(ctxInner context.Context, network string, addr string) (net.Conn, error) {

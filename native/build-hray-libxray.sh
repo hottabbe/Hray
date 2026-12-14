@@ -26,6 +26,24 @@ patch --batch -d "$work/core" -p1 < "$root/hray-core.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-tls12.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-yandex-fingerprint.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-tls12-http2.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-chimera-validation.patch"
+xnet_version=v0.62.0
+[[ "$(go list -m -f '{{.Version}}' golang.org/x/net)" = "$xnet_version" ]]
+cp -a "$(go env GOMODCACHE)/golang.org/x/net@$xnet_version/." "$work/xnet/"
+chmod -R u+w "$work/xnet"
+# Keep Go 1.27's normal HTTP/2 wrappers intact. Compile the isolated legacy
+# implementation under a separate import path, used only by strict Chimera.
+mkdir "$work/xnet/http2/chimera"
+for file in "$work/xnet/http2/"*.go; do
+  case "${file##*/}" in
+    *_test.go|transport_wrap.go|server_wrap.go) continue ;;
+  esac
+  sed '/^\/\/go:build !(go1.27 && !http2legacy)$/d' "$file" > "$work/xnet/http2/chimera/${file##*/}"
+done
+patch --batch -d "$work/xnet" -p1 < "$root/hray-chimera-h2.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-chimera-h2-dialer.patch"
+patch --batch -d "$work/core" -p1 < "$root/hray-chimera-upload.patch"
+go mod edit -replace="golang.org/x/net=$work/xnet"
 go mod edit -replace="github.com/xtls/xray-core=$work/core"
 go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 gomobile bind -target android/arm64,android/amd64,android/arm,android/386 -androidapi 21 -trimpath \

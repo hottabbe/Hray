@@ -1,0 +1,54 @@
+events {}
+
+http {
+    server_tokens off;
+
+    map $http_authorization $relay_authorized {
+        default 0;
+        "Bearer ${CHIMERA_HTTP_TOKEN}" 1;
+    }
+
+    server {
+        listen ${CHIMERA_LISTEN} ssl;
+        server_name ${CHIMERA_HOST};
+        http2 on;
+        ssl_certificate ${CHIMERA_CERT};
+        ssl_certificate_key ${CHIMERA_KEY};
+        ssl_protocols TLSv1.2;
+        ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305;
+        ssl_buffer_size 16k;
+        http2_chunk_size 16375;
+        http2_body_preread_size 256k;
+
+        root ${CHIMERA_WEB_ROOT};
+        error_page 404 = @not_found;
+
+        location / {
+            try_files $uri $uri/ =404;
+        }
+
+        location = /api/stream {
+            return 404;
+        }
+
+        location = /api/stream/ {
+            if ($request_method != POST) { return 404; }
+            if ($relay_authorized = 0) { return 404; }
+            client_max_body_size 0;
+            client_body_buffer_size 256k;
+            proxy_http_version 2;
+            proxy_set_header Host $http_host;
+            proxy_set_header Authorization "";
+            proxy_buffer_size 32k;
+            proxy_buffers 4 32k;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
+        }
+
+        location @not_found {
+            default_type text/plain;
+            return 404 "Not found\n";
+        }
+    }
+}

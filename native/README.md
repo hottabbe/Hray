@@ -8,7 +8,17 @@ The optional `hray.uplink.kibps` setting paces TCP payload read from the TUN bef
 
 The build also applies [the strict TLS 1.2 patch](hray-tls12.patch). When a TLS config explicitly sets both `minVersion` and `maxVersion` to `1.2`, it uses Go TLS rather than a uTLS browser preset, which would otherwise supply its own advertised versions. Certificate validation stays enabled according to the original config. The patch also rejects ECH and XHTTP with HTTP/3 in this mode. It leaves normal negotiation unchanged. To exercise the version bounds against local servers in the patched core, run `go test ./infra/conf -run '^TestHrayTLS12'`.
 
-[The XHTTP/2 patch](hray-tls12-http2.patch) makes an exception for strict XHTTP with `yandex` and HTTP/2: it retains that uTLS ClientHello and requires the actual connection to negotiate TLS 1.2 and `h2` before sending HTTP. Certificate verification remains in place. Separate download settings and the external browser dialer are rejected for that path.
+[The XHTTP/2 patch](hray-tls12-http2.patch) makes an exception for strict XHTTP with `yandex` and HTTP/2: it retains that uTLS ClientHello and requires the actual connection to negotiate TLS 1.2 and `h2` before sending HTTP. Certificate verification remains in place. Separate download settings and the external browser dialer are rejected for that path. The client does not follow HTTP redirects in this mode.
+
+[The Chimera validation patch](hray-chimera-validation.patch) binds the HTTP authority to the TLS verification hostname and requires standard certificate verification for this path. Its loopback tests cover a valid TLS 1.2/H2 connection and reject TLS 1.3, HTTP/1.1, and hostname or authority mismatches before HTTP reaches the relay.
+
+The [isolated HTTP/2 patch](hray-chimera-h2.patch) is based on `golang.org/x/net v0.62.0` (`h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=`). The build copies the pre-wrapper HTTP/2 implementation into a separate package so that the ordinary Go 1.27 HTTP/2 wrapper remains intact. The [dialer patch](hray-chimera-h2-dialer.patch) selects the separate package only for strict Chimera. Its settings, initial connection credit, pseudo-header order and flow-control threshold are scoped to that package. Run `go test golang.org/x/net/http2/chimera -run '^TestHray'` from the generated build workspace to check the initial frames.
+
+The isolated package caps outgoing HTTP/2 DATA at 16,375 bytes, reserving 9 bytes for the frame header in a 16 KiB TLS plaintext record. [The upload patch](hray-chimera-upload.patch) coalesces streaming request bodies only for strict Chimera. Initial writes smaller than 4 KiB pass through; after the first large write a partially filled batch waits at most 1 ms. Ordinary XHTTP still uses its existing pipe.
+
+For the relay experiment, apply [the separate server patch](hray-chimera-server-lab.patch) directly to the pinned upstream Xray-core module and build `./main`. The other Hray patches and the private `x/net` package are not required for this server build. Set `HRAY_LAB_COALESCE=1` on the relay process to enable its 16,375-byte/1 ms response buffer. See the [Linux build commands and Nginx setup](../docs/CHIMERA_SERVER_SETUP.md).
+
+On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the outer Chimera socket, using Xray's existing socket option, and sets `hKeepAlivePeriod=-1` only for strict Chimera. The Android configuration and its instrumentation tests are the source of these defaults.
 
 [The Yandex fingerprint patch](hray-yandex-fingerprint.patch) pins `fp=yandex` to uTLS `HelloChrome_155`. All 20 initial TCP ClientHellos from Yandex Browser Android 26.12.1.118, installed from Google Play and captured at a local endpoint, matched the normalized preset. The comparison covered ordered ciphers and signature algorithms, key-share groups and lengths, ALPN, ALPS, Trust Anchor IDs and GREASE ECH. The browser randomized extension order in every sample. The older `HelloChrome_133` preset did not match. This covers the measured initial TCP handshake; it does not describe QUIC or session resumption.
 
@@ -22,7 +32,10 @@ The build also applies [the strict TLS 1.2 patch](hray-tls12.patch). When a TLS 
 | Hray patched `libXray.aar` with warm pool, accurate flow tx (0.8.6-test, NDK 29.0.14206865) | `bb22b70a01c6bcf3a21caacebf11b401b66c8a6f32c834ad145fb71e77365c61` |
 | Hray patched `libXray.aar` with warm refill, ICMP UDP/443, fast dial budget (0.8.7-test, NDK 29.0.14206865) | `ec07f377ee72aad0fefb7e930521d7f38d9bc55e14dc1cf875a9f4c7cca4d2f0` |
 | Hray patched `libXray.aar` with uplink pacing, warm-pool recovery and RAW handshake deadline (NDK 29.0.14206865) | `a23c2a75213d0c700992a60fa468ef266dbca8293a4bb783af9834264e48d0b2` |
-| Hray patched `libXray.aar` with strict TLS 1.2, XHTTP/2 and Yandex fingerprint (NDK 29.0.14206865) | `441d5fa4b341a46c545d86780169406666ea2df5758165501f9675acfc214608` |
+| Hray patched `libXray.aar` with strict TLS 1.2, XHTTP/2 and Yandex fingerprint (NDK 29.0.14206865) | `e3a23c2a605a995b4f0dc3eab598cb1371f758981def72b4677ce1becc0aa0cd` |
+| Hray patched `libXray.aar` with Chimera TLS and authority validation (NDK 29.0.14206865) | `c9ee94f010c10ea586cac76608dfee6454b9239e645f5dc5a70919d065610f36` |
+| Hray patched `libXray.aar` with isolated Chimera HTTP/2 (NDK 29.0.14206865) | `99569e2b0ee48b60f9321087fd28f44ff97d549058b8fd6b438255b1b89b11f5` |
+| Hray patched `libXray.aar` with Chimera upload batching (NDK 29.0.14206865) | `61c8d36362e086b361a4b6bf583f2be523316a8d98e2345a7d800cc6bd7b5a4e` |
 
 Restore the **unmodified** baseline with `bash native/fetch-libxray.sh`. A byte-for-byte reproducible build is not claimed. See the [upstream recipe](https://github.com/XTLS/libXray/blob/v26.11.9/README.md#build). libXray is MIT; Xray-core is MPL-2.0. See the corresponding licenses in this directory and the [exact Xray-core source](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0).
 

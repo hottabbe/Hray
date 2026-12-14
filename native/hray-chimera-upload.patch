@@ -1,0 +1,162 @@
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -461,7 +461,13 @@
+ 	}
+ 	var closed atomic.Int32
+ 
+-	reader, writer := io.Pipe()
++	var reader io.ReadCloser
++	var writer io.WriteCloser
++	if (mode == "stream-one" || mode == "stream-up") && isHrayBrowserTLS12(tlsConfig) {
++		reader, writer = newChimeraUploadPipe()
++	} else {
++		reader, writer = io.Pipe()
++	}
+ 	conn := splitConn{
+ 		writer: writer,
+ 		onClose: func() {
+--- /dev/null
++++ b/transport/internet/splithttp/chimera_upload.go
+@@ -0,0 +1,48 @@
++package splithttp
++
++import (
++	"errors"
++	"io"
++	"net"
++	"os"
++	"time"
++)
++
++type chimeraUploadReader struct {
++	net.Conn
++	bulk bool
++}
++
++func newChimeraUploadPipe() (io.ReadCloser, io.WriteCloser) {
++	reader, writer := net.Pipe()
++	return &chimeraUploadReader{Conn: reader}, writer
++}
++
++func (r *chimeraUploadReader) Read(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	if err := r.SetReadDeadline(time.Time{}); err != nil {
++		// net.Pipe rejects deadline changes once either end closes.
++		return r.Conn.Read(p)
++	}
++	n, err := r.Conn.Read(p)
++	if err != nil || n == len(p) {
++		return n, err
++	}
++	// Pass startup and interactive writes through until the first large write.
++	// Keep batching thereafter: a read may start with the tail of a prior write.
++	r.bulk = r.bulk || n >= 4096
++	if !r.bulk {
++		return n, nil
++	}
++	// Wait for more bytes only after the first write, and bound the whole batch.
++	if err := r.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
++		return n, nil
++	}
++	m, err := io.ReadFull(r.Conn, p[n:])
++	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
++		err = nil
++	}
++	return n + m, err
++}
+--- /dev/null
++++ b/transport/internet/splithttp/chimera_upload_test.go
+@@ -0,0 +1,91 @@
++package splithttp
++
++import (
++	"bytes"
++	"errors"
++	"io"
++	"testing"
++	"time"
++)
++
++func TestHrayChimeraUploadPipe(t *testing.T) {
++	const frame = (16 << 10) - 9
++	rd, wr := newChimeraUploadPipe()
++	defer rd.Close()
++	defer wr.Close()
++
++	first := bytes.Repeat([]byte{1}, 8192)
++	second := bytes.Repeat([]byte{2}, 8192)
++	tail := make([]byte, 512)
++	want := bytes.Join([][]byte{first, second, tail}, nil)
++	written := make(chan error, 1)
++	go func() {
++		for _, chunk := range [][]byte{first, second, tail} {
++			if _, err := wr.Write(chunk); err != nil {
++				written <- err
++				return
++			}
++		}
++		written <- wr.Close()
++	}()
++	buf := make([]byte, frame)
++	var got []byte
++	// Either the tail fills the current batch or the deadline flushes it.
++	for {
++		n, err := rd.Read(buf)
++		got = append(got, buf[:n]...)
++		if err != nil {
++			if err != io.EOF {
++				t.Fatal(err)
++			}
++			break
++		}
++	}
++	if err := <-written; err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(got, want) {
++		t.Fatalf("got %d bytes, want %d ordered bytes", len(got), len(want))
++	}
++}
++
++func TestHrayChimeraUploadPipePauseAndCancel(t *testing.T) {
++	rd, wr := newChimeraUploadPipe()
++	defer rd.Close()
++	defer wr.Close()
++
++	chunk := bytes.Repeat([]byte{1}, 8192)
++	go func() { _, _ = wr.Write(chunk) }()
++	read := make(chan error, 1)
++	go func() {
++		p := make([]byte, 16375)
++		n, err := rd.Read(p)
++		if err == nil && !bytes.Equal(p[:n], chunk) {
++			err = errors.New("partial batch was not delivered intact")
++		}
++		read <- err
++	}()
++	select {
++	case err := <-read:
++		if err != nil {
++			t.Fatal(err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("short write did not flush during pause")
++	}
++
++	written := make(chan error, 1)
++	go func() {
++		_, err := wr.Write([]byte("pending"))
++		written <- err
++	}()
++	rd.Close()
++	select {
++	case err := <-written:
++		if !errors.Is(err, io.ErrClosedPipe) {
++			t.Fatalf("write after reader close: %v", err)
++		}
++	case <-time.After(time.Second):
++		t.Fatal("writer remained blocked after cancellation")
++	}
++}

@@ -1,0 +1,128 @@
+# Установка ретранслятора Chimera на Linux
+
+Chimera — экспериментальный транспорт Hray. Схемы ниже проверены на локальном стенде с Nginx 1.29.7. Физический ARM64, переключение Wi‑Fi/LTE и работа в сетях операторов РФ пока не проверялись.
+
+## 1. Выберите схему и подготовьте сервер
+
+| Схема | Соединения | Когда выбрать |
+|---|---|---|
+| **A1** | Hray → TLS 1.2/HTTP/2 → Nginx + Xray → REALITY/Vision → конечный узел | Рекомендуемый вариант: меньше исходящих байт на локальном стенде. Если сервер один, Xray может выходить в интернет напрямую. |
+| **A2** | Hray → TLS 1.2/HTTP/2 → Nginx + Xray → конечный узел. Внутренний REALITY без Vision начинается в Hray (`dialerProxy`). | Если ретранслятору не следует доверять содержимое внутреннего соединения. Ему по-прежнему видны адрес конечного узла, объём и время передачи. |
+
+Понадобятся Linux `amd64` или `arm64`, домен с DNS-записью `A` на адрес сервера и Nginx **1.29.7 или совместимый**, собранный с HTTP/2, SSL и поддержкой `proxy_http_version 2` для upstream. Откройте TCP/443; локальный порт Xray не публикуйте. Установите `curl` с HTTP/2, `openssl`, `jq`, `envsubst` (пакет `gettext-base` на Debian/Ubuntu), `git` и Go 1.27.3. Создайте HTTPS-сертификат для домена, например `certbot certonly --standalone --key-type ecdsa -d relay.example.net` при доступном TCP/80. Для Nginx нужны полный PEM chain и закрытый ключ. Не запускайте standalone Certbot на уже занятом порту.
+
+## 2. Соберите серверный Xray
+
+Выполните из корня репозитория Hray на соответствующей платформе (`GOARCH=arm64` для ARM64, `GOARCH=amd64` для x86‑64):
+
+```sh
+repo="$(pwd)"
+version=v1.260327.1-0.20261109052709-676eaf66f8f0
+src="$(go mod download -json "github.com/xtls/xray-core@$version" | jq -er .Dir)"
+work="$(mktemp -d)"
+cp -a "$src/." "$work/"
+chmod -R u+w "$work"
+git -C "$work" apply --check "$repo/native/hray-chimera-server-lab.patch"
+git -C "$work" apply "$repo/native/hray-chimera-server-lab.patch"
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go -C "$work" build -trimpath -o "$repo/xray-chimera" ./main
+sudo install -m 0755 "$repo/xray-chimera" /usr/local/bin/xray-chimera
+```
+
+Для однослойного A1 с прямым выходом или роли ретранслятора A2 этой же сборки достаточно. Серверный патч не зависит от приватного HTTP/2-клиента Android. Включение `HRAY_LAB_COALESCE=1` активирует буфер 16 375 Б / 1 мс. Xray без патча может обслуживать тот же XHTTP; ориентир без буфера — около 265–267 записей вниз на 2 МиБ в отдельной серии с TLS непосредственно в Xray. Это не парное сравнение под Nginx.
+
+## 3. Сгенерируйте полные конфиги
+
+Ниже используются файлы из [`docs/chimera-relay/`](chimera-relay/): [полный Nginx](chimera-relay/nginx.conf.template), [Xray A1](chimera-relay/relay-a1.json.template) и [Xray A2](chimera-relay/relay-a2.json.template). Подставьте реальный домен и параметры конечного узла. Генерируйте токен и UUID один раз; сохраняйте их при обновлении сервера.
+
+```sh
+cd "$repo/docs/chimera-relay"
+umask 077
+export CHIMERA_HOST=relay.example.net CHIMERA_LISTEN=0.0.0.0:443
+export CHIMERA_CERT="/etc/letsencrypt/live/$CHIMERA_HOST/fullchain.pem"
+export CHIMERA_KEY="/etc/letsencrypt/live/$CHIMERA_HOST/privkey.pem"
+export CHIMERA_WEB_ROOT=/var/www/chimera CHIMERA_BACKEND_PORT=10080
+export CHIMERA_HTTP_TOKEN="$(openssl rand -hex 32)"
+export CHIMERA_RELAY_UUID="$(/usr/local/bin/xray-chimera uuid)"
+export CHIMERA_EDGE_IP=203.0.113.1 CHIMERA_EDGE_PORT=443
+export CHIMERA_EDGE_UUID='00000000-0000-4000-8000-000000000001'
+export CHIMERA_EDGE_NAME=cover.example.net
+export CHIMERA_EDGE_PUBLIC_KEY='REPLACE_WITH_REALITY_PUBLIC_KEY'
+export CHIMERA_EDGE_SHORT_ID='0123456789abcdef'
+
+config="$(mktemp -d)"
+vars='${CHIMERA_HOST} ${CHIMERA_LISTEN} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_WEB_ROOT} ${CHIMERA_BACKEND_PORT} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_RELAY_UUID} ${CHIMERA_EDGE_IP} ${CHIMERA_EDGE_PORT} ${CHIMERA_EDGE_UUID} ${CHIMERA_EDGE_NAME} ${CHIMERA_EDGE_PUBLIC_KEY} ${CHIMERA_EDGE_SHORT_ID}'
+envsubst "$vars" < nginx.conf.template > "$config/nginx.conf"
+envsubst "$vars" < relay-a1.json.template > "$config/relay.json" # для A2: relay-a2.json.template
+```
+
+Для одного сервера с прямым выходом после генерации A1 замените исходящий узел:
+
+```sh
+jq '.outbounds = [{"protocol":"freedom","settings":{}}]' \
+  "$config/relay.json" > "$config/direct.json"
+mv "$config/direct.json" "$config/relay.json"
+```
+
+Разместите `index.html` своего сайта в `$CHIMERA_WEB_ROOT`, доступный на чтение Nginx. Конфиг использует TLS 1.2 с ECDSA AES-128-GCM/ChaCha20, HTTP/2 upstream без буферизации и HTTP/2 DATA на 16 375 Б. TLS, DNS и HTTP authority используют одно имя. Nginx пропускает на loopback только `POST /api/stream/` с ожидаемым Bearer-токеном и удаляет заголовок `Authorization` перед передачей Xray. В A2 Xray ограничивает назначения заданными TCP IP и портом.
+
+Для отдельного тестового экземпляра проверьте и запустите процессы в разных терминалах (либо настройте их в существующем менеджере служб):
+
+```sh
+/usr/local/bin/xray-chimera run -test -config "$config/relay.json"
+sudo nginx -t -c "$config/nginx.conf"
+HRAY_LAB_COALESCE=1 /usr/local/bin/xray-chimera run -config "$config/relay.json"
+```
+
+```sh
+sudo nginx -c /absolute/path/to/generated/nginx.conf
+```
+
+Если на TCP/443 уже работает Nginx, добавьте `map` и блок `server` в его секцию `http` и используйте штатный reload вместо запуска второго процесса. Для длительного запуска Xray используйте отдельного непривилегированного пользователя и предоставьте ему доступ только к его конфигу. При обновлении сертификата перезагрузите Nginx.
+
+## 4. Импортируйте клиентский JSON в Hray
+
+Эти команды используют те же переменные, что и при генерации сервера. Полученные файлы содержат учётные данные.
+
+```sh
+jq -n --arg name "$CHIMERA_HOST" --arg id "$CHIMERA_RELAY_UUID" \
+  --arg token "$CHIMERA_HTTP_TOKEN" '
+  {outbounds:[{tag:"relay",protocol:"vless",
+    settings:{address:$name,port:443,id:$id,encryption:"none"},
+    streamSettings:{network:"xhttp",security:"tls",
+      tlsSettings:{serverName:$name,alpn:["h2"]},
+      xhttpSettings:{path:"/api/stream/",mode:"stream-one",
+        headers:{Authorization:("Bearer "+$token)},
+        xmux:{maxConcurrency:"8-16",hMaxRequestTimes:"100-300",hMaxReusableSecs:"300-600"}}}}]}' \
+  > "$config/hray-a1.json"
+jq --arg ip "$CHIMERA_EDGE_IP" --argjson port "$CHIMERA_EDGE_PORT" \
+  --arg id "$CHIMERA_EDGE_UUID" --arg name "$CHIMERA_EDGE_NAME" \
+  --arg key "$CHIMERA_EDGE_PUBLIC_KEY" --arg sid "$CHIMERA_EDGE_SHORT_ID" '
+  .outbounds |= ([{tag:"edge",protocol:"vless",
+    settings:{address:$ip,port:$port,id:$id,encryption:"none"},
+    streamSettings:{network:"tcp",security:"reality",
+      realitySettings:{serverName:$name,fingerprint:"chrome",password:$key,shortId:$sid},
+      sockopt:{dialerProxy:"relay"}}}] + .)' \
+  "$config/hray-a1.json" > "$config/hray-a2.json"
+```
+
+Импортируйте файл выбранной схемы. В Hray включите **Настройки → Настройки трафика → Продвинутые → Только TLS 1.2**, затем переподключитесь. Оставьте TCP-таймаут на `0` для автоматически выбранных 8 с на внешнем сокете Chimera. В A2 не добавляйте `flow` во внутренний узел.
+
+## 5. Проверьте установку
+
+```sh
+# Должны появиться TLSv1.2, ALPN protocol: h2 и успешная проверка сертификата.
+openssl s_client -connect "$CHIMERA_HOST:443" -servername "$CHIMERA_HOST" \
+  -verify_hostname "$CHIMERA_HOST" -verify_return_error -tls1_2 -alpn h2 </dev/null
+
+# Принудительное TLS 1.3 должно завершиться ошибкой рукопожатия.
+openssl s_client -connect "$CHIMERA_HOST:443" -servername "$CHIMERA_HOST" \
+  -tls1_3 -alpn h2 </dev/null
+
+curl --http2 --tlsv1.2 --tls-max 1.2 -fsS -o /dev/null \
+  -w '%{http_version} %{http_code}\n' "https://$CHIMERA_HOST/"
+python3 check-http.py "https://$CHIMERA_HOST"
+```
+
+Ожидается `2 200` для `/` и одинаковый `404` для неизвестного пути и `GET`/`POST` к `/api/stream` и `/api/stream/` без токена. Скрипт проверяет статус, тело и заголовки (учитывая секундную точность `Date`) и выводит медианы TTFB для сравнения. Если внешний токен верен, но внутренний UUID неверен, VLESS обнаружит это уже после начала двустороннего стрима: идентичный `404` для этого случая не гарантируется.
+
+С активным Hray скачайте через браузер файл 2 МиБ с независимого HTTPS-источника, хеш которого вы знаете. Сравните SHA‑256 сохранённого файла с исходным, например `adb shell sha256sum /sdcard/Download/bench-2m.bin`. Замеры локального стенда см. в [итогах Раунда 2](CHIMERA_LAB.md#итоги-раунда-2).
