@@ -1,0 +1,156 @@
+--- a/transport/internet/splithttp/hub.go
++++ b/transport/internet/splithttp/hub.go
+@@ -390,7 +390,12 @@
+ 			ResponseWriter: writer,
+ 		}
+ 		if os.Getenv("HRAY_LAB_COALESCE") == "1" {
+-			httpSC.batch = bufio.NewWriterSize(writer, (16<<10)-9)
++			switch profile := os.Getenv("HRAY_LAB_DOWNLINK"); profile {
++			case "s1", "s2":
++				httpSC.adaptive = newAdaptiveDownlink(profile)
++			default:
++				httpSC.batch = bufio.NewWriterSize(writer, (16<<10)-9)
++			}
+ 		}
+ 		localAddr := h.localAddr
+ 		if la, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+@@ -427,7 +432,9 @@
+ 	io.Reader // no need to Close request.Body
+ 	http.ResponseWriter
+ 	batch      *bufio.Writer
++	adaptive   *adaptiveDownlink
+ 	batchTimer *time.Timer
++	batchErr   error
+ }
+ 
+ func (c *httpServerConn) Write(b []byte) (int, error) {
+@@ -436,6 +443,9 @@
+ 	if c.Done() {
+ 		return 0, io.ErrClosedPipe
+ 	}
++	if c.adaptive != nil {
++		return c.writeAdaptiveDownlink(b)
++	}
+ 	if c.batch != nil {
+ 		n, err := c.batch.Write(b)
+ 		if err == nil && c.batchTimer == nil {
+@@ -466,6 +476,12 @@
+ 		}
+ 		_ = c.batch.Flush()
+ 	}
++	if !c.Done() && c.adaptive != nil {
++		if c.batchTimer != nil {
++			c.batchTimer.Stop()
++		}
++		_ = c.flushAdaptiveDownlink()
++	}
+ 	return c.Instance.Close()
+ }
+ 
+--- /dev/null
++++ b/transport/internet/splithttp/chimera_downlink_lab.go
+@@ -0,0 +1,104 @@
++package splithttp
++
++import (
++	"crypto/rand"
++	"io"
++	random "math/rand/v2"
++	"net/http"
++	"time"
++)
++
++const adaptiveFrameMax = (16 << 10) - 9
++
++type adaptiveDownlink struct {
++	profile string
++	rng     *random.Rand
++	data    []byte
++	target  int
++}
++
++func newAdaptiveDownlink(profile string) *adaptiveDownlink {
++	var seed [32]byte
++	rand.Read(seed[:])
++	return &adaptiveDownlink{
++		profile: profile,
++		rng:     random.New(random.NewChaCha8(seed)),
++		data:    make([]byte, 0, adaptiveFrameMax),
++	}
++}
++
++func (a *adaptiveDownlink) nextTarget() int {
++	bucket := a.rng.IntN(100)
++	if a.profile == "s1" {
++		switch {
++		case bucket < 50:
++			return 7800 + a.rng.IntN(601)
++		case bucket < 75:
++			return adaptiveFrameMax
++		case bucket < 85:
++			return 15500 + a.rng.IntN(adaptiveFrameMax-15500+1)
++		default:
++			return 3000 + a.rng.IntN(11001)
++		}
++	}
++	switch {
++	case bucket < 35:
++		return 6000 + a.rng.IntN(4401)
++	case bucket < 65:
++		return 12800 + a.rng.IntN(adaptiveFrameMax-12800+1)
++	default:
++		return 6000 + a.rng.IntN(adaptiveFrameMax-6000+1)
++	}
++}
++
++func (c *httpServerConn) flushAdaptiveDownlink() error {
++	a := c.adaptive
++	if c.batchErr != nil || len(a.data) == 0 {
++		return c.batchErr
++	}
++	n, err := c.ResponseWriter.Write(a.data)
++	if err == nil && n != len(a.data) {
++		err = io.ErrShortWrite
++	}
++	if err == nil {
++		err = http.NewResponseController(c.ResponseWriter).Flush()
++	}
++	c.batchErr = err
++	a.data = a.data[:0]
++	a.target = 0
++	return err
++}
++
++// Called with the connection mutex held.
++func (c *httpServerConn) writeAdaptiveDownlink(b []byte) (int, error) {
++	a := c.adaptive
++	if c.batchErr != nil {
++		return 0, c.batchErr
++	}
++	accepted := 0
++	for len(b) != 0 {
++		if a.target == 0 {
++			a.target = a.nextTarget()
++		}
++		n := min(len(b), a.target-len(a.data))
++		a.data = append(a.data, b[:n]...)
++		accepted += n
++		b = b[n:]
++		if len(a.data) == a.target {
++			if err := c.flushAdaptiveDownlink(); err != nil {
++				return accepted, err
++			}
++		}
++	}
++	if len(a.data) != 0 && c.batchTimer == nil {
++		c.batchTimer = time.AfterFunc(300*time.Microsecond, func() {
++			c.Lock()
++			defer c.Unlock()
++			c.batchTimer = nil
++			if !c.Done() {
++				_ = c.flushAdaptiveDownlink()
++			}
++		})
++	}
++	return accepted, nil
++}

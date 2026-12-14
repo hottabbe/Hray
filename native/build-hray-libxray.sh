@@ -2,10 +2,16 @@
 set -euo pipefail
 
 # Usage: bash native/build-hray-libxray.sh /absolute/path/to/output.aar
-# Requires Go 1.27.3, JDK 21, Android SDK and ANDROID_NDK_HOME.
+# Requires Go 1.27.3. Android also requires JDK 21, Android SDK and ANDROID_NDK_HOME.
+# For a Linux relay, set HRAY_BUILD_TARGET=linux-amd64 or linux-arm64.
 out="${1:?Provide the absolute output AAR path}"
 [[ "$out" = /* ]]
 [[ "$(go version)" = "go version go1.27.3 "* ]]
+target="${HRAY_BUILD_TARGET:-android}"
+case "$target" in
+  android|linux-amd64|linux-arm64) ;;
+  *) printf 'Unsupported HRAY_BUILD_TARGET: %s\n' "$target" >&2; exit 1 ;;
+esac
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 work="$(mktemp -d "${TMPDIR:-/tmp}/hray-libxray.XXXXXXXX")"
 export GOTMPDIR="$work/go-tmp"
@@ -43,6 +49,21 @@ done
 patch --batch -d "$work/xnet" -p1 < "$root/hray-chimera-h2.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-chimera-h2-dialer.patch"
 patch --batch -d "$work/core" -p1 < "$root/hray-chimera-upload.patch"
+if [[ "$target" = linux-* ]]; then
+  git -C "$work/core" apply "$root/hray-chimera-server-lab.patch"
+  if [[ "${HRAY_BUILD_LAB_DOWNLINK:-0}" == 1 ]]; then
+    patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-chimera-downlink-lab.patch"
+  fi
+  cd "$work/core"
+  go mod edit -replace="golang.org/x/net=$work/xnet"
+  source=./main
+  if [[ "${HRAY_BUILD_SAME_STACK:-0}" == 1 ]]; then
+    source="$root/../tools/tspu-bench/same-stack.go"
+  fi
+  CGO_ENABLED=0 GOOS=linux GOARCH="${target#linux-}" go build -trimpath -o "$out" "$source"
+  sha256sum "$out"
+  exit
+fi
 go mod edit -replace="golang.org/x/net=$work/xnet"
 go mod edit -replace="github.com/xtls/xray-core=$work/core"
 go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind

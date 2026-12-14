@@ -2,6 +2,8 @@
 
 Chimera — экспериментальный транспорт Hray. Схемы ниже проверены на локальном стенде с Nginx 1.29.7. Физический ARM64, переключение Wi‑Fi/LTE и работа в сетях операторов РФ пока не проверялись.
 
+Рабочий шаблон использует фиксированный серверный буфер и поддерживает сборку Nginx с пакетным возвратом HTTP/2-кредита. На стенде эта сборка снизила медиану потоковых `WINDOW_UPDATE` при отдаче 2 МиБ с 84 до 3 в Clean и со 141 до 3 в LTE (по три прогона); входящие TLS-записи — 16–17. [Полный отчёт Раунда 2.5](CHIMERA_TSPU_BENCH.md#раунд-25-диагностика-http2-flow-control). S1 и S2 в этом шаблоне не используются.
+
 ## 1. Выберите схему и подготовьте сервер
 
 | Схема | Соединения | Когда выбрать |
@@ -11,7 +13,28 @@ Chimera — экспериментальный транспорт Hray. Схем
 
 Понадобятся Linux `amd64` или `arm64`, домен с DNS-записью `A` на адрес сервера и Nginx **1.29.7 или совместимый**, собранный с HTTP/2, SSL и поддержкой `proxy_http_version 2` для upstream. Откройте TCP/443; локальный порт Xray не публикуйте. Установите `curl` с HTTP/2, `openssl`, `jq`, `envsubst` (пакет `gettext-base` на Debian/Ubuntu), `git` и Go 1.27.3. Создайте HTTPS-сертификат для домена, например `certbot certonly --standalone --key-type ecdsa -d relay.example.net` при доступном TCP/80. Для Nginx нужны полный PEM chain и закрытый ключ. Не запускайте standalone Certbot на уже занятом порту.
 
-## 2. Соберите серверный Xray
+## 2. Соберите Nginx и серверный Xray
+
+Для воспроизведения результата W3 используйте отдельный экземпляр Nginx: патч меняет возврат кредита для потоковой обработки HTTP/2-запросов во всём процессе. В штатном Nginx нет директивы, включающей этот порог. Непатченный Nginx совместим с шаблоном, но сокращение `WINDOW_UPDATE` для него не подтверждено.
+
+Шаблон задаёт `http2_body_preread_size` и `client_body_buffer_size` по 1 МиБ; учитывайте этот объём при выборе допустимого числа одновременных запросов.
+
+Из корня Hray, с установленными компилятором C, `make`, заголовками OpenSSL и PCRE2:
+
+```sh
+repo="$(pwd)"
+work="$(mktemp -d)"
+curl -fLS https://nginx.org/download/nginx-1.29.7.tar.gz -o "$work/nginx.tar.gz"
+tar -xf "$work/nginx.tar.gz" -C "$work"
+(
+  cd "$work/nginx-1.29.7"
+  patch --batch --fuzz=0 -p1 < "$repo/tools/tspu-bench/nginx-stream-credit-lab.patch"
+  ./configure --with-http_v2_module --with-http_ssl_module --without-http_gzip_module
+  make -j"$(getconf _NPROCESSORS_ONLN)"
+  sudo install -m 0755 objs/nginx /usr/local/bin/nginx-chimera
+)
+NGINX=/usr/local/bin/nginx-chimera # или путь к непатченному nginx
+```
 
 Выполните из корня репозитория Hray на соответствующей платформе (`GOARCH=arm64` для ARM64, `GOARCH=amd64` для x86‑64):
 
@@ -69,12 +92,12 @@ mv "$config/direct.json" "$config/relay.json"
 
 ```sh
 /usr/local/bin/xray-chimera run -test -config "$config/relay.json"
-sudo nginx -t -c "$config/nginx.conf"
+sudo "$NGINX" -t -c "$config/nginx.conf"
 HRAY_LAB_COALESCE=1 /usr/local/bin/xray-chimera run -config "$config/relay.json"
 ```
 
 ```sh
-sudo nginx -c /absolute/path/to/generated/nginx.conf
+sudo "$NGINX" -c /absolute/path/to/generated/nginx.conf
 ```
 
 Если на TCP/443 уже работает Nginx, добавьте `map` и блок `server` в его секцию `http` и используйте штатный reload вместо запуска второго процесса. Для длительного запуска Xray используйте отдельного непривилегированного пользователя и предоставьте ему доступ только к его конфигу. При обновлении сертификата перезагрузите Nginx.

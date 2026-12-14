@@ -18,7 +18,7 @@ http {
         ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-CHACHA20-POLY1305;
         ssl_buffer_size 16k;
         http2_chunk_size 16375;
-        http2_body_preread_size 256k;
+        http2_body_preread_size 1m;
 
         root ${CHIMERA_WEB_ROOT};
         error_page 404 = @not_found;
@@ -35,7 +35,7 @@ http {
             if ($request_method != POST) { return 404; }
             if ($relay_authorized = 0) { return 404; }
             client_max_body_size 0;
-            client_body_buffer_size 256k;
+            client_body_buffer_size 1m;
             proxy_http_version 2;
             proxy_set_header Host $http_host;
             proxy_set_header Authorization "";

@@ -1,0 +1,17 @@
+--- a/src/http/v2/ngx_http_v2.c
++++ b/src/http/v2/ngx_http_v2.c
+@@ -4444,6 +4444,14 @@
+         return NGX_AGAIN;
+     }
+ 
++    /* Coalesce credit replenishment while the peer can still send DATA. */
++    if (stream->recv_window != 0
++        && window - stream->recv_window
++           < (size_t) (buf->end - buf->start) / 2)
++    {
++        return NGX_AGAIN;
++    }
++
+     if (ngx_http_v2_send_window_update(h2c, stream->node->id,
+                                        window - stream->recv_window)
+         == NGX_ERROR)

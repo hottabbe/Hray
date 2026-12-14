@@ -5,4 +5,5 @@
 *.jar binary
 *.aar binary
 *.so binary
+*.patch whitespace=-blank-at-eol,-space-before-tab
 gradlew text eol=lf
