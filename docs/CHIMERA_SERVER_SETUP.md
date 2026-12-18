@@ -142,7 +142,7 @@ jq --arg ip "$CHIMERA_EDGE_IP" --argjson port "$CHIMERA_EDGE_PORT" \
 
 ### Отдельный транспорт `chimera` (новый)
 
-Начиная с `1.2.0-chimera.3` в ядре есть самостоятельный транспорт `network: "chimera"`; в `1.2.0-chimera.4` добавлен выбор REALITY-сервера для A2 из уже добавленных узлов через кнопку **REALITY-сервер для A2** в контекстном меню сервера. Он использует тот же Nginx-шаблон и путь `/api/stream/`, но не зависит от `xhttpSettings`: клиент отправляет один потоковый `POST` поверх строгого TLS 1.2 + HTTP/2, а токен передаётся в `chimeraSettings.token` (заголовок `Authorization: Bearer …` добавляет ядро). Для него используйте отдельные шаблоны:
+Начиная с `1.2.0-chimera.3` в ядре есть самостоятельный транспорт `network: "chimera"`; в `1.2.0-chimera.4` добавлен выбор REALITY-сервера для A2 из уже добавленных узлов через кнопку **REALITY-сервер для A2** в контекстном меню сервера. Он использует те же Nginx-шаблоны; шаблоны `relay-a*-chimera` по умолчанию используют путь `/api/stream/`, а в эталонной публичной конфигурации A2 вынесен на `/api/a2/stream/` (путь должен совпадать в `chimeraSettings.path`, backend и locations Nginx). Транспорт не зависит от `xhttpSettings`: клиент отправляет один потоковый `POST` поверх строгого TLS 1.2 + HTTP/2, а токен передаётся в `chimeraSettings.token` (заголовок `Authorization: Bearer …` добавляет ядро). Для него используйте отдельные шаблоны:
 
 ```sh
 cd /repo/docs/chimera-relay
@@ -168,7 +168,60 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
 
 `redirectUrl` — необязательный абсолютный `http://`/`https://` URL. Если он задан, вместо локальных файлов и `404` **все** запросы без валидного ключа (`/`, `robots.txt`, неизвестные пути, неверный `Host`, probe/breaker без токена, неверный метод) получают одинаковый `302` с `Location: redirectUrl` и телом Nginx `302 Found`; валидные туннель, probe и breaker продолжают работать. Адрес сайта-прикрытия задаётся только конфигом сервера и не захардкожен в протоколе; `https://max.ru/` в примере можно заменить на любой свой URL. Если `redirectUrl` пуст, работает локальный сайт: `webRoot` — каталог статического сайта, `indexFile` отдаётся на `/` и для каталогов, `notFoundFile` — с кодом 404 для неизвестных путей и отклонённых запросов к `/api/...`, `serverHeader` опционален. Безопасность путей проверяется: выход за `webRoot` и символические ссылки наружу отклоняются, кодированный обход каталогов возвращает `400`. За Nginx локальные поля не нужны — для редиректа используйте [`nginx-redirect.conf.template`](chimera-relay/nginx-redirect.conf.template) с переменной `CHIMERA_REDIRECT_URL`, иначе обычный `nginx.conf.template`. Активное зондирование и проверка ответов описаны в [отдельном отчёте](CHIMERA_ACTIVE_PROBE.md).
 
-По умолчанию для обхода ТСПУ Chimera использует только TLS 1.2 (`"minVersion": "1.2", "maxVersion": "1.2"`). Для «чистого HTTPS» TLS 1.3 включается опционально: на сервере разрешите TLS 1.3 (`"minVersion": "1.2", "maxVersion": "1.3"` или только `"1.3"`) и включите `"enableSessionResumption": true` в `tlsSettings`; в Hray импортируйте профиль с `"chimeraSettings": {..., "tls13": true}` и переподключитесь. Глобального переключателя TLS 1.3 в настройках трафика нет — версия TLS задаётся только профилем подписки. Клиент при этом по-прежнему предлагает TLS 1.2 как fallback и требует `h2`; TLS 1.2-only серверы продолжают работать. Для legacy XHTTP-ретранслятора с Bearer-токеном Hray оставляет строгий TLS 1.2.
+По умолчанию для обхода ТСПУ Chimera использует только TLS 1.2 (`"minVersion": "1.2", "maxVersion": "1.2"`). Для «чистого HTTPS» TLS 1.3 включается опционально: на сервере включите `"enableSessionResumption": true` в `tlsSettings`, а в Hray импортируйте профиль с `"chimeraSettings": {..., "tls13": true}` и переподключитесь. Глобального переключателя TLS 1.3 в настройках трафика нет — версия TLS задаётся только профилем подписки. Клиент при этом по-прежнему предлагает TLS 1.2 как fallback и требует `h2`.
+
+Важно для серверной части: строгий TLS 1.2-профиль отправляет браузерный ClientHello, который предлагает TLS 1.3, но клиент затем требует, чтобы сервер выбрал именно TLS 1.2. Поэтому держите для таких профилей **отдельный TLS 1.2-only listener** (в эталонной схеме — порт `443`), а TLS 1.3-профили подключайте к **другому listener** с `ssl_protocols TLSv1.2 TLSv1.3` (в эталонной схеме — `4443`): он принимает оба протокола и выбирает TLS 1.3 для профиля с `"tls13": true`, оставаясь похожим на сайт из белого списка. Для legacy XHTTP-ретранслятора с Bearer-токеном Hray оставляет строгий TLS 1.2.
+
+### Эталонная маскировка под сайты из белого списка (max.ru, vk.ru, vkvideo.ru)
+
+Это конфигурация публичного тестового сервера Hray. Протокол и клиент не содержат адресов сайтов: все домены, их IP и параметры listener задаются только конфигами сервера и профилями подписки.
+
+1. **IP сайтов из белого списка, а не подмена сервера.** Получите IPv4 whitelist-сайтов (`getent ahostsv4 max.ru vk.ru vkvideo.ru`) и используйте их в двух местах: как `target` REALITY edge-сервера и как upstream для Nginx-прикрытия. В SNI и `Host` при этом остаётся доменное имя сайта, которому принадлежит его сертификат. Нельзя подставить чужой IP как адрес VPN-сервера: пакеты уйдут на серверы сайта, а не на ваш; нельзя получить и сертификат на чужой домен. Поэтому эталонная схема использует **свой IP-сертификат Let's Encrypt RSA2048** (`lego --key-type RSA2048 --http --http.webroot /var/www/lego`) и отдельный REALITY-слой, где TLS-рукопожатие заимствуется у реального whitelist-сайта.
+2. **Nginx-фронт с реальным сайтом-прикрытием.** Используйте [`nginx-whitelist.conf.template`](chimera-relay/nginx-whitelist.conf.template): порт `443` — строгий TLS 1.2, порт `4443` — `TLSv1.2 TLSv1.3`; для TLS 1.2 включены `ECDHE-RSA-AES128-GCM-SHA256` и `ssl_prefer_server_ciphers on` как у `max.ru`. Все запросы без валидного Bearer-токена (включая неизвестные пути, неверные методы, `Host`, probe/breaker без ключа) **проксируются без изменений** на `https://<IP max.ru>:443` с `Host: max.ru`, `proxy_ssl_name max.ru` и HTTP/2 к upstream. Nginx передаёт upstream-заголовок `Server: kittenx`, поэтому ответы `/`, `robots.txt`, ошибок и тел совпадают с настоящим `max.ru`; локальные файлы-заглушки и `302` не участвуют. Порт `80` отдаёт ACME webroot и `301 https://max.ru/`. Закройте старые нестандартные порты (`8443`/`8444` и т.п.), чтобы снаружи оставались только `443`/`4443` (и `80` для ACME).
+
+   ```sh
+   cd "$repo/docs/chimera-relay"
+   export CHIMERA_HOST='83.141.76.165' CHIMERA_CERT=/etc/lego/certificates/83.141.76.165.crt
+   export CHIMERA_KEY=/etc/lego/certificates/83.141.76.165.key
+   export CHIMERA_ACME_WEBROOT=/var/www/lego
+   export CHIMERA_LISTEN_TLS12='0.0.0.0:443' CHIMERA_LISTEN_TLS13='0.0.0.0:4443'
+   export CHIMERA_PATH='/api/stream/' CHIMERA_HTTP_TOKEN="$(openssl rand -hex 32)" CHIMERA_BACKEND_PORT=18080
+   export CHIMERA_COVER_IP=155.212.204.5 CHIMERA_COVER_HOST=max.ru CHIMERA_COVER_PORT=443
+   vars='${CHIMERA_HOST} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_ACME_WEBROOT} ${CHIMERA_LISTEN_TLS12} ${CHIMERA_LISTEN_TLS13} ${CHIMERA_PATH} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_BACKEND_PORT} ${CHIMERA_COVER_IP} ${CHIMERA_COVER_HOST} ${CHIMERA_COVER_PORT}'
+   envsubst "$vars" < nginx-whitelist.conf.template > "$config/nginx.conf"
+   ```
+
+   Для A2 укажите `CHIMERA_PATH=/api/a2/stream/` и отдельный `CHIMERA_HTTP_TOKEN`/backend; публичный сервер обслуживает оба пути `/api/stream/` и `/api/a2/stream/` на `443` и `4443` с отдельными токенами.
+
+3. **REALITY edge только на loopback и с целями из белого списка.** Публичный edge-сервер слушает `127.0.0.1:9443` (`max.ru`, target `155.212.204.5:443`), `127.0.0.1:9444` (`vk.ru`, target `87.240.132.72:443`) и `127.0.0.1:9445` (`vkvideo.ru`, target `87.240.129.133:443`). Для каждого входа `serverNames` — домен сайта, `target` — его IPv4:443, ключ/Short ID общие; порт `9443+` больше не публикуется наружу. Убедитесь, что `target` меняется при смене DNS-адресов whitelist-сайта. Исходящий `freedom` A2-ретранслятора (`a2-backend.json`) разрешает только `127.0.0.1` и порты `9443-9445`, всё остальное блокирует. Пример одного входа:
+
+   ```json
+   {
+     "tag": "edge-vk-in",
+     "listen": "127.0.0.1",
+     "port": 9444,
+     "protocol": "vless",
+     "settings": {"clients": [{"id": "<EDGE_UUID>"}], "decryption": "none"},
+     "streamSettings": {
+       "network": "tcp",
+       "security": "reality",
+       "realitySettings": {
+         "show": false,
+         "target": "87.240.132.72:443",
+         "xver": 0,
+         "serverNames": ["vk.ru"],
+         "privateKey": "<EDGE_PRIVATE_KEY>",
+         "shortIds": ["<EDGE_SHORT_ID>"]
+       }
+     }
+   }
+   ```
+
+   В клиентском A2-профиле внутренний узел указывает `address: "127.0.0.1"`, `port: 9444` (или `9445`) и `realitySettings.serverName: "vk.ru"` (`vkvideo.ru`); трафик к нему идёт через `dialerProxy: "relay"` внутри Chimera-туннеля. Внешний `relay` подключается к `443` для TLS 1.2-профиля или к `4443` для профиля с `"tls13": true`.
+
+4. **Клиентские профили и имена.** В тестовой подписке используются имена `Основной`, `Основной · TLS 1.3`, `Защищённый`, `Защищённый · TLS 1.3` — без IP и технических меток `A1`/`A2`/`Chimera`. Обычные `A1`-профили идут на `443` (TLS 1.2) или `4443` (TLS 1.3); `A2` использует пути `/api/a2/stream/` на тех же портах и внутренний REALITY edge на `127.0.0.1:9444` (`vk.ru`) или `127.0.0.1:9445` (`vkvideo.ru`). Проверка: тело ответа fallback на `443` и `4443` совпадает с `https://max.ru/`, заголовок `Server: kittenx`; `openssl` на `9444`/`9445` через loopback показывает сертификаты `*.vk.ru`/`*.vkvideo.ru`; авторизованные probe `204`/`64k` и breaker `204` работают на обоих портах, все четыре профиля дают `200` через SOCKS.
+
+Ограничение: без собственного домена и сертификата на него внешний SNI и SAN сертификата на `443`/`4443` всё ещё относятся к IP `83.141.76.165`; это видно пассивному наблюдателю TLS 1.2, хотя HTTP-ответы, порт, версии TLS, набор шифров, ключ сертификата и заголовки приведены к `max.ru`. Чтобы SNI и сертификат тоже были доменом из белого списка, нужен либо собственный домен, указывающий на сервер, либо отдельный транспорт с внешним REALITY-рукопожатием.
 
 
 ## 5. Проверьте установку
@@ -178,8 +231,13 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
 openssl s_client -connect "$CHIMERA_HOST:443" -servername "$CHIMERA_HOST" \
   -verify_hostname "$CHIMERA_HOST" -verify_return_error -tls1_2 -alpn h2 </dev/null
 
-# Принудительное TLS 1.3 должно завершиться ошибкой рукопожатия.
+# Принудительное TLS 1.3 на строгом порту 443 должно завершиться ошибкой рукопожатия.
 openssl s_client -connect "$CHIMERA_HOST:443" -servername "$CHIMERA_HOST" \
+  -tls1_3 -alpn h2 </dev/null
+
+# Для профиля с "tls13": true используйте отдельный порт 4443 (TLS 1.2 + 1.3);
+# браузерный ClientHello согласует TLS 1.3.
+openssl s_client -connect "$CHIMERA_HOST:4443" -servername "$CHIMERA_HOST" \
   -tls1_3 -alpn h2 </dev/null
 
 curl --http2 --tlsv1.2 --tls-max 1.2 -fsS -o /dev/null \

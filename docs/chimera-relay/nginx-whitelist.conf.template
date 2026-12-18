@@ -1,0 +1,273 @@
+events {}
+
+http {
+    server_tokens off;
+    access_log off;
+    map_hash_bucket_size 1024;
+    types {
+        text/html html htm;
+        text/css css;
+        text/javascript js mjs;
+        application/json json;
+        image/svg+xml svg svgz;
+        image/x-icon ico;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/webp webp;
+        image/gif gif;
+        font/woff2 woff2;
+        text/plain txt;
+    }
+    default_type application/octet-stream;
+
+    map $http_authorization $relay_authorized {
+        default 0;
+        "Bearer ${CHIMERA_HTTP_TOKEN}" 1;
+    }
+
+    # Every unauthenticated/fallback request is reverse-proxied byte-for-byte
+    # (method, path, query and body preserved) to the real whitelist origin.
+    # The origin is reached by its pinned IP while Host and TLS SNI stay the
+    # whitelist domain from its certificate. Authorized tunnel requests use
+    # the loopback Chimera backend instead.
+    map "$request_method:$relay_authorized" $stream_target {
+        "~^POST:1$" "http://127.0.0.1:${CHIMERA_BACKEND_PORT}";
+        default "https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT}";
+    }
+    map "$request_method:$relay_authorized" $stream_host {
+        "~^POST:1$" "$http_host";
+        default "${CHIMERA_COVER_HOST}";
+    }
+    map "$request_method:$relay_authorized" $aux_target {
+        "~^(GET|HEAD|POST):1$" "http://127.0.0.1:${CHIMERA_BACKEND_PORT}";
+        default "https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT}";
+    }
+    map "$request_method:$relay_authorized" $aux_host {
+        "~^(GET|HEAD|POST):1$" "$http_host";
+        default "${CHIMERA_COVER_HOST}";
+    }
+    map "$request_method:$relay_authorized" $probe_target {
+        "~^(GET|HEAD):1$" "http://127.0.0.1:${CHIMERA_BACKEND_PORT}";
+        default "https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT}";
+    }
+    map "$request_method:$relay_authorized" $probe_host {
+        "~^(GET|HEAD):1$" "$http_host";
+        default "${CHIMERA_COVER_HOST}";
+    }
+
+    server {
+        listen [::]:80 default_server;
+        listen 0.0.0.0:80 default_server;
+        server_name _;
+        location ^~ /.well-known/acme-challenge/ {
+            root ${CHIMERA_ACME_WEBROOT};
+            default_type text/plain;
+            try_files $uri =404;
+        }
+        location / {
+            return 301 https://${CHIMERA_COVER_HOST}/;
+        }
+    }
+
+    # Strict TLS 1.2 profile: the browser-shaped ClientHello offers TLS 1.3,
+    # so this listener must remain TLS 1.2-only to force the expected choice.
+    server {
+        listen ${CHIMERA_LISTEN_TLS12} ssl default_server;
+        server_name _;
+        http2 on;
+        ssl_certificate ${CHIMERA_CERT};
+        ssl_certificate_key ${CHIMERA_KEY};
+        ssl_protocols TLSv1.2;
+        ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
+        ssl_prefer_server_ciphers on;
+        ssl_buffer_size 16k;
+        ssl_session_cache shared:chimera_tls12:10m;
+        ssl_session_timeout 10m;
+        ssl_session_tickets on;
+        http2_chunk_size 16375;
+        http2_body_preread_size 1m;
+
+        location / {
+            proxy_http_version 2;
+            proxy_set_header Host ${CHIMERA_COVER_HOST};
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT};
+        }
+
+        location = ${CHIMERA_PATH} {
+            client_max_body_size 0;
+            client_body_buffer_size 1m;
+            proxy_http_version 2;
+            proxy_set_header Host $stream_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffer_size 32k;
+            proxy_buffers 4 32k;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $stream_target;
+        }
+
+        location ^~ ${CHIMERA_PATH}16kb/ {
+            client_max_body_size 0;
+            client_body_buffer_size 1m;
+            proxy_http_version 2;
+            proxy_set_header Host $aux_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $aux_target;
+        }
+
+        location = ${CHIMERA_PATH}probe/204 {
+            proxy_http_version 2;
+            proxy_set_header Host $probe_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $probe_target;
+        }
+
+        location = ${CHIMERA_PATH}probe/64k {
+            proxy_http_version 2;
+            proxy_set_header Host $probe_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $probe_target;
+        }
+    }
+
+    # Optional TLS 1.3 profiles. Accepting both versions here masks the listener
+    # like the whitelist origin; clients with maxVersion 1.3 negotiate TLS 1.3.
+    server {
+        listen ${CHIMERA_LISTEN_TLS13} ssl;
+        server_name _;
+        http2 on;
+        ssl_certificate ${CHIMERA_CERT};
+        ssl_certificate_key ${CHIMERA_KEY};
+        ssl_protocols TLSv1.2 TLSv1.3;
+        ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
+        ssl_prefer_server_ciphers on;
+        ssl_buffer_size 16k;
+        ssl_session_cache shared:chimera_tls13:10m;
+        ssl_session_timeout 10m;
+        ssl_session_tickets on;
+        http2_chunk_size 16375;
+        http2_body_preread_size 1m;
+
+        location / {
+            proxy_http_version 2;
+            proxy_set_header Host ${CHIMERA_COVER_HOST};
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT};
+        }
+
+        location = ${CHIMERA_PATH} {
+            client_max_body_size 0;
+            client_body_buffer_size 1m;
+            proxy_http_version 2;
+            proxy_set_header Host $stream_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffer_size 32k;
+            proxy_buffers 4 32k;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $stream_target;
+        }
+
+        location ^~ ${CHIMERA_PATH}16kb/ {
+            client_max_body_size 0;
+            client_body_buffer_size 1m;
+            proxy_http_version 2;
+            proxy_set_header Host $aux_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $aux_target;
+        }
+
+        location = ${CHIMERA_PATH}probe/204 {
+            proxy_http_version 2;
+            proxy_set_header Host $probe_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $probe_target;
+        }
+
+        location = ${CHIMERA_PATH}probe/64k {
+            proxy_http_version 2;
+            proxy_set_header Host $probe_host;
+            proxy_set_header Authorization "";
+            proxy_pass_header Server;
+            proxy_buffering off;
+            proxy_ssl_server_name on;
+            proxy_ssl_name ${CHIMERA_COVER_HOST};
+            proxy_ssl_verify on;
+            proxy_ssl_verify_depth 3;
+            proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+            proxy_ssl_protocols TLSv1.2 TLSv1.3;
+            proxy_pass $probe_target;
+        }
+    }
+}
