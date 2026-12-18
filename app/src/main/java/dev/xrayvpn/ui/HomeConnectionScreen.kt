@@ -109,9 +109,12 @@ import dev.xrayvpn.HomeModel
 import dev.xrayvpn.ProfileGroup
 import dev.xrayvpn.R
 import dev.xrayvpn.profiles.NodeProbeResult
+import dev.xrayvpn.profiles.ChimeraMode
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessSourceFormat
 import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.chimeraMode
+import dev.xrayvpn.profiles.isA2RealityCandidate
 import dev.xrayvpn.storage.HwidFormat
 import dev.xrayvpn.storage.VpnFavoritesStore
 import dev.xrayvpn.vpn.TunnelStatus
@@ -157,6 +160,7 @@ internal fun HomeConnectionScreen(
     val liveTelemetry = rememberTunnelTelemetry()
     var sortByProbe by rememberSaveable { mutableStateOf(false) }
     var expandedNode by remember { mutableStateOf<Pair<ProfileGroup, VlessProfile>?>(null) }
+    var a2RealityProfile by remember { mutableStateOf<VlessProfile?>(null) }
     var infoGroup by remember { mutableStateOf<ProfileGroup?>(null) }
     var switchSubscriptions by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -392,7 +396,29 @@ internal fun HomeConnectionScreen(
             onQr = onQr,
             onDetails = onInfo,
             onSettings = onServerSettings,
+            onChooseA2Reality = { a2RealityProfile = it },
             onDismiss = { expandedNode = null },
+        )
+    }
+    a2RealityProfile?.let { profile ->
+        val candidates = remember(model.groups, profile.id) {
+            model.groups.flatMap { it.profiles }
+                .filter { it.id != profile.id && it.isA2RealityCandidate }
+                .distinctBy { it.id }
+        }
+        A2RealitySheet(
+            profile = profile,
+            candidates = candidates,
+            selectedRealityId = model.a2RealityOverrides[profile.id],
+            onReset = {
+                a2RealityProfile = null
+                model.saveA2Reality(profile.id, null)
+            },
+            onSelect = { reality ->
+                a2RealityProfile = null
+                model.saveA2Reality(profile.id, reality.id)
+            },
+            onDismiss = { a2RealityProfile = null },
         )
     }
     infoGroup?.let { group ->
@@ -1144,6 +1170,7 @@ private fun NodeActionsSheet(
     onQr: (VlessProfile) -> Unit,
     onDetails: (VlessProfile) -> Unit,
     onSettings: (VlessProfile) -> Unit,
+    onChooseA2Reality: (VlessProfile) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
@@ -1234,6 +1261,19 @@ private fun NodeActionsSheet(
                     },
                 )
             }
+            if (profile.chimeraMode != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    SheetAction(
+                        Modifier.weight(1f),
+                        label = "REALITY-сервер для A2",
+                        enabled = true,
+                        onClick = {
+                            onDismiss()
+                            onChooseA2Reality(profile)
+                        },
+                    )
+                }
+            }
             if (detailsHidden) {
                 Text(
                     "Скрыто для JSON-подписки",
@@ -1243,6 +1283,94 @@ private fun NodeActionsSheet(
                     textAlign = TextAlign.End,
                     color = colors.onSurfaceVariant,
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun A2RealitySheet(
+    profile: VlessProfile,
+    candidates: List<VlessProfile>,
+    selectedRealityId: String?,
+    onReset: () -> Unit,
+    onSelect: (VlessProfile) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val mode = profile.chimeraMode ?: return
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        dragHandle = null,
+        containerColor = colors.surface,
+        scrimColor = sheetScrim(),
+        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 26.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            SheetHandle()
+            Text(
+                "REALITY-сервер для A2",
+                fontSize = 17.sp, lineHeight = 22.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                if (mode == ChimeraMode.A1) {
+                    "Сейчас профиль работает как Chimera A1 напрямую. Выберите один из добавленных REALITY-серверов (TCP + REALITY без Vision), и Hray соберёт цепочку A2: Chimera-ретранслятор → выбранный REALITY."
+                } else {
+                    "Сейчас профиль работает как Chimera A2. Вместо встроенного REALITY-узла можно выбрать другой добавленный REALITY-сервер (TCP + REALITY без Vision)."
+                },
+                fontSize = 12.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
+            )
+            Surface(
+                Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                    .clickable(role = Role.RadioButton) { onReset() },
+                color = if (selectedRealityId == null) colors.primaryContainer else colors.surfaceContainer,
+                shape = RoundedCornerShape(14.dp),
+            ) {
+                Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(if (selectedRealityId == null) "✓" else "○", fontWeight = FontWeight.Bold)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            if (mode == ChimeraMode.A1) "A1 · напрямую без REALITY-цепочки" else "Встроенный REALITY из профиля",
+                            fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold,
+                        )
+                        Text("По умолчанию", fontSize = 11.sp, lineHeight = 14.sp, color = colors.onSurfaceVariant)
+                    }
+                }
+            }
+            if (candidates.isEmpty()) {
+                Text(
+                    "В списке пока нет подходящих REALITY-серверов. Добавьте отдельный REALITY-профиль (TCP + REALITY без Vision), чтобы выбрать его здесь.",
+                    fontSize = 12.sp, lineHeight = 17.sp, color = colors.onSurfaceVariant,
+                )
+            } else {
+                candidates.forEach { candidate ->
+                    val selected = candidate.id == selectedRealityId
+                    Surface(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                            .clickable(role = Role.RadioButton) { onSelect(candidate) },
+                        color = if (selected) colors.primaryContainer else colors.surfaceContainer,
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Row(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Text(if (selected) "✓" else "○", fontWeight = FontWeight.Bold)
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    nodeDisplayName(candidate),
+                                    fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                )
+                                Text("REALITY · TCP", fontSize = 11.sp, lineHeight = 14.sp, color = colors.onSurfaceVariant)
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1677,28 +1805,28 @@ private fun leadingFlag(text: String): String? {
 
 private fun protocolTag(profile: VlessProfile): String {
     val security = profile.security.trim().uppercase(Locale.ROOT).takeIf { it.isNotEmpty() && it != "NONE" }
-    val transport = when (profile.transport) {
+    val transport = profile.chimeraMode?.displayName ?: when (profile.transport) {
         VlessTransport.TCP -> null
         VlessTransport.WEBSOCKET -> "WS"
         VlessTransport.XHTTP -> "XHTTP"
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
-        VlessTransport.CHIMERA -> "Chimera"
+        VlessTransport.CHIMERA -> "Chimera A1"
     }
     return listOfNotNull(security, transport).joinToString(" · ").ifEmpty { "VLESS" }
 }
 
 private fun nodeTechnicalLine(profile: VlessProfile): String {
     val security = profile.security.trim().uppercase(Locale.ROOT).ifEmpty { "NONE" }
-    val transport = when (profile.transport) {
+    val transport = profile.chimeraMode?.displayName ?: when (profile.transport) {
         VlessTransport.TCP -> "TCP"
         VlessTransport.WEBSOCKET -> "WS"
         VlessTransport.XHTTP -> "XHTTP"
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
-        VlessTransport.CHIMERA -> "Chimera"
+        VlessTransport.CHIMERA -> "Chimera A1"
     }
     return "VLESS · $transport · $security · JSON+"
 }

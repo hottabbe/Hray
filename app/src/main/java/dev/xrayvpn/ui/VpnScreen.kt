@@ -102,6 +102,7 @@ import dev.xrayvpn.profiles.ImportInputs
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessSourceFormat
 import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.chimeraMode
 import dev.xrayvpn.share.ProfileShare
 import dev.xrayvpn.vpn.StatusNotification
 import dev.xrayvpn.vpn.TraceLayer
@@ -545,14 +546,14 @@ private fun ConnectionList(
 }
 
 internal fun VlessProfile.summary(): String {
-    val transportName = when (transport) {
+    val transportName = chimeraMode?.displayName ?: when (transport) {
         VlessTransport.TCP -> "TCP"
         VlessTransport.WEBSOCKET -> "WebSocket"
         VlessTransport.XHTTP -> "XHTTP"
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
-        VlessTransport.CHIMERA -> "Chimera"
+        VlessTransport.CHIMERA -> "Chimera A1"
     }
     val format = when {
         subscriptionPlan != null -> "JSON+"

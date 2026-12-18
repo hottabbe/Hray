@@ -132,7 +132,7 @@ jq --arg ip "$CHIMERA_EDGE_IP" --argjson port "$CHIMERA_EDGE_PORT" \
 
 ### Отдельный транспорт `chimera` (новый)
 
-Начиная с `1.2.0-chimera.3` в ядре есть самостоятельный транспорт `network: "chimera"`. Он использует тот же Nginx-шаблон и путь `/api/stream/`, но не зависит от `xhttpSettings`: клиент отправляет один потоковый `POST` поверх строгого TLS 1.2 + HTTP/2, а токен передаётся в `chimeraSettings.token` (заголовок `Authorization: Bearer …` добавляет ядро). Для него используйте отдельные шаблоны:
+Начиная с `1.2.0-chimera.3` в ядре есть самостоятельный транспорт `network: "chimera"`; в `1.2.0-chimera.4` добавлен выбор REALITY-сервера для A2 из уже добавленных узлов через кнопку **REALITY-сервер для A2** в контекстном меню сервера. Он использует тот же Nginx-шаблон и путь `/api/stream/`, но не зависит от `xhttpSettings`: клиент отправляет один потоковый `POST` поверх строгого TLS 1.2 + HTTP/2, а токен передаётся в `chimeraSettings.token` (заголовок `Authorization: Bearer …` добавляет ядро). Для него используйте отдельные шаблоны:
 
 ```sh
 cd /repo/docs/chimera-relay

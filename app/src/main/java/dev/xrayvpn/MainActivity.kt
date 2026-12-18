@@ -34,6 +34,8 @@ import dev.xrayvpn.profiles.NodeProbe
 import dev.xrayvpn.profiles.NodeProbeResult
 import dev.xrayvpn.profiles.SubscriptionParser
 import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.isA2RealityCandidate
+import dev.xrayvpn.profiles.withA2Reality
 import dev.xrayvpn.profiles.XrayJsonSubscription
 import dev.xrayvpn.profiles.XrayYamlImport
 import dev.xrayvpn.storage.SavedSubscription
@@ -41,6 +43,7 @@ import dev.xrayvpn.storage.HwidFormat
 import dev.xrayvpn.storage.MissingSubscriptionDeviceId
 import dev.xrayvpn.storage.NotificationSettings
 import dev.xrayvpn.storage.NotificationSettingsStore
+import dev.xrayvpn.storage.A2RealityStore
 import dev.xrayvpn.storage.ServerSettingsStore
 import dev.xrayvpn.vpn.XrayAdvancedOptions
 import dev.xrayvpn.storage.SubscriptionRepository
@@ -325,6 +328,9 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     }
     private val trafficStore = TrafficSettingsStore(application)
     private val serverSettingsStore = ServerSettingsStore(application)
+    private val a2RealityStore = A2RealityStore(application)
+    var a2RealityOverrides by mutableStateOf(a2RealityStore.read())
+        private set
     private val userRoutingStore = UserRoutingStore(application)
     private val notificationStore = NotificationSettingsStore(application)
     var notificationSettings by mutableStateOf(notificationStore.read())
@@ -403,6 +409,18 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         val changed = advancedFor(profileId) != value
         serverSettingsStore.write(profileId, value)
         if (changed && selected?.second == profileId) markTunnelSettingsChanged()
+    }
+
+    fun saveA2Reality(profileId: String, realityProfileId: String?) {
+        if (a2RealityOverrides[profileId] == realityProfileId) return
+        a2RealityStore.write(profileId, realityProfileId)
+        a2RealityOverrides = a2RealityOverrides.toMutableMap().apply {
+            if (realityProfileId.isNullOrBlank()) remove(profileId) else put(profileId, realityProfileId)
+        }
+        runOperation("Не удалось применить REALITY-сервер для A2") {
+            reloadGroups()
+            if (selected?.second == profileId) markTunnelSettingsChanged()
+        }
     }
 
     fun saveUserRules(value: List<UserRouteRule>) {
@@ -752,7 +770,16 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         }
         if (revision < loadedRevision) return
         loadedRevision = revision
-        groups = next
+        val realityCandidates = next.flatMap { it.profiles }
+            .filter { it.isA2RealityCandidate }
+            .associateBy { it.id }
+        val overrides = a2RealityOverrides
+        groups = next.map { group ->
+            ProfileGroup(group.source, group.profiles.map { profile ->
+                val selectedReality = overrides[profile.id]?.let(realityCandidates::get)
+                if (selectedReality == null) profile else profile.withA2Reality(selectedReality) ?: profile
+            }, group.rejectedJson)
+        }
         val ids = next.flatMap { it.profiles }.mapTo(hashSetOf()) { it.id }
         probeResults = probeResults.filterKeys { it in ids }
     }

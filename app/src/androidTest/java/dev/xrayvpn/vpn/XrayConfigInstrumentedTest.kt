@@ -7,6 +7,7 @@ import dev.xrayvpn.profiles.MkcpSettings
 import dev.xrayvpn.profiles.SubscriptionParser
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.XhttpSettings
+import dev.xrayvpn.profiles.withA2Reality
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -202,6 +203,38 @@ class XrayConfigInstrumentedTest {
         assertEquals("1.2", relay.getJSONObject("tlsSettings").getString("maxVersion"))
         assertEquals(8_000, relay.getJSONObject("sockopt").getInt("tcpUserTimeout"))
         assertEquals("relay-token", relay.getJSONObject("chimeraSettings").getString("token"))
+    }
+
+    @Test
+    fun a1ChimeraWithSelectedExistingRealityBuildsA2Cascade() {
+        val relay = VlessProfile(
+            id = "a1-relay", name = "A1 Relay", host = "relay.example", port = 8443,
+            uuid = "00000000-0000-4000-8000-000000000002", security = "tls", serverName = "relay.example",
+            publicKey = "", shortId = "", fingerprint = "yandex", flow = "", alpn = listOf("h2"),
+            transport = VlessTransport.CHIMERA,
+            chimeraSettings = ChimeraSettings(host = "relay.example", path = "/api/a2/stream/", bearerToken = "token"),
+        )
+        val reality = profile.copy(
+            id = "existing-reality", name = "Existing REALITY", host = "edge.example", port = 9443,
+            uuid = "00000000-0000-4000-8000-000000000003", security = "reality", serverName = "www.microsoft.com",
+            publicKey = "AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", shortId = "0123456789abcdef",
+            flow = "",
+        )
+        val chained = requireNotNull(relay.withA2Reality(reality))
+        val outbounds = JSONObject(XrayConfig.create(chained)).getJSONArray("outbounds")
+        val edge = outbounds.getJSONObject(0)
+        val hop = outbounds.getJSONObject(1)
+        val edgeStream = edge.getJSONObject("streamSettings")
+        val hopStream = hop.getJSONObject("streamSettings")
+        assertEquals("proxy", edge.getString("tag"))
+        assertEquals("reality", edgeStream.getString("security"))
+        assertEquals("subscription-node-1", edgeStream.getJSONObject("sockopt").getString("dialerProxy"))
+        assertEquals("chimera", hopStream.getString("network"))
+        assertEquals("yandex", hopStream.getJSONObject("tlsSettings").getString("fingerprint"))
+        assertEquals("1.2", hopStream.getJSONObject("tlsSettings").getString("maxVersion"))
+        assertEquals("token", hopStream.getJSONObject("chimeraSettings").getString("token"))
+        assertEquals(8_000, hopStream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertEquals("a2-relay", chained.subscriptionPlan?.nodes?.first { it.tag == "a2-edge" }?.dialerTag)
     }
 
     @Test
