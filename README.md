@@ -68,20 +68,15 @@ Hray импортирует подписку или отдельный узел 
 # Debug (ARM64)
 ./gradlew :app:assembleDebug -PfieldAbi=arm64-v8a
 
-# Release без подписи (подписывается в CI)
 ./gradlew :app:assembleRelease -PfieldAbi=arm64-v8a
 
 # Unit-тесты
 ./gradlew :app:testDebugUnitTest --offline
 ```
 
-Release-сборка читает ключ из переменных окружения `HRAY_KEYSTORE`,
-`HRAY_KEYSTORE_PASSWORD`, `HRAY_KEY_ALIAS`, `HRAY_KEY_PASSWORD`. Без них APK
-собирается неподписанным.
-
 ## Ядро и происхождение
 
-Hray — самостоятельное приложение. Ядро собрано из
+Ядро собрано из
 [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
 [XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
