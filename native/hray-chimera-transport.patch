@@ -1,9 +1,9 @@
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
-index 0000000..c206ad2
+index 0000000..d6422a4
 --- /dev/null
 +++ b/infra/conf/hray_chimera_transport_test.go
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,92 @@
 +package conf
 +
 +import (
@@ -34,6 +34,7 @@ index 0000000..c206ad2
 +			IndexFile:    "index.html",
 +			NotFoundFile: "404.html",
 +			ServerHeader: "nginx",
++			RedirectUrl:  "https://max.ru/",
 +		},
 +	}).Build()
 +	if err != nil {
@@ -54,7 +55,7 @@ index 0000000..c206ad2
 +		t.Fatalf("unexpected Chimera settings: %+v", config)
 +	}
 +	if config.WebRoot != "/var/www/cover" || config.IndexFile != "index.html" ||
-+		config.NotFoundFile != "404.html" || config.ServerHeader != "nginx" {
++		config.NotFoundFile != "404.html" || config.ServerHeader != "nginx" || config.RedirectUrl != "https://max.ru/" {
 +		t.Fatalf("unexpected Chimera server settings: %+v", config)
 +	}
 +	tlsSettings, err := built.GetEffectiveSecuritySettings()
@@ -70,6 +71,21 @@ index 0000000..c206ad2
 +	}
 +}
 +
++func TestHrayChimeraRedirectUrlValidation(t *testing.T) {
++	for _, value := range []string{"https://max.ru/", "http://example.org/path?q=1"} {
++		config := &chimera.Config{RedirectUrl: value}
++		if err := config.Validate(); err != nil {
++			t.Fatalf("valid redirectUrl %q rejected: %v", value, err)
++		}
++	}
++	for _, value := range []string{"/relative", "javascript:alert(1)", "https://user:pass@example.org/", "https://max.ru/\r\nX-Test: 1"} {
++		config := &chimera.Config{RedirectUrl: value}
++		if err := config.Validate(); err == nil {
++			t.Fatalf("invalid redirectUrl %q accepted", value)
++		}
++	}
++}
++
 +func TestHrayChimeraSettingsRequireChimeraNetwork(t *testing.T) {
 +	network := TransportProtocol("xhttp")
 +	_, err := (&StreamConfig{
@@ -82,10 +98,10 @@ index 0000000..c206ad2
 +}
 diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
 new file mode 100644
-index 0000000..9c11fb5
+index 0000000..f9f3a1c
 --- /dev/null
 +++ b/infra/conf/transport_chimera.go
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,41 @@
 +package conf
 +
 +import (
@@ -105,6 +121,7 @@ index 0000000..9c11fb5
 +	IndexFile      string            `json:"indexFile"`
 +	NotFoundFile   string            `json:"notFoundFile"`
 +	ServerHeader   string            `json:"serverHeader"`
++	RedirectUrl    string            `json:"redirectUrl"`
 +}
 +
 +// Build implements Buildable.
@@ -119,6 +136,7 @@ index 0000000..9c11fb5
 +		IndexFile:      c.IndexFile,
 +		NotFoundFile:   c.NotFoundFile,
 +		ServerHeader:   c.ServerHeader,
++		RedirectUrl:    c.RedirectUrl,
 +	}
 +	if err := config.Validate(); err != nil {
 +		return nil, errors.New("Failed to build Chimera config.").Base(err)
@@ -898,10 +916,10 @@ index 0000000..d65e3e3
 +}
 diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
 new file mode 100644
-index 0000000..d1cfbc8
+index 0000000..e12b58d
 --- /dev/null
 +++ b/transport/internet/chimera/chimera_test.go
-@@ -0,0 +1,202 @@
+@@ -0,0 +1,203 @@
 +package chimera
 +
 +import (
@@ -997,6 +1015,7 @@ index 0000000..d1cfbc8
 +	accepted := make(chan stat.Connection, 1)
 +	certPEM, keyPEM := testCertificate(t)
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	serverSettings.ProtocolSettings.(*Config).RedirectUrl = "https://max.ru/"
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
 +		func(conn stat.Connection) { accepted <- conn })
 +	if err != nil {
@@ -1106,14 +1125,15 @@ index 0000000..d1cfbc8
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..ce17e64
+index 0000000..5956de5
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,181 @@
 +package chimera
 +
 +import (
 +	"net/http"
++	"net/url"
 +	"strings"
 +
 +	"github.com/xtls/xray-core/common"
@@ -1233,6 +1253,14 @@ index 0000000..ce17e64
 +	if header := c.GetServerHeader(); len(header) > 128 || strings.ContainsAny(header, "\r\n\x00") {
 +		return errors.New("chimera: invalid serverHeader")
 +	}
++	if redirect := c.GetRedirectUrl(); redirect != "" {
++		parsed, err := url.Parse(redirect)
++		if len(redirect) > 2048 || strings.ContainsAny(redirect, "\x00\r\n\t") || err != nil ||
++			!parsed.IsAbs() || (strings.ToLower(parsed.Scheme) != "http" && strings.ToLower(parsed.Scheme) != "https") ||
++			parsed.Host == "" || parsed.User != nil {
++			return errors.New("chimera: invalid redirectUrl")
++		}
++	}
 +	if c.MaxHeaderBytes < 0 || c.MaxHeaderBytes > 1<<20 {
 +		return errors.New("chimera: maxHeaderBytes must be between 0 and 1048576")
 +	}
@@ -1284,14 +1312,14 @@ index 0000000..ce17e64
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..6b0d388
+index 0000000..460269a
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,210 @@
+@@ -0,0 +1,219 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
-+// 	protoc        v5.29.3
++// 	protoc        v3.21.12
 +// source: transport/internet/chimera/config.proto
 +
 +package chimera
@@ -1323,6 +1351,7 @@ index 0000000..6b0d388
 +	IndexFile      string                 `protobuf:"bytes,8,opt,name=index_file,json=indexFile,proto3" json:"index_file,omitempty"`
 +	NotFoundFile   string                 `protobuf:"bytes,9,opt,name=not_found_file,json=notFoundFile,proto3" json:"not_found_file,omitempty"`
 +	ServerHeader   string                 `protobuf:"bytes,10,opt,name=server_header,json=serverHeader,proto3" json:"server_header,omitempty"`
++	RedirectUrl    string                 `protobuf:"bytes,11,opt,name=redirect_url,json=redirectUrl,proto3" json:"redirect_url,omitempty"`
 +	unknownFields  protoimpl.UnknownFields
 +	sizeCache      protoimpl.SizeCache
 +}
@@ -1427,11 +1456,18 @@ index 0000000..6b0d388
 +	return ""
 +}
 +
++func (x *Config) GetRedirectUrl() string {
++	if x != nil {
++		return x.RedirectUrl
++	}
++	return ""
++}
++
 +var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
 +	"\n" +
-+	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x95\x03\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\xb8\x03\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
@@ -1444,7 +1480,8 @@ index 0000000..6b0d388
 +	"index_file\x18\b \x01(\tR\tindexFile\x12$\n" +
 +	"\x0enot_found_file\x18\t \x01(\tR\fnotFoundFile\x12#\n" +
 +	"\rserver_header\x18\n" +
-+	" \x01(\tR\fserverHeader\x1a:\n" +
++	" \x01(\tR\fserverHeader\x12!\n" +
++	"\fredirect_url\x18\v \x01(\tR\vredirectUrl\x1a:\n" +
 +	"\fHeadersEntry\x12\x10\n" +
 +	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 +	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
@@ -1500,10 +1537,10 @@ index 0000000..6b0d388
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..fadb0db
+index 0000000..d8b2404
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
@@ -1520,6 +1557,7 @@ index 0000000..fadb0db
 +  string index_file = 8;
 +  string not_found_file = 9;
 +  string server_header = 10;
++  string redirect_url = 11;
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
@@ -2179,10 +2217,10 @@ index 0000000..271df62
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..a0b1913
+index 0000000..c70e6ed
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,360 @@
+@@ -0,0 +1,409 @@
 +package chimera
 +
 +import (
@@ -2233,9 +2271,40 @@ index 0000000..a0b1913
 +	return subtle.ConstantTimeCompare([]byte(values[0]), []byte(expected)) == 1
 +}
 +
++// serveRedirect sends the configured cover-site redirect. The body and headers
++// mirror Nginx's `return 302 <url>` page and are identical for every fallback
++// path and method.
++func (h *requestHandler) serveRedirect(w http.ResponseWriter, r *http.Request) {
++	body := nginxErrorPage("302 Found")
++	w.Header().Set("Location", h.config.GetRedirectUrl())
++	w.Header().Set("Content-Type", "text/html")
++	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
++	w.WriteHeader(http.StatusFound)
++	if r.Method != http.MethodHead {
++		_, _ = io.WriteString(w, body)
++	}
++}
++
++// coverFallback returns the configured redirect when present, otherwise the
++// cover site for normal paths or its not-found response for unknown ones.
++func (h *requestHandler) coverFallback(w http.ResponseWriter, r *http.Request) {
++	if h.config.GetRedirectUrl() != "" {
++		h.serveRedirect(w, r)
++		return
++	}
++	if h.serveStaticSite(w, r) {
++		return
++	}
++	h.reject(w, r)
++}
++
 +// unreachable returns exactly the same response as the web server for unknown paths:
 +// a probe cannot distinguish a relay endpoint from missing content.
 +func (h *requestHandler) reject(w http.ResponseWriter, r *http.Request) {
++	if h.config.GetRedirectUrl() != "" {
++		h.serveRedirect(w, r)
++		return
++	}
 +	if h.config.GetWebRoot() != "" {
 +		h.serveStaticNotFound(w, r)
 +		return
@@ -2277,6 +2346,14 @@ index 0000000..a0b1913
 +	if h.config.GetServerHeader() != "" {
 +		writer.Header().Set("Server", h.config.GetServerHeader())
 +	}
++	if request.Method == http.MethodTrace {
++		h.serveNginxError(writer, request, http.StatusMethodNotAllowed, "405 Not Allowed")
++		return
++	}
++	if invalidRequestPath(request.URL.Path) {
++		h.serveNginxError(writer, request, http.StatusBadRequest, "400 Bad Request")
++		return
++	}
 +	if h.serveProbeEndpoint(writer, request) {
 +		return
 +	}
@@ -2289,10 +2366,7 @@ index 0000000..a0b1913
 +		return
 +	}
 +	if request.ProtoMajor != 2 || request.Method != http.MethodPost || request.URL.Path != h.path {
-+		if h.serveStaticSite(writer, request) {
-+			return
-+		}
-+		h.reject(writer, request)
++		h.coverFallback(writer, request)
 +		return
 +	}
 +	if !h.validHost(request.Host) || !h.authorized(request) {
@@ -2498,7 +2572,20 @@ index 0000000..a0b1913
 +	}
 +	if tlsConfig := tls.ConfigFromStreamSettings(streamSettings); tlsConfig != nil {
 +		if gotlsConfig := tlsConfig.GetTLSConfig(); gotlsConfig != nil {
-+			ln = gotls.NewListener(ln, gotlsConfig.Clone())
++			serverTLS := gotlsConfig.Clone()
++			hasH2, hasHTTP1 := false, false
++			for _, protocol := range serverTLS.NextProtos {
++				switch protocol {
++				case "h2":
++					hasH2 = true
++				case "http/1.1":
++					hasHTTP1 = true
++				}
++			}
++			if len(serverTLS.NextProtos) == 0 || (hasH2 && !hasHTTP1) {
++				serverTLS.NextProtos = []string{"h2", "http/1.1"}
++			}
++			ln = gotls.NewListener(ln, serverTLS)
 +		}
 +	}
 +
@@ -2545,10 +2632,10 @@ index 0000000..a0b1913
 +}
 diff --git a/transport/internet/chimera/static.go b/transport/internet/chimera/static.go
 new file mode 100644
-index 0000000..a1d6b80
+index 0000000..fe394f7
 --- /dev/null
 +++ b/transport/internet/chimera/static.go
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,166 @@
 +package chimera
 +
 +import (
@@ -2563,10 +2650,18 @@ index 0000000..a1d6b80
 +)
 +
 +func contentTypeFor(name string) string {
-+	if value := mime.TypeByExtension(filepath.Ext(name)); value != "" {
++	value := mime.TypeByExtension(filepath.Ext(name))
++	if i := strings.IndexByte(value, ';'); i >= 0 {
++		value = strings.TrimSpace(value[:i])
++	}
++	if value != "" {
 +		return value
 +	}
 +	return "application/octet-stream"
++}
++
++func staticETag(info os.FileInfo) string {
++	return "\"" + strconv.FormatInt(info.ModTime().Unix(), 16) + "-" + strconv.FormatInt(info.Size(), 16) + "\""
 +}
 +
 +func (h *requestHandler) safeStaticPath(relative string) (string, error) {
@@ -2612,6 +2707,7 @@ index 0000000..a1d6b80
 +		}
 +		return true
 +	}
++	writer.Header().Set("ETag", staticETag(info))
 +	http.ServeContent(writer, request, info.Name(), info.ModTime(), file)
 +	return true
 +}
@@ -2632,12 +2728,6 @@ index 0000000..a1d6b80
 +	if h.config.GetWebRoot() == "" {
 +		return false
 +	}
-+	if !h.validHost(request.Host) {
-+		return h.serveStaticNotFound(writer, request)
-+	}
-+	if request.Method != http.MethodGet && request.Method != http.MethodHead {
-+		return h.serveStaticNotFound(writer, request)
-+	}
 +	clean := path.Clean("/" + request.URL.Path)
 +	relative := strings.TrimPrefix(clean, "/")
 +	if relative == "" || strings.HasSuffix(request.URL.Path, "/") {
@@ -2647,6 +2737,17 @@ index 0000000..a1d6b80
 +		} else {
 +			relative = path.Join(relative, index)
 +		}
++	}
++	if request.Method == http.MethodTrace {
++		h.serveNginxError(writer, request, http.StatusMethodNotAllowed, "405 Not Allowed")
++		return true
++	}
++	if request.Method != http.MethodGet && request.Method != http.MethodHead {
++		if _, err := h.staticInfo(relative); err == nil {
++			h.serveNginxError(writer, request, http.StatusMethodNotAllowed, "405 Not Allowed")
++			return true
++		}
++		return h.serveStaticNotFound(writer, request)
 +	}
 +	if h.serveStaticFile(writer, request, relative, http.StatusOK) {
 +		return true
@@ -2666,12 +2767,47 @@ index 0000000..a1d6b80
 +	}
 +	return os.Stat(full)
 +}
++
++func nginxErrorPage(title string) string {
++	return "<html>\r\n<head><title>" + title + "</title></head>\r\n<body>\r\n<center><h1>" + title +
++		"</h1></center>\r\n<hr><center>nginx</center>\r\n</body>\r\n</html>\r\n"
++}
++
++func (h *requestHandler) serveNginxError(writer http.ResponseWriter, request *http.Request, status int, title string) {
++	body := nginxErrorPage(title)
++	writer.Header().Set("Content-Type", "text/html")
++	writer.Header().Set("Content-Length", strconv.Itoa(len(body)))
++	writer.WriteHeader(status)
++	if request.Method != http.MethodHead {
++		_, _ = io.WriteString(writer, body)
++	}
++}
++
++func invalidRequestPath(path string) bool {
++	if strings.ContainsRune(path, 0) {
++		return true
++	}
++	depth := 0
++	for _, part := range strings.Split(path, "/") {
++		switch part {
++		case "", ".":
++		case "..":
++			if depth == 0 {
++				return true
++			}
++			depth--
++		default:
++			depth++
++		}
++	}
++	return false
++}
 diff --git a/transport/internet/chimera/static_test.go b/transport/internet/chimera/static_test.go
 new file mode 100644
-index 0000000..dd7ae3f
+index 0000000..4b3b7ce
 --- /dev/null
 +++ b/transport/internet/chimera/static_test.go
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,218 @@
 +package chimera
 +
 +import (
@@ -2741,6 +2877,17 @@ index 0000000..dd7ae3f
 +	if resp.StatusCode != http.StatusOK || body != "<h1>cover</h1>" || resp.Header.Get("Server") != "nginx" {
 +		t.Fatalf("cover root status=%d body=%q server=%q", resp.StatusCode, body, resp.Header.Get("Server"))
 +	}
++	if resp.Header.Get("ETag") == "" || resp.Header.Get("Content-Type") != "text/html" {
++		t.Fatalf("cover headers = %#v", resp.Header)
++	}
++	wrongHost, wrongBody := request(http.MethodGet, "/", "unrelated.example", "")
++	if wrongHost.StatusCode != http.StatusOK || wrongBody != body || wrongHost.Header.Get("ETag") != resp.Header.Get("ETag") {
++		t.Fatalf("wrong Host cover response = %d %q %#v", wrongHost.StatusCode, wrongBody, wrongHost.Header)
++	}
++	methodResp, methodBody := request(http.MethodPost, "/", "", "")
++	if methodResp.StatusCode != http.StatusMethodNotAllowed || !strings.Contains(methodBody, "405 Not Allowed") {
++		t.Fatalf("POST cover status=%d body=%q", methodResp.StatusCode, methodBody)
++	}
 +	_, missing := request(http.MethodGet, "/no-such-page", "", "")
 +	if missing != "<h1>missing</h1>" {
 +		t.Fatalf("site 404 body = %q", missing)
@@ -2762,8 +2909,121 @@ index 0000000..dd7ae3f
 +		t.Fatalf("authorized probe status=%d", resp.StatusCode)
 +	}
 +	resp, traversal := request(http.MethodGet, "/%2e%2e/%2e%2e/etc/passwd", "", "")
-+	if resp.StatusCode != http.StatusNotFound || !strings.Contains(traversal, "missing") {
++	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(traversal, "400 Bad Request") {
 +		t.Fatalf("traversal status=%d body=%q", resp.StatusCode, traversal)
++	}
++}
++
++func TestHrayChimeraRedirectFallbackHidesCoverSite(t *testing.T) {
++	root := t.TempDir()
++	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<h1>cover</h1>"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	cfg := serverSettings.ProtocolSettings.(*Config)
++	cfg.WebRoot = root
++	cfg.ServerHeader = "nginx"
++	cfg.RedirectUrl = "https://max.ru/"
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	client := &http.Client{
++		Transport: &http.Transport{
++			TLSClientConfig:   &gotls.Config{InsecureSkipVerify: true},
++			ForceAttemptHTTP2: true,
++		},
++		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
++	}
++	base := "https://" + listener.Addr().String()
++	request := func(method, path, host, token string) (*http.Response, string) {
++		req, err := http.NewRequest(method, base+path, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.Host = host
++		if token != "" {
++			req.Header.Set("Authorization", "Bearer "+token)
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body, _ := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		return resp, string(body)
++	}
++	wantBody := nginxErrorPage("302 Found")
++	checkRedirect := func(resp *http.Response, body, label string) {
++		t.Helper()
++		if resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "https://max.ru/" ||
++			resp.Header.Get("Content-Type") != "text/html" || body != wantBody || resp.Header.Get("Server") != "nginx" {
++			t.Fatalf("%s redirect status=%d location=%q type=%q body=%q", label, resp.StatusCode,
++				resp.Header.Get("Location"), resp.Header.Get("Content-Type"), body)
++		}
++	}
++	for _, probe := range []struct {
++		label, method, path, host, token string
++	}{
++		{"cover root", http.MethodGet, "/", "localhost", ""},
++		{"wrong host", http.MethodGet, "/", "unrelated.example", ""},
++		{"robots", http.MethodGet, "/robots.txt", "localhost", ""},
++		{"unknown post", http.MethodPost, "/no-such-page", "localhost", ""},
++		{"stream wrong token", http.MethodPost, "/api/stream/", "localhost", "wrong"},
++		{"stream get", http.MethodGet, "/api/stream/", "localhost", ""},
++		{"probe", http.MethodGet, "/api/stream/probe/204", "localhost", ""},
++		{"breaker", http.MethodGet, "/api/stream/16kb/?hray16=abc&op=open", "localhost", ""},
++	} {
++		resp, body := request(probe.method, probe.path, probe.host, probe.token)
++		checkRedirect(resp, body, probe.label)
++	}
++	traceResp, traceBody := request(http.MethodTrace, "/", "localhost", "")
++	if traceResp.StatusCode != http.StatusMethodNotAllowed || !strings.Contains(traceBody, "405 Not Allowed") {
++		t.Fatalf("TRACE with redirect status=%d body=%q", traceResp.StatusCode, traceBody)
++	}
++	resp, _ := request(http.MethodGet, "/api/stream/probe/204", "localhost", "secret-token")
++	if resp.StatusCode != http.StatusNoContent {
++		t.Fatalf("authorized probe status=%d", resp.StatusCode)
++	}
++	resp, body := request(http.MethodGet, "/%2e%2e/%2e%2e/etc/passwd", "localhost", "")
++	if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, "400 Bad Request") {
++		t.Fatalf("traversal with redirect status=%d body=%q", resp.StatusCode, body)
++	}
++}
++
++func TestHrayChimeraServerALPNIncludesHTTP1Cover(t *testing.T) {
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	for _, tc := range []struct {
++		offered []string
++		want    string
++	}{
++		{[]string{"h2", "http/1.1"}, "h2"},
++		{[]string{"http/1.1"}, "http/1.1"},
++	} {
++		conn, err := gotls.Dial("tcp", listener.Addr().String(), &gotls.Config{
++			InsecureSkipVerify: true, ServerName: "localhost", NextProtos: tc.offered,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		state := conn.ConnectionState()
++		conn.Close()
++		if state.NegotiatedProtocol != tc.want {
++			t.Fatalf("ALPN offered %v = %q, want %q", tc.offered, state.NegotiatedProtocol, tc.want)
++		}
 +	}
 +}
 diff --git a/transport/internet/chimera/tls13_test.go b/transport/internet/chimera/tls13_test.go

@@ -23,7 +23,7 @@ One subscription, typed Xray controls, no extra noise.
 
 </div>
 
-> **Chimera** is a built-in experimental Hray transport for TLS 1.2/HTTP/2 relays (A1 and A2): a standalone `network: "chimera"` plus a compatible strict XHTTP mode. Hray includes a **16 KB diagnostic** and an optional **16KB-Breaker** fallback that is off by default. Tested locally with Nginx and on the Android emulator; physical ARM64 devices and carrier networks remain untested. [Documentation](docs/CHIMERA.md) · [Server setup](docs/CHIMERA_SERVER_SETUP.md) · [Comparison with HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) (Russian).
+> **Chimera** is a built-in experimental Hray transport for TLS 1.2/HTTP/2 relays (A1 and A2): a standalone `network: "chimera"` plus a compatible strict XHTTP mode. Hray includes a **16 KB diagnostic** and an optional **16KB-Breaker** fallback that is off by default. Tested locally with Nginx and on the Android emulator; physical ARM64 devices and carrier networks remain untested. [Documentation](docs/CHIMERA.md) · [Server setup](docs/CHIMERA_SERVER_SETUP.md) · [Comparison with HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Active probing](docs/CHIMERA_ACTIVE_PROBE.md) (Russian).
 
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Hray uses Android's `VpnService`, so the system asks for VPN permission on the first connection. APKs from **Releases** are signed with the Hray release key; debug builds must be uninstalled before installing a release build.
