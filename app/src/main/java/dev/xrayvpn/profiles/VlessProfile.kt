@@ -1,6 +1,6 @@
 package dev.xrayvpn.profiles
 
-enum class VlessTransport { TCP, WEBSOCKET, XHTTP, GRPC, HTTP_UPGRADE, MKCP }
+enum class VlessTransport { TCP, WEBSOCKET, XHTTP, GRPC, HTTP_UPGRADE, MKCP, CHIMERA }
 
 internal const val MAX_WEB_SOCKET_HEARTBEAT_SECONDS = 86_400
 
@@ -51,17 +51,19 @@ data class VlessProfile(
     val section: String? = null,
     val realitySpiderPath: String = "",
     val realityMldsa65Verify: String = "",
+    val chimeraSettings: ChimeraSettings? = null,
 ) {
     internal var subscriptionPlan: SubscriptionPlan? = null
         private set
 
     internal val canShareLink: Boolean
-        get() = subscriptionPlan == null && grpc?.linkCompatible != false && webSocketHeartbeatSeconds == 0 &&
-            xhttpSettings?.isEmpty != false && mkcp?.wireFields()?.isNotEmpty() != true
+        get() = subscriptionPlan == null && chimeraSettings == null && grpc?.linkCompatible != false &&
+            webSocketHeartbeatSeconds == 0 && xhttpSettings?.isEmpty != false &&
+            mkcp?.wireFields()?.isNotEmpty() != true
 
     internal val isHttp2Tls: Boolean
-        get() = transport == VlessTransport.XHTTP && security == "tls" &&
-            (alpn.isEmpty() || alpn.first() == "h2")
+        get() = (transport == VlessTransport.XHTTP || transport == VlessTransport.CHIMERA) &&
+            security == "tls" && (alpn.isEmpty() || alpn.first() == "h2")
 
     internal fun withSubscriptionPlan(id: String, plan: SubscriptionPlan): VlessProfile =
         copy(id = id).also { it.subscriptionPlan = plan }

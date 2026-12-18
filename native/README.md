@@ -24,6 +24,8 @@ On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the ou
 
 [The Round 3 patch](hray-chimera-16kb.patch) is applied after the upload patch. Its separate `chimera-16kb` mode uses fresh outer connections and TLS 1.2 session resumption only when explicitly selected. For a compatible Linux relay, use `HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh /absolute/path/to/xray` (or `linux-arm64`). This build also includes the Round 2 server buffer patch. See the [Round 3 lab report](../docs/CHIMERA_16KB.md).
 
+[The standalone Chimera transport patch](hray-chimera-transport.patch) applies after the patches above and is also applied by `native/build-hray-libxray.sh`. It adds `transport/internet/chimera` (`network: "chimera"`, `chimeraSettings` with `host`, `path`, `headers`, `token`, `maxHeaderBytes`) and `infra/conf` support, reusing the strict Yandex ClientHello, TLS 1.2/H2 check, authority validation, isolated HTTP/2 transport and upload batching. One HTTPS/HTTP/2 `POST` maps to one full-duplex stream; unknown path, wrong token, wrong Host, non-POST or non-HTTP/2 requests get the same `404`. The patch has no dependency on `splithttp.Config`; keep existing patches in order so the required `yandex` fingerprint and isolated H2 package are present, then apply `hray-chimera-transport.patch` last. Rebuild the AAR after applying it.
+
 [The Yandex fingerprint patch](hray-yandex-fingerprint.patch) pins `fp=yandex` to uTLS `HelloChrome_155`. All 20 initial TCP ClientHellos from Yandex Browser Android 26.12.1.118, installed from Google Play and captured at a local endpoint, matched the normalized preset. The comparison covered ordered ciphers and signature algorithms, key-share groups and lengths, ALPN, ALPS, Trust Anchor IDs and GREASE ECH. The browser randomized extension order in every sample. The older `HelloChrome_133` preset did not match. This covers the measured initial TCP handshake; it does not describe QUIC or session resumption.
 
 | File | SHA-256 |
@@ -41,6 +43,7 @@ On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the ou
 | Hray patched `libXray.aar` with isolated Chimera HTTP/2 (NDK 29.0.14206865) | `99569e2b0ee48b60f9321087fd28f44ff97d549058b8fd6b438255b1b89b11f5` |
 | Hray patched `libXray.aar` with Chimera upload batching (NDK 29.0.14206865) | `61c8d36362e086b361a4b6bf583f2be523316a8d98e2345a7d800cc6bd7b5a4e` |
 | Hray patched `libXray.aar` with opt-in Chimera `16KB-Breaker` (Go 1.27.3, NDK 29.0.14206865) | `cd02a03018f7092fd0376c77fdfecc2fee1838bf3cf6594359513c72deceda75` |
+| Hray patched `libXray.aar` with standalone `chimera` transport (Go 1.27.3, NDK 29.0.14206865) | `a52bd6ca99a5f6fb679155bb7126aa561c193804e2e55d03752e6097b6a87d37` |
 
 Restore the **unmodified** baseline with `bash native/fetch-libxray.sh`. A byte-for-byte reproducible build is not claimed. See the [upstream recipe](https://github.com/XTLS/libXray/blob/v26.11.9/README.md#build). libXray is MIT; Xray-core is MPL-2.0. See the corresponding licenses in this directory and the [exact Xray-core source](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0).
 

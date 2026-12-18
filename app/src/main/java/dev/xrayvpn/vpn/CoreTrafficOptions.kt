@@ -55,11 +55,18 @@ internal data class CoreTrafficOptions(
 
     internal fun validateFor(profile: VlessProfile) {
         validate()
+        if (profile.transport == VlessTransport.CHIMERA && !profile.supportsChimera) {
+            throw Tls12IncompatibleProfile(
+                "профиль Chimera должен использовать TLS 1.2 + HTTP/2 без Vision",
+                "Chimera",
+            )
+        }
         if (chimeraEnabled) {
             val plan = profile.subscriptionPlan
             val node = plan?.nodes?.firstOrNull { it.tag == plan.defaultTag }
             val relay = node?.dialerTag?.let { tag -> plan.nodes.firstOrNull { it.tag == tag } }
             val compatible = when {
+                profile.transport == VlessTransport.CHIMERA -> profile.supportsChimera
                 plan == null -> profile.supportsChimera
                 node?.dialerTag == null -> node?.profile?.supportsChimera == true
                 else -> relay?.dialerTag == null && relay?.profile?.supportsChimera == true &&
@@ -94,8 +101,12 @@ internal data class CoreTrafficOptions(
 }
 
 internal val VlessProfile.supportsChimera: Boolean
-    get() = isHttp2Tls && flow.isEmpty() &&
-        (xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode } in setOf("", "auto", "stream-one"))
+    get() = when (transport) {
+        VlessTransport.CHIMERA -> isHttp2Tls && flow.isEmpty()
+        VlessTransport.XHTTP -> isHttp2Tls && flow.isEmpty() &&
+            (xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode } in setOf("", "auto", "stream-one"))
+        else -> false
+    }
 
 internal class Tls12IncompatibleProfile(reason: String, option: String = "Только TLS 1.2") :
     IllegalArgumentException("Для этого подключения нельзя включить «$option»: $reason.")

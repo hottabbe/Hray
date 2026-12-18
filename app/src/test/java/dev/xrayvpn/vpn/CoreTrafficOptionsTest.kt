@@ -1,5 +1,6 @@
 package dev.xrayvpn.vpn
 
+import dev.xrayvpn.profiles.ChimeraSettings
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
 import org.junit.Assert.assertThrows
@@ -67,6 +68,21 @@ class CoreTrafficOptionsTest {
         assertThrows(IllegalArgumentException::class.java) { options.validateFor(tcpProfile) }
         assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(alpn = listOf("h3"))) }
         assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(xhttpMode = "packet-up")) }
+    }
+
+    @Test
+    fun standaloneChimeraProfileNeedsNoLegacyToggleButRejectsIncompatibleSettings() {
+        val chimera = tcpProfile.copy(
+            transport = VlessTransport.CHIMERA,
+            alpn = listOf("h2"),
+            chimeraSettings = ChimeraSettings(path = "/api/stream/", bearerToken = "token"),
+        )
+        defaults.validateFor(chimera)
+        defaults.copy(chimeraEnabled = true).validateFor(chimera)
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(alpn = listOf("h3"))) }
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(alpn = listOf("http/1.1"))) }
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(flow = "xtls-rprx-vision")) }
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(security = "reality")) }
     }
 
     private val tcpProfile = VlessProfile(

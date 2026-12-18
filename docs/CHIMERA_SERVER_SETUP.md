@@ -130,6 +130,23 @@ jq --arg ip "$CHIMERA_EDGE_IP" --argjson port "$CHIMERA_EDGE_PORT" \
 
 Импортируйте файл выбранной схемы. В Hray включите **Настройки → Настройки трафика → Продвинутые → Chimera · TLS 1.2 + HTTP/2**, затем переподключитесь. Оставьте TCP-таймаут на `0` для автоматически выбранных 8 с на внешнем сокете Chimera. В A2 не добавляйте `flow` во внутренний узел.
 
+### Отдельный транспорт `chimera` (новый)
+
+Начиная с `1.2.0-chimera.3` в ядре есть самостоятельный транспорт `network: "chimera"`. Он использует тот же Nginx-шаблон и путь `/api/stream/`, но не зависит от `xhttpSettings`: клиент отправляет один потоковый `POST` поверх строгого TLS 1.2 + HTTP/2, а токен передаётся в `chimeraSettings.token` (заголовок `Authorization: Bearer …` добавляет ядро). Для него используйте отдельные шаблоны:
+
+```sh
+cd /repo/docs/chimera-relay
+# После экспорта переменных CHIMERA_* из шагов выше:
+render='${CHIMERA_HOST} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_RELAY_UUID} ${CHIMERA_EDGE_IP} ${CHIMERA_EDGE_PORT} ${CHIMERA_EDGE_UUID} ${CHIMERA_EDGE_NAME} ${CHIMERA_EDGE_PUBLIC_KEY} ${CHIMERA_EDGE_SHORT_ID}'
+envsubst "$render" < relay-a1-chimera.json.template > "$config/relay.json" # для A2: relay-a2-chimera.json.template
+envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.json" # для A2: hray-a2-chimera.json.template
+```
+
+Импортируйте `hray-a1-chimera.json` или `hray-a2-chimera.json` в Hray. Переключатель **Chimera · TLS 1.2 + HTTP/2** для этих профилей включать не нужно: транспорт сам требует `fingerprint: "yandex"`, TLS 1.2 и ALPN `h2`. Для одного сервера с прямым выходом замените в `relay-a1-chimera.json.template` исходящий REALITY-узел на `{"protocol":"freedom","settings":{}}` так же, как показано выше. В A2 внешний `relay` — это `chimera`, а внутренний `edge` остаётся TCP/REALITY без `flow`.
+
+Если Xray слушает TLS напрямую (без Nginx), в `tlsSettings` сервера укажите `alpn: ["h2"]`, `minVersion: "1.2"`, `maxVersion: "1.2"` и при необходимости `chimeraSettings.token`: сервер отвергает HTTP/1.1 и любой другой путь тем же `404`.
+
+
 ## 5. Проверьте установку
 
 ```sh

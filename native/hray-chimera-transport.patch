@@ -1,0 +1,1295 @@
+diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
+new file mode 100644
+index 0000000..8e11ddf
+--- /dev/null
++++ b/infra/conf/hray_chimera_transport_test.go
+@@ -0,0 +1,68 @@
++package conf
++
++import (
++	"testing"
++
++	"github.com/xtls/xray-core/transport/internet/chimera"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestHrayChimeraConfigBuildsStandaloneTransport(t *testing.T) {
++	network := TransportProtocol("chimera")
++	alpn := StringList{"h2"}
++	built, err := (&StreamConfig{
++		Network:  &network,
++		Security: "tls",
++		TLSSettings: &TLSConfig{
++			ServerName:  "relay.example",
++			Fingerprint: "yandex",
++			MinVersion:  "1.2",
++			MaxVersion:  "1.2",
++			ALPN:        &alpn,
++		},
++		ChimeraSettings: &ChimeraConfig{
++			Host:  "relay.example",
++			Path:  "/api/stream/?edge=1",
++			Token: "secret-token",
++		},
++	}).Build()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if built.ProtocolName != "chimera" {
++		t.Fatalf("ProtocolName = %q", built.ProtocolName)
++	}
++	settings, err := built.GetEffectiveTransportSettings()
++	if err != nil {
++		t.Fatal(err)
++	}
++	config, ok := settings.(*chimera.Config)
++	if !ok {
++		t.Fatalf("transport settings type = %T", settings)
++	}
++	if config.Host != "relay.example" || config.Path != "/api/stream/?edge=1" || config.Token != "secret-token" {
++		t.Fatalf("unexpected Chimera settings: %+v", config)
++	}
++	tlsSettings, err := built.GetEffectiveSecuritySettings()
++	if err != nil {
++		t.Fatal(err)
++	}
++	tlsConfig := tlsSettings.(*xraytls.Config)
++	if tlsConfig.Fingerprint != "yandex" {
++		t.Fatalf("browser ClientHello was not preserved: fingerprint=%q", tlsConfig.Fingerprint)
++	}
++	if len(tlsConfig.NextProtocol) != 1 || tlsConfig.NextProtocol[0] != "h2" {
++		t.Fatalf("ALPN = %v", tlsConfig.NextProtocol)
++	}
++}
++
++func TestHrayChimeraSettingsRequireChimeraNetwork(t *testing.T) {
++	network := TransportProtocol("xhttp")
++	_, err := (&StreamConfig{
++		Network:         &network,
++		ChimeraSettings: &ChimeraConfig{Path: "/api/stream/"},
++	}).Build()
++	if err == nil {
++		t.Fatal("chimeraSettings unexpectedly accepted with xhttp network")
++	}
++}
+diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
+new file mode 100644
+index 0000000..4d8ee2d
+--- /dev/null
++++ b/infra/conf/transport_chimera.go
+@@ -0,0 +1,31 @@
++package conf
++
++import (
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/transport/internet/chimera"
++	"google.golang.org/protobuf/proto"
++)
++
++// ChimeraConfig is the user-facing JSON for the standalone Chimera transport.
++type ChimeraConfig struct {
++	Host           string            `json:"host"`
++	Path           string            `json:"path"`
++	Headers        map[string]string `json:"headers"`
++	Token          string            `json:"token"`
++	MaxHeaderBytes int32             `json:"maxHeaderBytes"`
++}
++
++// Build implements Buildable.
++func (c *ChimeraConfig) Build() (proto.Message, error) {
++	config := &chimera.Config{
++		Host:           c.Host,
++		Path:           c.Path,
++		Headers:        c.Headers,
++		Token:          c.Token,
++		MaxHeaderBytes: c.MaxHeaderBytes,
++	}
++	if err := config.Validate(); err != nil {
++		return nil, errors.New("Failed to build Chimera config.").Base(err)
++	}
++	return config, nil
++}
+diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
+index 0cdc267..99cbcdc 100644
+--- a/infra/conf/transport_internet.go
++++ b/infra/conf/transport_internet.go
+@@ -21,6 +21,8 @@ func (p TransportProtocol) Build() (string, error) {
+ 		return "tcp", nil
+ 	case "xhttp", "splithttp":
+ 		return "splithttp", nil
++	case "chimera":
++		return "chimera", nil
+ 	case "kcp", "mkcp":
+ 		return "mkcp", nil
+ 	case "grpc":
+@@ -60,6 +62,7 @@ type StreamConfig struct {
+ 	TCPSettings         *TCPConfig         `json:"tcpSettings"`
+ 	XHTTPSettings       *SplitHTTPConfig   `json:"xhttpSettings"`
+ 	SplitHTTPSettings   *SplitHTTPConfig   `json:"splithttpSettings"`
++	ChimeraSettings     *ChimeraConfig     `json:"chimeraSettings"`
+ 	KCPSettings         *KCPConfig         `json:"kcpSettings"`
+ 	GRPCSettings        *GRPCConfig        `json:"grpcSettings"`
+ 	WSSettings          *WebSocketConfig   `json:"wsSettings"`
+@@ -105,7 +108,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 		}
+ 		// XHTTP over H2 can offer an unmodified browser ClientHello and enforce
+ 		// TLS 1.2 on the resulting connection before sending any HTTP request.
+-		ts, err := tlsSettings.build(config.ProtocolName == "splithttp" &&
++		ts, err := tlsSettings.build((config.ProtocolName == "splithttp" || config.ProtocolName == "chimera") &&
+ 			strings.EqualFold(tlsSettings.Fingerprint, "yandex") && tlsSettings.ALPN != nil &&
+ 			slices.Equal(*tlsSettings.ALPN, StringList{"h2"}))
+ 		if err != nil {
+@@ -169,6 +172,19 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 			Settings:     serial.ToTypedMessage(hs),
+ 		})
+ 	}
++	if c.ChimeraSettings != nil {
++		if config.ProtocolName != "chimera" {
++			return nil, errors.New(`"chimeraSettings" requires "network": "chimera"`)
++		}
++		cs, err := c.ChimeraSettings.Build()
++		if err != nil {
++			return nil, errors.New("Failed to build Chimera config.").Base(err)
++		}
++		config.TransportSettings = append(config.TransportSettings, &internet.TransportConfig{
++			ProtocolName: "chimera",
++			Settings:     serial.ToTypedMessage(cs),
++		})
++	}
+ 	if c.KCPSettings != nil {
+ 		ts, err := c.KCPSettings.Build()
+ 		if err != nil {
+diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
+new file mode 100644
+index 0000000..d1cfbc8
+--- /dev/null
++++ b/transport/internet/chimera/chimera_test.go
+@@ -0,0 +1,202 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	gotls "crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func testCertificate(t *testing.T) ([]byte, []byte) {
++	t.Helper()
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	template := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "localhost"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		DNSNames:              []string{"localhost"},
++		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	keyDER, err := x509.MarshalECPrivateKey(key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
++		pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
++}
++
++func freeTCPPort(t *testing.T) int {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	return ln.Addr().(*net.TCPAddr).Port
++}
++
++func transportSettings(server bool, token string, certPEM, keyPEM []byte) *internet.MemoryStreamConfig {
++	tlsConfig := &xraytls.Config{
++		ServerName:   "localhost",
++		NextProtocol: []string{"h2"},
++	}
++	if server {
++		tlsConfig.MinVersion = "1.2"
++		tlsConfig.MaxVersion = "1.2"
++		tlsConfig.Certificate = []*xraytls.Certificate{{Certificate: certPEM, Key: keyPEM}}
++	} else {
++		tlsConfig.Fingerprint = "yandex"
++		tlsConfig.MinVersion = "1.2"
++		tlsConfig.MaxVersion = "1.2"
++		tlsConfig.Certificate = []*xraytls.Certificate{{
++			Certificate: certPEM,
++			Usage:       xraytls.Certificate_AUTHORITY_VERIFY,
++		}}
++	}
++	return &internet.MemoryStreamConfig{
++		ProtocolName:     protocolName,
++		ProtocolSettings: &Config{Host: "localhost", Path: "/api/stream/", Token: token},
++		SecuritySettings: tlsConfig,
++	}
++}
++
++func TestHrayChimeraRoundTrip(t *testing.T) {
++	port := freeTCPPort(t)
++	accepted := make(chan stat.Connection, 1)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(conn stat.Connection) { accepted <- conn })
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	clientSettings := transportSettings(false, "secret-token", certPEM, keyPEM)
++	client, err := Dial(ctx, xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port)), clientSettings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++
++	var server stat.Connection
++	select {
++	case server = <-accepted:
++	case <-ctx.Done():
++		t.Fatal("server did not accept Chimera stream")
++	}
++	defer server.Close()
++
++	payload := bytes.Repeat([]byte("Hray-Chimera-payload/"), 4096)
++	readDone := make(chan error, 1)
++	go func() {
++		got := make([]byte, len(payload))
++		_, err := io.ReadFull(server, got)
++		if err == nil && !bytes.Equal(got, payload) {
++			err = io.ErrUnexpectedEOF
++		}
++		if err == nil {
++			_, err = server.Write([]byte("ack"))
++		}
++		readDone <- err
++	}()
++	if _, err := client.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	ack := make([]byte, 3)
++	if _, err := io.ReadFull(client, ack); err != nil {
++		t.Fatal(err)
++	}
++	if string(ack) != "ack" {
++		t.Fatalf("ack = %q", ack)
++	}
++	if err := <-readDone; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestHrayChimeraRejectsNonStrictTLS(t *testing.T) {
++	certPEM, keyPEM := testCertificate(t)
++	settings := transportSettings(false, "", certPEM, keyPEM)
++	settings.SecuritySettings.(*xraytls.Config).Fingerprint = "chrome"
++	_, err := Dial(context.Background(), xnet.TCPDestination(xnet.LocalHostIP, 443), settings)
++	if err == nil || !strings.Contains(err.Error(), "fingerprint yandex") {
++		t.Fatalf("Dial error = %v", err)
++	}
++}
++
++func TestHrayChimeraUnknownAndUnauthorizedPathsLookIdentical(t *testing.T) {
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	client := &http.Client{Transport: &http.Transport{
++		TLSClientConfig:   &gotls.Config{InsecureSkipVerify: true},
++		ForceAttemptHTTP2: true,
++	}}
++	base := "https://" + listener.Addr().String() + "/"
++	send := func(path, method, token string) (int, string, http.Header) {
++		req, err := http.NewRequest(method, base+strings.TrimPrefix(path, "/"), nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if token != "" {
++			req.Header.Set("Authorization", "Bearer "+token)
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer resp.Body.Close()
++		body, _ := io.ReadAll(resp.Body)
++		return resp.StatusCode, string(body), resp.Header
++	}
++	status, body, _ := send("api/stream/", http.MethodPost, "wrong")
++	if status != http.StatusNotFound || !strings.Contains(body, "404") {
++		t.Fatalf("unauthorized response = %d %q", status, body)
++	}
++	status2, body2, _ := send("missing", http.MethodGet, "")
++	if status2 != status || body2 != body {
++		t.Fatalf("unknown path differs: %d %q vs %d %q", status2, body2, status, body)
++	}
++	status3, body3, _ := send("api/stream/", http.MethodGet, "secret-token")
++	if status3 != status || body3 != body {
++		t.Fatalf("GET differs: %d %q vs %d %q", status3, body3, status, body)
++	}
++}
+diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
+new file mode 100644
+index 0000000..bf6d278
+--- /dev/null
++++ b/transport/internet/chimera/config.go
+@@ -0,0 +1,110 @@
++package chimera
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++const protocolName = "chimera"
++
++// Config is the standalone wire configuration of the Chimera HTTPS transport.
++// It deliberately shares no XHTTP settings: one request carries one full-duplex
++// tunnel stream inside a regular HTTPS/HTTP/2 POST exchange.
++func (c *Config) GetNormalizedPath() string {
++	path := c.rawPath()
++	if path == "" || path[0] != '/' {
++		path = "/" + path
++	}
++	return path
++}
++
++func (c *Config) rawPath() string {
++	path, _, _ := strings.Cut(c.GetPath(), "?")
++	return path
++}
++
++func (c *Config) GetNormalizedQuery() string {
++	_, query, found := strings.Cut(c.GetPath(), "?")
++	if !found {
++		return ""
++	}
++	return query
++}
++
++func (c *Config) GetNormalizedMaxHeaderBytes() int {
++	if c.GetMaxHeaderBytes() <= 0 {
++		return 8192
++	}
++	return int(c.GetMaxHeaderBytes())
++}
++
++// RequestHeaders returns a fresh copy of configured client headers. The core
++// adds browser-like defaults afterwards; callers can still override them.
++func (c *Config) RequestHeaders() http.Header {
++	header := make(http.Header, len(c.GetHeaders()))
++	for key, value := range c.GetHeaders() {
++		header.Set(key, value)
++	}
++	return header
++}
++
++func (c *Config) Validate() error {
++	if c == nil {
++		return errors.New("chimera: nil config")
++	}
++	if path := c.GetPath(); len(path) > 2048 || strings.ContainsAny(path, "\r\n\x00") {
++		return errors.New("chimera: invalid path")
++	}
++	if c.MaxHeaderBytes < 0 || c.MaxHeaderBytes > 1<<20 {
++		return errors.New("chimera: maxHeaderBytes must be between 0 and 1048576")
++	}
++	if token := c.Token; token != "" && !validBearerToken(token) {
++		return errors.New("chimera: invalid bearer token")
++	}
++	for key, value := range c.Headers {
++		if key == "" || strings.ContainsAny(key, "\r\n:") || strings.ContainsAny(value, "\r\n\x00") {
++			return errors.New("chimera: invalid header")
++		}
++		switch strings.ToLower(key) {
++		case "host", "connection", "transfer-encoding", "upgrade", "content-length":
++			return errors.New("chimera: header ", key, " is managed by the transport")
++		case "authorization":
++			if c.Token != "" {
++				return errors.New("chimera: configure either token or an Authorization header, not both")
++			}
++		}
++	}
++	return nil
++}
++
++func validBearerToken(token string) bool {
++	if len(token) == 0 || len(token) > 512 {
++		return false
++	}
++	padding := 0
++	for _, r := range token {
++		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') ||
++			strings.ContainsRune("._~+/-", r) {
++			if padding > 0 {
++				return false
++			}
++			continue
++		}
++		if r == '=' && padding < 2 {
++			padding++
++			continue
++		}
++		return false
++	}
++	return true
++}
++
++func init() {
++	common.Must(internet.RegisterProtocolConfigCreator(protocolName, func() interface{} {
++		return new(Config)
++	}))
++}
+diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
+new file mode 100644
+index 0000000..467296f
+--- /dev/null
++++ b/transport/internet/chimera/config.pb.go
+@@ -0,0 +1,163 @@
++// Code generated by protoc-gen-go. DO NOT EDIT.
++// versions:
++// 	protoc-gen-go v1.36.12
++// 	protoc        v5.29.3
++// source: transport/internet/chimera/config.proto
++
++package chimera
++
++import (
++	protoreflect "google.golang.org/protobuf/reflect/protoreflect"
++	protoimpl "google.golang.org/protobuf/runtime/protoimpl"
++	reflect "reflect"
++	sync "sync"
++	unsafe "unsafe"
++)
++
++const (
++	// Verify that this generated code is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(20 - protoimpl.MinVersion)
++	// Verify that runtime/protoimpl is sufficiently up-to-date.
++	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
++)
++
++type Config struct {
++	state          protoimpl.MessageState `protogen:"open.v1"`
++	Host           string                 `protobuf:"bytes,1,opt,name=host,proto3" json:"host,omitempty"`
++	Path           string                 `protobuf:"bytes,2,opt,name=path,proto3" json:"path,omitempty"`
++	Headers        map[string]string      `protobuf:"bytes,3,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
++	Token          string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
++	MaxHeaderBytes int32                  `protobuf:"varint,5,opt,name=max_header_bytes,json=maxHeaderBytes,proto3" json:"max_header_bytes,omitempty"`
++	unknownFields  protoimpl.UnknownFields
++	sizeCache      protoimpl.SizeCache
++}
++
++func (x *Config) Reset() {
++	*x = Config{}
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *Config) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*Config) ProtoMessage() {}
++
++func (x *Config) ProtoReflect() protoreflect.Message {
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use Config.ProtoReflect.Descriptor instead.
++func (*Config) Descriptor() ([]byte, []int) {
++	return file_transport_internet_chimera_config_proto_rawDescGZIP(), []int{0}
++}
++
++func (x *Config) GetHost() string {
++	if x != nil {
++		return x.Host
++	}
++	return ""
++}
++
++func (x *Config) GetPath() string {
++	if x != nil {
++		return x.Path
++	}
++	return ""
++}
++
++func (x *Config) GetHeaders() map[string]string {
++	if x != nil {
++		return x.Headers
++	}
++	return nil
++}
++
++func (x *Config) GetToken() string {
++	if x != nil {
++		return x.Token
++	}
++	return ""
++}
++
++func (x *Config) GetMaxHeaderBytes() int32 {
++	if x != nil {
++		return x.MaxHeaderBytes
++	}
++	return 0
++}
++
++var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
++
++const file_transport_internet_chimera_config_proto_rawDesc = "" +
++	"\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\xfc\x01\n" +
++	"\x06Config\x12\x12\n" +
++	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
++	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
++	"\aheaders\x18\x03 \x03(\v24.xray.transport.internet.chimera.Config.HeadersEntryR\aheaders\x12\x14\n" +
++	"\x05token\x18\x04 \x01(\tR\x05token\x12(\n" +
++	"\x10max_header_bytes\x18\x05 \x01(\x05R\x0emaxHeaderBytes\x1a:\n" +
++	"\fHeadersEntry\x12\x10\n" +
++	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
++	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
++
++var (
++	file_transport_internet_chimera_config_proto_rawDescOnce sync.Once
++	file_transport_internet_chimera_config_proto_rawDescData []byte
++)
++
++func file_transport_internet_chimera_config_proto_rawDescGZIP() []byte {
++	file_transport_internet_chimera_config_proto_rawDescOnce.Do(func() {
++		file_transport_internet_chimera_config_proto_rawDescData = protoimpl.X.CompressGZIP(unsafe.Slice(unsafe.StringData(file_transport_internet_chimera_config_proto_rawDesc), len(file_transport_internet_chimera_config_proto_rawDesc)))
++	})
++	return file_transport_internet_chimera_config_proto_rawDescData
++}
++
++var file_transport_internet_chimera_config_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
++var file_transport_internet_chimera_config_proto_goTypes = []any{
++	(*Config)(nil), // 0: xray.transport.internet.chimera.Config
++	nil,            // 1: xray.transport.internet.chimera.Config.HeadersEntry
++}
++var file_transport_internet_chimera_config_proto_depIdxs = []int32{
++	1, // 0: xray.transport.internet.chimera.Config.headers:type_name -> xray.transport.internet.chimera.Config.HeadersEntry
++	1, // [1:1] is the sub-list for method output_type
++	1, // [1:1] is the sub-list for method input_type
++	1, // [1:1] is the sub-list for extension type_name
++	1, // [1:1] is the sub-list for extension extendee
++	0, // [0:1] is the sub-list for field type_name
++}
++
++func init() { file_transport_internet_chimera_config_proto_init() }
++func file_transport_internet_chimera_config_proto_init() {
++	if File_transport_internet_chimera_config_proto != nil {
++		return
++	}
++	type x struct{}
++	out := protoimpl.TypeBuilder{
++		File: protoimpl.DescBuilder{
++			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
++			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_internet_chimera_config_proto_rawDesc), len(file_transport_internet_chimera_config_proto_rawDesc)),
++			NumEnums:      0,
++			NumMessages:   2,
++			NumExtensions: 0,
++			NumServices:   0,
++		},
++		GoTypes:           file_transport_internet_chimera_config_proto_goTypes,
++		DependencyIndexes: file_transport_internet_chimera_config_proto_depIdxs,
++		MessageInfos:      file_transport_internet_chimera_config_proto_msgTypes,
++	}.Build()
++	File_transport_internet_chimera_config_proto = out.File
++	file_transport_internet_chimera_config_proto_goTypes = nil
++	file_transport_internet_chimera_config_proto_depIdxs = nil
++}
+diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
+new file mode 100644
+index 0000000..eed2d27
+--- /dev/null
++++ b/transport/internet/chimera/config.proto
+@@ -0,0 +1,12 @@
++syntax = "proto3";
++
++package xray.transport.internet.chimera;
++option go_package = "github.com/xtls/xray-core/transport/internet/chimera";
++
++message Config {
++  string host = 1;
++  string path = 2;
++  map<string, string> headers = 3;
++  string token = 4;
++  int32 max_header_bytes = 5;
++}
+diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
+new file mode 100644
+index 0000000..25ccf2c
+--- /dev/null
++++ b/transport/internet/chimera/connection.go
+@@ -0,0 +1,69 @@
++package chimera
++
++import (
++	"context"
++	"io"
++	"net"
++	"sync"
++	"time"
++)
++
++// splitConn adapts one HTTP/2 request/response exchange to a bidirectional stream.
++type splitConn struct {
++	writer  io.WriteCloser
++	reader  io.ReadCloser
++	cancel  context.CancelFunc
++	remote  net.Addr
++	local   net.Addr
++	onClose func()
++	once    sync.Once
++	err     error
++}
++
++func (c *splitConn) Read(p []byte) (int, error) {
++	return c.reader.Read(p)
++}
++
++func (c *splitConn) Write(p []byte) (int, error) {
++	return c.writer.Write(p)
++}
++
++func (c *splitConn) Close() error {
++	c.once.Do(func() {
++		if c.cancel != nil {
++			c.cancel()
++		}
++		if c.writer != nil {
++			if err := c.writer.Close(); err != nil {
++				c.err = err
++			}
++		}
++		if c.reader != nil {
++			if err := c.reader.Close(); err != nil && c.err == nil {
++				c.err = err
++			}
++		}
++		if c.onClose != nil {
++			c.onClose()
++		}
++	})
++	return c.err
++}
++
++func (c *splitConn) LocalAddr() net.Addr {
++	if c.local != nil {
++		return c.local
++	}
++	return &net.TCPAddr{}
++}
++
++func (c *splitConn) RemoteAddr() net.Addr {
++	if c.remote != nil {
++		return c.remote
++	}
++	return &net.TCPAddr{}
++}
++
++func (c *splitConn) SetDeadline(time.Time) error      { return nil }
++func (c *splitConn) SetReadDeadline(time.Time) error  { return nil }
++func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
+diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
+new file mode 100644
+index 0000000..1c28be2
+--- /dev/null
++++ b/transport/internet/chimera/dialer.go
+@@ -0,0 +1,259 @@
++package chimera
++
++import (
++	"context"
++	gotls "crypto/tls"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptrace"
++	"net/url"
++	"strings"
++	"sync"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/utils"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/internet/tls"
++	chimerah2 "golang.org/x/net/http2/chimera"
++)
++
++type clientKey struct {
++	settings *internet.MemoryStreamConfig
++	dest     string
++}
++
++var (
++	clientPool sync.Map
++)
++
++type httpClient struct {
++	client *http.Client
++}
++
++func strictTLSConfig(streamSettings *internet.MemoryStreamConfig) (*tls.Config, error) {
++	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
++	if tlsConfig == nil {
++		return nil, errors.New("chimera requires TLS security")
++	}
++	if tlsConfig.Fingerprint != "yandex" || tlsConfig.MinVersion != "1.2" || tlsConfig.MaxVersion != "1.2" ||
++		len(tlsConfig.NextProtocol) != 1 || tlsConfig.NextProtocol[0] != "h2" {
++		return nil, errors.New("chimera requires fingerprint yandex, TLS 1.2 only and ALPN h2")
++	}
++	if tls.GetFingerprint(tlsConfig.Fingerprint) == nil {
++		return nil, errors.New("chimera: unknown TLS fingerprint")
++	}
++	return tlsConfig, nil
++}
++
++func verifyStrictAuthority(gotlsConfig *gotls.Config, authority string) error {
++	if gotlsConfig.InsecureSkipVerify {
++		return errors.New("chimera requires standard certificate verification")
++	}
++	u, err := url.Parse("https://" + authority)
++	if err != nil || u.Host != authority || u.User != nil || u.Hostname() == "" {
++		return errors.New("chimera: invalid request authority")
++	}
++	serverName := strings.TrimSuffix(gotlsConfig.ServerName, ".")
++	host := strings.TrimSuffix(u.Hostname(), ".")
++	if serverName == "" || !strings.EqualFold(host, serverName) {
++		return errors.New("chimera: request authority must match the verified TLS name")
++	}
++	return nil
++}
++
++func requestAuthority(dest xnet.Destination, cfg *Config, tlsConfig *tls.Config) string {
++	if cfg.Host != "" {
++		return cfg.Host
++	}
++	if tlsConfig != nil && tlsConfig.ServerName != "" {
++		return tlsConfig.ServerName
++	}
++	return dest.Address.String()
++}
++
++func dialStrictTLS(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config) (net.Conn, error) {
++	var raw net.Conn
++	var err error
++	if streamSettings.FinalMask != nil {
++		raw, err = streamSettings.FinalMask.DialTCP(ctx, dest)
++	} else {
++		raw, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
++	}
++	if err != nil {
++		return nil, err
++	}
++	fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint)
++	if fingerprint == nil {
++		raw.Close()
++		return nil, errors.New("chimera: unknown TLS fingerprint")
++	}
++	client := tls.UClient(raw, gotlsConfig.Clone(), fingerprint).(*tls.UConn)
++	if err := client.HandshakeContext(ctx); err != nil {
++		raw.Close()
++		return nil, err
++	}
++	state := client.ConnectionState()
++	if state.Version != gotls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
++		raw.Close()
++		return nil, errors.New("chimera requires TLS 1.2 and HTTP/2, got ", gotls.VersionName(state.Version), " alpn ", state.NegotiatedProtocol)
++	}
++	return client, nil
++}
++
++func newHTTPClient(dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *httpClient {
++	transport := &chimerah2.Transport{
++		DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
++			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig)
++		},
++		IdleConnTimeout: xnet.ConnIdleTimeout,
++		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
++		ReadIdleTimeout:    0,
++		DisableCompression: true,
++	}
++	client := &http.Client{
++		Transport: transport,
++		CheckRedirect: func(*http.Request, []*http.Request) error {
++			return http.ErrUseLastResponse
++		},
++	}
++	return &httpClient{client: client}
++}
++
++func getHTTPClient(dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *http.Client {
++	key := clientKey{settings: streamSettings, dest: dest.String()}
++	if cached, ok := clientPool.Load(key); ok {
++		return cached.(*httpClient).client
++	}
++	built := newHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
++	actual, _ := clientPool.LoadOrStore(key, built)
++	return actual.(*httpClient).client
++}
++
++func buildRequest(ctx context.Context, authority string, cfg *Config, body io.Reader) (*http.Request, error) {
++	requestURL := url.URL{
++		Scheme:   "https",
++		Host:     authority,
++		Path:     cfg.GetNormalizedPath(),
++		RawQuery: cfg.GetNormalizedQuery(),
++	}
++	req, err := http.NewRequestWithContext(ctx, http.MethodPost, requestURL.String(), body)
++	if err != nil {
++		return nil, err
++	}
++	req.Host = authority
++	header := cfg.RequestHeaders()
++	utils.TryDefaultHeadersWith(header, "fetch")
++	if header.Get("Content-Type") == "" {
++		header.Set("Content-Type", "application/octet-stream")
++	}
++	if cfg.Token != "" {
++		header.Set("Authorization", "Bearer "+cfg.Token)
++	}
++	req.Header = header
++	return req, nil
++}
++
++func Dial(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
++	cfg, ok := streamSettings.ProtocolSettings.(*Config)
++	if !ok || cfg == nil {
++		return nil, errors.New("chimera: missing protocol settings")
++	}
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++	tlsConfig, err := strictTLSConfig(streamSettings)
++	if err != nil {
++		return nil, err
++	}
++	authority := requestAuthority(dest, cfg, tlsConfig)
++	gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
++	if err := verifyStrictAuthority(gotlsConfig, authority); err != nil {
++		return nil, err
++	}
++	client := getHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
++
++	upReader, upWriter := newUploadPipe()
++	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	req, err := buildRequest(reqCtx, authority, cfg, upReader)
++	if err != nil {
++		cancel()
++		upReader.Close()
++		upWriter.Close()
++		return nil, err
++	}
++	connCh := make(chan httptrace.GotConnInfo, 1)
++	req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
++		GotConn: func(info httptrace.GotConnInfo) {
++			select {
++			case connCh <- info:
++			default:
++			}
++		},
++	}))
++	type response struct {
++		resp *http.Response
++		err  error
++	}
++	respCh := make(chan response, 1)
++	go func() {
++		resp, err := client.Do(req)
++		respCh <- response{resp: resp, err: err}
++	}()
++	var result response
++	select {
++	case <-ctx.Done():
++		cancel()
++		upReader.Close()
++		upWriter.Close()
++		go func() {
++			if res := <-respCh; res.resp != nil {
++				res.resp.Body.Close()
++			}
++		}()
++		return nil, ctx.Err()
++	case result = <-respCh:
++	}
++	if result.err != nil {
++		cancel()
++		upReader.Close()
++		upWriter.Close()
++		return nil, result.err
++	}
++	if result.resp.ProtoMajor != 2 || result.resp.StatusCode != http.StatusOK {
++		io.Copy(io.Discard, io.LimitReader(result.resp.Body, 4096))
++		result.resp.Body.Close()
++		cancel()
++		upReader.Close()
++		upWriter.Close()
++		if result.resp.ProtoMajor != 2 {
++			return nil, errors.New("chimera: server did not use HTTP/2")
++		}
++		return nil, errors.New("chimera: unexpected HTTP status ", result.resp.StatusCode)
++	}
++	var remoteAddr, localAddr net.Addr
++	select {
++	case info := <-connCh:
++		remoteAddr = info.Conn.RemoteAddr()
++		localAddr = info.Conn.LocalAddr()
++	default:
++	}
++	errors.LogInfo(ctx, "Chimera is dialing ", authority, cfg.GetNormalizedPath())
++	return stat.Connection(&splitConn{
++		writer: upWriter,
++		reader: result.resp.Body,
++		cancel: cancel,
++		remote: remoteAddr,
++		local:  localAddr,
++	}), nil
++}
++
++func init() {
++	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
++}
+diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
+new file mode 100644
+index 0000000..d8c5263
+--- /dev/null
++++ b/transport/internet/chimera/hub.go
+@@ -0,0 +1,220 @@
++package chimera
++
++import (
++	"context"
++	"crypto/subtle"
++	gotls "crypto/tls"
++	stderrors "errors"
++	"io"
++	"net"
++	"net/http"
++	"sync"
++	"time"
++
++	"github.com/xtls/xray-core/common"
++	"github.com/xtls/xray-core/common/errors"
++	xnet "github.com/xtls/xray-core/common/net"
++	http_proto "github.com/xtls/xray-core/common/protocol/http"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/reality"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	"github.com/xtls/xray-core/transport/internet/tls"
++)
++
++type requestHandler struct {
++	config         *Config
++	path           string
++	addConn        internet.ConnHandler
++	socketSettings *internet.SocketConfig
++}
++
++func (h *requestHandler) validHost(requestHost string) bool {
++	return h.config.Host == "" || internet.IsValidHTTPHost(requestHost, h.config.Host)
++}
++
++func (h *requestHandler) authorized(request *http.Request) bool {
++	if h.config.Token == "" {
++		return true
++	}
++	values := request.Header.Values("Authorization")
++	if len(values) != 1 {
++		return false
++	}
++	expected := "Bearer " + h.config.Token
++	return subtle.ConstantTimeCompare([]byte(values[0]), []byte(expected)) == 1
++}
++
++// unreachable returns exactly the same 404 as the web server for unknown paths:
++// a probe cannot distinguish a relay endpoint from missing content.
++func (h *requestHandler) reject(w http.ResponseWriter, r *http.Request) {
++	http.NotFound(w, r)
++}
++
++func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
++	if request.ProtoMajor != 2 || request.Method != http.MethodPost ||
++		request.URL.Path != h.path || !h.validHost(request.Host) || !h.authorized(request) {
++		h.reject(writer, request)
++		return
++	}
++
++	writer.Header().Set("Content-Type", "application/octet-stream")
++	writer.Header().Set("Cache-Control", "no-store")
++	writer.Header().Set("X-Accel-Buffering", "no")
++	writer.WriteHeader(http.StatusOK)
++	flusher, _ := writer.(http.Flusher)
++	if flusher != nil {
++		flusher.Flush()
++	}
++
++	remoteAddr, err := net.ResolveTCPAddr("tcp", request.RemoteAddr)
++	if err != nil {
++		remoteAddr = &net.TCPAddr{}
++	}
++	var remote net.Addr = remoteAddr
++	if h.socketSettings != nil {
++		remote = http_proto.ApplyTrustedXForwardedFor(request.Header, h.socketSettings.TrustedXForwardedFor, remote)
++	}
++	var local net.Addr
++	if addr, ok := request.Context().Value(http.LocalAddrContextKey).(net.Addr); ok {
++		local = addr
++	}
++
++	response := newResponseConn(writer, flusher)
++	conn := &splitConn{
++		writer: response,
++		reader: request.Body,
++		remote: remote,
++		local:  local,
++	}
++	h.addConn(stat.Connection(conn))
++
++	select {
++	case <-request.Context().Done():
++	case <-response.done:
++	}
++	conn.Close()
++}
++
++type responseConn struct {
++	mu      sync.Mutex
++	writer  http.ResponseWriter
++	flusher http.Flusher
++	done    chan struct{}
++	closed  bool
++}
++
++func newResponseConn(writer http.ResponseWriter, flusher http.Flusher) *responseConn {
++	return &responseConn{writer: writer, flusher: flusher, done: make(chan struct{})}
++}
++
++func (c *responseConn) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if c.closed {
++		return 0, io.ErrClosedPipe
++	}
++	n, err := c.writer.Write(p)
++	if err == nil && c.flusher != nil {
++		c.flusher.Flush()
++	}
++	return n, err
++}
++
++func (c *responseConn) Close() error {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	if !c.closed {
++		c.closed = true
++		close(c.done)
++	}
++	return nil
++}
++
++type Listener struct {
++	server *http.Server
++	ln     net.Listener
++}
++
++func Listen(ctx context.Context, address xnet.Address, port xnet.Port,
++	streamSettings *internet.MemoryStreamConfig, addConn internet.ConnHandler) (internet.Listener, error) {
++	cfg, ok := streamSettings.ProtocolSettings.(*Config)
++	if !ok || cfg == nil {
++		return nil, errors.New("chimera: missing protocol settings")
++	}
++	if err := cfg.Validate(); err != nil {
++		return nil, err
++	}
++	if reality.ConfigFromStreamSettings(streamSettings) != nil {
++		return nil, errors.New("chimera: REALITY is not supported; use security tls or none")
++	}
++	if streamSettings.SocketSettings == nil {
++		streamSettings.SocketSettings = &internet.SocketConfig{}
++	}
++
++	var addr net.Addr
++	if port == xnet.Port(0) {
++		addr = &net.UnixAddr{Name: address.Domain(), Net: "unix"}
++	} else {
++		addr = &net.TCPAddr{IP: address.IP(), Port: int(port)}
++	}
++	var ln net.Listener
++	var err error
++	if streamSettings.FinalMask != nil {
++		ln, err = streamSettings.FinalMask.Listen(ctx, addr)
++	} else {
++		ln, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
++	}
++	if err != nil {
++		return nil, errors.New("failed to listen ", addr.Network(), " for Chimera on ", address, ":", port).Base(err)
++	}
++	if tlsConfig := tls.ConfigFromStreamSettings(streamSettings); tlsConfig != nil {
++		if gotlsConfig := tlsConfig.GetTLSConfig(); gotlsConfig != nil {
++			gotlsConfig = gotlsConfig.Clone()
++			// The browser ClientHello offers TLS 1.3; the relay must select 1.2
++			// before the client sends any HTTP request.
++			gotlsConfig.MinVersion = gotls.VersionTLS12
++			gotlsConfig.MaxVersion = gotls.VersionTLS12
++			ln = gotls.NewListener(ln, gotlsConfig)
++		}
++	}
++
++	handler := &requestHandler{
++		config:         cfg,
++		path:           cfg.GetNormalizedPath(),
++		addConn:        addConn,
++		socketSettings: streamSettings.SocketSettings,
++	}
++	protocols := new(http.Protocols)
++	protocols.SetHTTP1(true)
++	protocols.SetHTTP2(true)
++	protocols.SetUnencryptedHTTP2(true)
++	server := &http.Server{
++		Handler:           handler,
++		ReadHeaderTimeout: 4 * time.Second,
++		MaxHeaderBytes:    cfg.GetNormalizedMaxHeaderBytes(),
++		Protocols:         protocols,
++	}
++	listener := &Listener{server: server, ln: ln}
++	go func() {
++		if err := server.Serve(ln); err != nil && !stderrors.Is(err, http.ErrServerClosed) {
++			errors.LogErrorInner(ctx, err, "failed to serve Chimera")
++		}
++	}()
++	return listener, nil
++}
++
++func (l *Listener) Addr() net.Addr {
++	return l.ln.Addr()
++}
++
++func (l *Listener) Close() error {
++	err := l.server.Close()
++	if err != nil && !stderrors.Is(err, http.ErrServerClosed) {
++		return err
++	}
++	return nil
++}
++
++func init() {
++	common.Must(internet.RegisterTransportListener(protocolName, Listen))
++}
+diff --git a/transport/internet/chimera/upload_pipe.go b/transport/internet/chimera/upload_pipe.go
+new file mode 100644
+index 0000000..d35efe7
+--- /dev/null
++++ b/transport/internet/chimera/upload_pipe.go
+@@ -0,0 +1,51 @@
++package chimera
++
++import (
++	"errors"
++	"io"
++	"net"
++	"os"
++	"time"
++)
++
++// chimeraUploadReader coalesces bulk writes after the first large write so the
++// HTTP/2 DATA layer sees fewer small TLS records. Startup and interactive
++// writes pass through unchanged. This mirrors the measured Hray upload pipe.
++type chimeraUploadReader struct {
++	net.Conn
++	bulk bool
++}
++
++func newUploadPipe() (io.ReadCloser, io.WriteCloser) {
++	reader, writer := net.Pipe()
++	return &chimeraUploadReader{Conn: reader}, writer
++}
++
++func (r *chimeraUploadReader) Read(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	if err := r.SetReadDeadline(time.Time{}); err != nil {
++		// net.Pipe rejects deadline changes once either end closes.
++		return r.Conn.Read(p)
++	}
++	n, err := r.Conn.Read(p)
++	if err != nil || n == len(p) {
++		return n, err
++	}
++	// Pass startup and interactive writes through until the first large write.
++	// Keep batching thereafter: a read may start with the tail of a prior write.
++	r.bulk = r.bulk || n >= 4096
++	if !r.bulk {
++		return n, nil
++	}
++	// Wait for more bytes only after the first write, and bound the whole batch.
++	if err := r.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
++		return n, nil
++	}
++	m, err := io.ReadFull(r.Conn, p[n:])
++	if errors.Is(err, os.ErrDeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) {
++		err = nil
++	}
++	return n + m, err
++}

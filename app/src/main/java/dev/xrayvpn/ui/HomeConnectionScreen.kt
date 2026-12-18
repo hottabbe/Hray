@@ -1684,6 +1684,7 @@ private fun protocolTag(profile: VlessProfile): String {
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
+        VlessTransport.CHIMERA -> "Chimera"
     }
     return listOfNotNull(security, transport).joinToString(" · ").ifEmpty { "VLESS" }
 }
@@ -1697,6 +1698,7 @@ private fun nodeTechnicalLine(profile: VlessProfile): String {
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
+        VlessTransport.CHIMERA -> "Chimera"
     }
     return "VLESS · $transport · $security · JSON+"
 }

@@ -249,13 +249,16 @@ internal object XrayJsonSubscription {
         var grpcOverrides: GrpcSettings? = null
         var xhttpOverrides: XhttpSettings? = null
         var mkcp: MkcpSettings? = null
+        var chimeraOverrides: ChimeraSettings? = null
         val query = section(Rejection.TRANSPORT) {
             Object(stream.fields - setOf("sockopt", "finalmask")).connectionOptions(
-                { grpcOverrides = it }, { xhttpOverrides = it }, { mkcp = it },
+                { grpcOverrides = it }, { xhttpOverrides = it }, { mkcp = it }, { chimeraOverrides = it },
             )
         }
         query["flow"] = flow
-        if (query["type"] in setOf("ws", "websocket", "xhttp", "splithttp", "httpupgrade") && query["host"].isNullOrEmpty()) {
+        if (query["type"] in setOf("ws", "websocket", "xhttp", "splithttp", "httpupgrade", "chimera") &&
+            query["host"].isNullOrEmpty()
+        ) {
             // The app writes an explicit normalized SNI even when the source omitted it.
             // Keep brackets on an inherited IPv6 HTTP authority, and keep a trailing dot.
             val inheritedHost = query["sni"].orEmpty().ifEmpty { address }
@@ -266,6 +269,7 @@ internal object XrayJsonSubscription {
             SubscriptionParser.validatedProfile(
                 address, endpoint.int("port"), account.string("id"), query, name, VlessSourceFormat.XRAY_JSON, grpcOverrides,
                 stream.obj("wsSettings")?.int("heartbeatPeriod") ?: 0, xhttpOverrides, mkcp,
+                chimeraSettings = chimeraOverrides,
             ) ?: throw UnsupportedConfig
         }
         return SubscriptionNode(tag, profile, socketDialer.ifEmpty { legacyDialer }.ifEmpty { null }, fragment, socketStrategy)
@@ -333,6 +337,7 @@ internal object XrayJsonSubscription {
         readGrpcOverrides: (GrpcSettings) -> Unit,
         readXhttpSettings: (XhttpSettings) -> Unit,
         readMkcpSettings: (MkcpSettings) -> Unit,
+        readChimeraSettings: (ChimeraSettings) -> Unit,
     ): MutableMap<String, String> {
         val network = oneString("network", "method").lowercase(Locale.ROOT).ifEmpty { "tcp" }
         val security = string("security").lowercase(Locale.ROOT)
@@ -431,6 +436,17 @@ internal object XrayJsonSubscription {
                         throw UnsupportedConfig
                     }
                 }
+            }
+            "chimera" -> {
+                only("network", "method", "security", securityField, "chimeraSettings")
+                val settings = try {
+                    ChimeraSettings.read(obj("chimeraSettings"))
+                } catch (_: UnsupportedXhttp) {
+                    throw UnsupportedConfig
+                } ?: ChimeraSettings()
+                options["host"] = settings.host
+                options["path"] = settings.path
+                readChimeraSettings(settings)
             }
             "grpc" -> {
                 only("network", "method", "security", securityField, "grpcSettings")

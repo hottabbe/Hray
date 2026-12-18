@@ -1,5 +1,6 @@
 package dev.xrayvpn.vpn
 
+import dev.xrayvpn.profiles.ChimeraSettings
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MkcpSettings
@@ -137,6 +138,70 @@ class XrayConfigInstrumentedTest {
             .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
         assertEquals("chimera-16kb", enabled.getString("mode"))
         assertEquals("/api/stream/16kb/?site=1", enabled.getString("path"))
+    }
+
+    @Test
+    fun standaloneChimeraTransportBuildsStrictTls12H2ConfigWithoutLegacyXhttpFields() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.CHIMERA,
+            alpn = listOf("h2"),
+            transportHost = "relay.example",
+            transportPath = "/api/stream/",
+            chimeraSettings = ChimeraSettings(
+                host = "relay.example", path = "/api/stream/", bearerToken = "test-credential",
+            ),
+        )
+        val proxy = JSONObject(XrayConfig.create(endpoint)).proxy()
+        val stream = proxy.getJSONObject("streamSettings")
+        val tls = stream.getJSONObject("tlsSettings")
+        assertEquals("chimera", stream.getString("network"))
+        assertEquals("tls", stream.getString("security"))
+        assertEquals("yandex", tls.getString("fingerprint"))
+        assertEquals("1.2", tls.getString("minVersion"))
+        assertEquals("1.2", tls.getString("maxVersion"))
+        assertEquals("h2", tls.getJSONArray("alpn").getString(0))
+        assertEquals(8_000, stream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        val chimera = stream.getJSONObject("chimeraSettings")
+        assertEquals("relay.example", chimera.getString("host"))
+        assertEquals("/api/stream/", chimera.getString("path"))
+        assertEquals("test-credential", chimera.getString("token"))
+        assertFalse(stream.has("xhttpSettings"))
+        assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(endpoint.copy(alpn = listOf("h3")))
+        }
+    }
+
+    @Test
+    fun standaloneChimeraCascadeKeepsEdgeReality13AndProxiesThroughChimeraRelay() {
+        val body = """
+            {"outbounds":[
+              {"tag":"edge","protocol":"vless",
+               "settings":{"address":"edge.example","port":443,
+                 "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
+               "streamSettings":{"network":"tcp","security":"reality","sockopt":{"dialerProxy":"relay"},
+                 "realitySettings":{"serverName":"cover.example","fingerprint":"chrome",
+                    "publicKey":"AQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","shortId":"0123456789abcdef"}}},
+              {"tag":"relay","protocol":"vless",
+               "settings":{"address":"relay.example","port":443,
+                 "id":"00000000-0000-4000-8000-000000000002","encryption":"none"},
+               "streamSettings":{"network":"chimera","security":"tls",
+                 "tlsSettings":{"serverName":"relay.example","fingerprint":"yandex","alpn":["h2"]},
+                 "chimeraSettings":{"path":"/api/stream/","token":"relay-token"}}}
+            ]}
+        """.trimIndent()
+        val profile = SubscriptionParser.parse(body).single()
+        val outbounds = JSONObject(XrayConfig.create(profile)).getJSONArray("outbounds")
+        val edge = outbounds.getJSONObject(0).getJSONObject("streamSettings")
+        val relay = outbounds.getJSONObject(1).getJSONObject("streamSettings")
+        assertEquals("reality", edge.getString("security"))
+        assertFalse(edge.has("tlsSettings"))
+        assertEquals("relay", edge.getJSONObject("sockopt").getString("dialerProxy"))
+        assertEquals("chimera", relay.getString("network"))
+        assertEquals("yandex", relay.getJSONObject("tlsSettings").getString("fingerprint"))
+        assertEquals("1.2", relay.getJSONObject("tlsSettings").getString("maxVersion"))
+        assertEquals(8_000, relay.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertEquals("relay-token", relay.getJSONObject("chimeraSettings").getString("token"))
     }
 
     @Test

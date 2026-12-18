@@ -20,7 +20,7 @@ internal enum class JournalPhase {
 internal enum class JournalFailureStage { ServiceLaunch, Foreground, RequestMissing, Consent, Interface, NativeStartup, NativeShutdown }
 internal enum class JournalFailureKind { Rejected, Permission, InvalidInput, Runtime, Linkage }
 internal enum class JournalLan { RoutedThroughVpn, Bypassed, BypassUnsupported }
-internal enum class JournalTransport { Tcp, WebSocket, XHttp, Other }
+internal enum class JournalTransport { Tcp, WebSocket, XHttp, Chimera, Other }
 internal enum class JournalSecurity { Tls, Reality, Other }
 internal enum class JournalChimera(val label: String) {
     Off("off"), A1("A1"), A2("A2"), Breaker("16KB-Breaker"),

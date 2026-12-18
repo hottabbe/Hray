@@ -1,5 +1,6 @@
 package dev.xrayvpn.vpn
 
+import dev.xrayvpn.profiles.ChimeraSettings
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.SubscriptionFragment
@@ -49,11 +50,13 @@ internal object XrayConfig {
                 val dialer = node.dialerTag?.let(tags::getValue)
                 val relay = nodesByTag[node.dialerTag]
                 val overTls12Relay = relay != null && relay.dialerTag == null &&
-                    (relay.profile.transport == VlessTransport.TCP || relay.profile.isHttp2Tls) &&
+                    (relay.profile.transport == VlessTransport.TCP ||
+                        relay.profile.transport == VlessTransport.CHIMERA || relay.profile.isHttp2Tls) &&
                     relay.profile.security == "tls" && relay.profile.flow.isEmpty()
                 val local = when {
                     node.tag == plan.defaultTag -> options
-                    options.requireOuterTls12 && dialer == null && node.profile.isHttp2Tls ->
+                    (options.requireOuterTls12 || node.profile.transport == VlessTransport.CHIMERA) &&
+                        dialer == null && node.profile.isHttp2Tls ->
                         CoreTrafficOptions(
                             tcpUserTimeoutMs = options.tcpUserTimeoutMs,
                             chimeraEnabled = options.chimeraEnabled,
@@ -219,8 +222,12 @@ internal object XrayConfig {
     ): JSONObject {
         val needsTls13 = profile.security == "reality" || profile.flow.isNotEmpty()
         val retainInnerTls13 = overTls12Relay && needsTls13 && profile.transport == VlessTransport.TCP
-        if (forceTls12) {
+        val strictTls = forceTls12 || profile.transport == VlessTransport.CHIMERA
+        if (strictTls) {
             when {
+                profile.transport == VlessTransport.CHIMERA &&
+                    (profile.security != "tls" || profile.flow.isNotEmpty()) ->
+                    throw Tls12IncompatibleProfile("Chimera работает только как XHTTP-подобный TLS 1.2 + HTTP/2", "Chimera")
                 needsTls13 && !retainInnerTls13 -> throw Tls12IncompatibleProfile(
                     "${if (profile.security == "reality") "REALITY" else "Vision"} требует TLS 1.3; " +
                         "для внешнего TLS 1.2 нужен TLS-ретранслятор (TCP или XHTTP через HTTP/2).",
@@ -268,6 +275,9 @@ internal object XrayConfig {
                     effective.wireFields().forEach { (key, value) -> put(key, value) }
                 })
             }
+            VlessTransport.CHIMERA -> {
+                stream.put("network", "chimera")
+            }
             VlessTransport.GRPC -> {
                 val grpc = advanced.grpcFor(requireNotNull(profile.grpc), primary = tag == "proxy")
                 stream.put("network", "grpc")
@@ -280,14 +290,24 @@ internal object XrayConfig {
             }
         }
         val settings = json("serverName" to profile.serverName)
-        val clampTls = forceTls12 && !retainInnerTls13
+        val clampTls = strictTls && !retainInnerTls13
         val browserTls12 = clampTls && profile.isHttp2Tls
         val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
         val chimeraRelay = browserTls12 && dialer == null && profile.supportsChimera
         if (relayToken.isNotEmpty() && !chimeraRelay) {
             throw Tls12IncompatibleProfile("токен ретранслятора требует XHTTP поверх TLS 1.2 и HTTP/2", "Chimera")
         }
-        if (browserTls12) {
+        if (browserTls12 && profile.transport == VlessTransport.CHIMERA) {
+            val chimera = profile.chimeraSettings ?: ChimeraSettings()
+            val host = chimera.host.ifEmpty { profile.transportHost.ifEmpty { profile.serverName } }
+            val path = chimera.path.ifEmpty { profile.transportPath.ifEmpty { "/" } }
+            stream.put("chimeraSettings", JSONObject().apply {
+                put("host", host)
+                put("path", path)
+                if (chimera.bearerToken.isNotEmpty()) put("token", chimera.bearerToken)
+                if (chimera.maxHeaderBytes > 0) put("maxHeaderBytes", chimera.maxHeaderBytes)
+            })
+        } else if (browserTls12) {
             val xhttp = stream.getJSONObject("xhttpSettings")
             val xmux = xhttp.optJSONObject("xmux") ?: JSONObject().also { xhttp.put("xmux", it) }
             xmux.put("hKeepAlivePeriod", -1)

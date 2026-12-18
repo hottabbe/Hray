@@ -132,6 +132,7 @@ object SubscriptionParser {
         webSocketHeartbeatSeconds: Int = 0,
         xhttpSettings: XhttpSettings? = null,
         mkcp: MkcpSettings? = null,
+        chimeraSettings: ChimeraSettings? = null,
     ): VlessProfile? {
         if (!uuidPattern.matches(rawUuid) || port !in 1..65535) return null
         if (query.values.any { it.length > MAX_LINK_CHARS || hasUnsafeCharacters(it) }) return null
@@ -145,6 +146,7 @@ object SubscriptionParser {
             "grpc" -> VlessTransport.GRPC
             "httpupgrade" -> VlessTransport.HTTP_UPGRADE
             "kcp", "mkcp" -> VlessTransport.MKCP
+            "chimera" -> VlessTransport.CHIMERA
             else -> return null
         }
         if ((query["headerType"] ?: "none") != "none") return null
@@ -158,6 +160,7 @@ object SubscriptionParser {
         val flow = query["flow"].orEmpty()
         val security = query["security"] ?: return null
         if (security !in setOf("none", "tls", "reality")) return null
+        if (transport == VlessTransport.CHIMERA && (security != "tls" || flow.isNotEmpty())) return null
         if (transport == VlessTransport.MKCP && (security == "reality" || !query["fp"].isNullOrEmpty())) return null
         if (flow.isNotEmpty() && (flow != "xtls-rprx-vision" || transport != VlessTransport.TCP || security == "none")) {
             return null
@@ -211,8 +214,11 @@ object SubscriptionParser {
         val serverName = query["sni"]?.takeIf { it.isNotEmpty() }?.let {
             normalizeHost(it) ?: return null
         } ?: if (security == "tls" || security == "none") host else return null
-        val fingerprint = query["fp"].orEmpty().ifEmpty { if (security == "reality") "chrome" else "" }
+        val fingerprint = query["fp"].orEmpty().ifEmpty {
+            if (security == "reality") "chrome" else if (transport == VlessTransport.CHIMERA) "yandex" else ""
+        }
         if (!validFingerprint(fingerprint, reality = security == "reality")) return null
+        if (transport == VlessTransport.CHIMERA && fingerprint != "yandex") return null
 
         val publicKey: String
         val shortId: String
@@ -239,6 +245,7 @@ object SubscriptionParser {
                 if (alpn.size != alpn.toSet().size || alpn.any { it != "h2" && it != "http/1.1" }) return null
                 if (usesHttp1Upgrade && "h2" in alpn) return null
                 if (transport == VlessTransport.GRPC && alpn.isNotEmpty() && alpn != listOf("h2")) return null
+                if (transport == VlessTransport.CHIMERA && alpn.isNotEmpty() && alpn != listOf("h2")) return null
             }
             "none" -> {
                 if (listOf("sni", "pbk", "sid", "fp", "alpn").any { !query[it].isNullOrEmpty() }) {
@@ -260,6 +267,14 @@ object SubscriptionParser {
         if (webSocketHeartbeatSeconds !in 0..MAX_WEB_SOCKET_HEARTBEAT_SECONDS ||
             (webSocketHeartbeatSeconds != 0 && transport != VlessTransport.WEBSOCKET)
         ) return null
+        val effectiveChimera = if (transport == VlessTransport.CHIMERA) {
+            ChimeraSettings(
+                host = transportHost,
+                path = transportPath,
+                bearerToken = chimeraSettings?.bearerToken.orEmpty(),
+                maxHeaderBytes = chimeraSettings?.maxHeaderBytes ?: 0,
+            )
+        } else null
         val advanced = mutableListOf<String>()
         val verificationKey = if (mldsa65Verify.isEmpty()) "" else {
             if (!mldsa65KeyPattern.matches(mldsa65Verify)) return null
@@ -272,6 +287,10 @@ object SubscriptionParser {
             transport == VlessTransport.TCP && !xudp -> Unit
             transport == VlessTransport.XHTTP && xhttpSettings?.isEmpty == false -> advanced += listOf(
                 transport.name, transportHost, transportPath, xhttpMode, xudp.toString(), xhttpSettings.signature(),
+            )
+            transport == VlessTransport.CHIMERA -> advanced += listOf(
+                transport.name, transportHost, transportPath, xudp.toString(),
+                requireNotNull(effectiveChimera).signature(),
             )
             webSocketHeartbeatSeconds != 0 -> advanced += listOf(transport.name, transportHost, transportPath,
                 xhttpMode, xudp.toString(), webSocketHeartbeatSeconds.toString())
@@ -290,6 +309,7 @@ object SubscriptionParser {
             if (transport == VlessTransport.MKCP) mkcp ?: MkcpSettings() else null,
             realitySpiderPath = spiderPath.takeUnless { it == "/" }.orEmpty(),
             realityMldsa65Verify = verificationKey,
+            chimeraSettings = effectiveChimera,
         )
     }
 

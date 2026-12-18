@@ -240,6 +240,7 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
         vless.firstOrNull { it.optString("tag") == dialerTag }?.optJSONObject("streamSettings")
     val relayTls = relay?.optJSONObject("tlsSettings")
     val chimera = when {
+        relay?.optString("network") == "chimera" -> if (dialerTag.isNotEmpty()) JournalChimera.A2 else JournalChimera.A1
         relay?.optString("network") != "xhttp" || relayTls?.optString("fingerprint") != "yandex" ||
             relayTls.optString("minVersion") != "1.2" || relayTls.optString("maxVersion") != "1.2" ||
             relayTls.optJSONArray("alpn")?.optString(0) != "h2" -> JournalChimera.Off
@@ -257,6 +258,7 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
             "tcp" -> JournalTransport.Tcp
             "ws" -> JournalTransport.WebSocket
             "xhttp" -> JournalTransport.XHttp
+            "chimera" -> JournalTransport.Chimera
             else -> JournalTransport.Other
         },
         security = when (stream?.optString("security")) {

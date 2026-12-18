@@ -83,6 +83,49 @@ class XrayJsonSubscriptionTest {
         assertTrue(SubscriptionParser.parse(relay("{}", mode = "chimera-16kb")).isEmpty())
     }
 
+    @Test
+    fun importsStandaloneChimeraTransportWithItsOwnSettings() {
+        fun chimera(settings: String) =
+            config(outbound(stream = """$tls,"network":"chimera","chimeraSettings":$settings"""))
+        val profile = SubscriptionParser.parse(chimera("""{"path":"/api/stream/","token":"relay-token"}""")).single()
+        assertEquals(VlessTransport.CHIMERA, profile.transport)
+        assertEquals("cert.example", profile.serverName)
+        assertEquals("", profile.transportHost)
+        assertEquals("yandex", profile.fingerprint)
+        assertEquals("tls", profile.security)
+        assertEquals("/api/stream/", profile.transportPath)
+        assertEquals("relay-token", profile.chimeraSettings?.bearerToken)
+        assertFalse(profile.canShareLink)
+        assertFalse(profile.toString().contains("relay-token"))
+        assertFalse(profile.chimeraSettings.toString().contains("relay-token"))
+
+        val viaHeader = SubscriptionParser.parse(chimera(
+            """{"host":"Relay.Example","path":"/api/stream/","headers":{"Authorization":"Bearer header-token"}}""",
+        )).single()
+        assertEquals("relay.example", viaHeader.transportHost)
+        assertEquals("relay.example", viaHeader.chimeraSettings?.host)
+        assertEquals("header-token", viaHeader.chimeraSettings?.bearerToken)
+
+        assertTrue(SubscriptionParser.parse(chimera(
+            """{"path":"/api/stream/","token":"a","headers":{"Authorization":"Bearer b"}}""",
+        )).isEmpty())
+        assertTrue(SubscriptionParser.parse(chimera("""{"mode":"stream-one"}""")).isEmpty())
+        assertTrue(SubscriptionParser.parse(chimera(
+            """{"path":"/api/stream/","token":"a\r\nX: y"}""",
+        )).isEmpty())
+        assertTrue(SubscriptionParser.parse(chimera(
+            """{"path":"relative"}""",
+        )).isEmpty())
+        val wrongFingerprint = config(outbound(stream = """"security":"tls",
+            "tlsSettings":{"serverName":"cert.example","fingerprint":"chrome","alpn":["h2"]},
+            "network":"chimera","chimeraSettings":{"path":"/api/stream/"}"""))
+        assertTrue(SubscriptionParser.parse(wrongFingerprint).isEmpty())
+        val reality = config(outbound(stream = """"security":"reality",
+            "realitySettings":{"serverName":"cover.example","password":"$key","shortId":"ab","fingerprint":"chrome"},
+            "network":"chimera","chimeraSettings":{"path":"/api/stream/"}"""))
+        assertTrue(SubscriptionParser.parse(reality).isEmpty())
+    }
+
     private val uuid = "123e4567-e89b-12d3-a456-426614174000"
     private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
     private val node = """{"address":"Edge.Example","port":443,"users":[{"id":"$uuid","encryption":"none"}]}"""
@@ -607,7 +650,7 @@ class XrayJsonSubscriptionTest {
             "mode=full; profiles=5; sections=0; rejected=0",
             "protocol: vless=5",
             "security: reality=2, tls=2, none=1",
-            "transport: GRPC=1, MKCP=1, TCP=1, WEBSOCKET=1, XHTTP=1, HTTP_UPGRADE=0",
+            "transport: GRPC=1, MKCP=1, TCP=1, WEBSOCKET=1, XHTTP=1, CHIMERA=0, HTTP_UPGRADE=0",
             "flow: absent=5, present=0",
             "fingerprint: absent=3, present=2",
             "xhttp mode: packet-up=1",

@@ -1,0 +1,40 @@
+{
+  "remarks": "${CHIMERA_HOST} · Chimera A2",
+  "outbounds": [
+    {
+      "tag": "edge",
+      "protocol": "vless",
+      "settings": {"vnext": [{
+        "address": "${CHIMERA_EDGE_IP}",
+        "port": ${CHIMERA_EDGE_PORT},
+        "users": [{"id": "${CHIMERA_EDGE_UUID}", "encryption": "none"}]
+      }]},
+      "streamSettings": {
+        "network": "tcp",
+        "security": "reality",
+        "sockopt": {"dialerProxy": "relay"},
+        "realitySettings": {
+          "serverName": "${CHIMERA_EDGE_NAME}",
+          "fingerprint": "chrome",
+          "password": "${CHIMERA_EDGE_PUBLIC_KEY}",
+          "shortId": "${CHIMERA_EDGE_SHORT_ID}"
+        }
+      }
+    },
+    {
+      "tag": "relay",
+      "protocol": "vless",
+      "settings": {"vnext": [{
+        "address": "${CHIMERA_HOST}",
+        "port": 443,
+        "users": [{"id": "${CHIMERA_RELAY_UUID}", "encryption": "none"}]
+      }]},
+      "streamSettings": {
+        "network": "chimera",
+        "security": "tls",
+        "tlsSettings": {"serverName": "${CHIMERA_HOST}", "fingerprint": "yandex", "alpn": ["h2"]},
+        "chimeraSettings": {"host": "${CHIMERA_HOST}", "path": "/api/stream/", "token": "${CHIMERA_HTTP_TOKEN}"}
+      }
+    }
+  ]
+}

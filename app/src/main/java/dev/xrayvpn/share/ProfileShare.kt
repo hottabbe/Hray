@@ -23,6 +23,7 @@ object ProfileShare {
             VlessTransport.GRPC -> "grpc"
             VlessTransport.HTTP_UPGRADE -> "httpupgrade"
             VlessTransport.MKCP -> "kcp"
+            VlessTransport.CHIMERA -> "chimera"
         }
         appendParameter("type", type)
         appendParameter("security", profile.security)

@@ -552,6 +552,7 @@ internal fun VlessProfile.summary(): String {
         VlessTransport.GRPC -> "gRPC"
         VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
         VlessTransport.MKCP -> "mKCP"
+        VlessTransport.CHIMERA -> "Chimera"
     }
     val format = when {
         subscriptionPlan != null -> "JSON+"
