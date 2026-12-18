@@ -427,7 +427,6 @@ internal fun VpnScreen(
                                     model.trafficSettings, model::saveTraffic,
                                     proMode = lastTrafficProMode[0],
                                     networkPreset = model.networkPreset, onPresetSelected = model::applyNetworkPreset,
-                                    showChimeraOptions = selectedProfile?.chimeraMode != null,
                                 )
                                 ROUTE_APP_HUB -> UnifiedAppHubScreen(
                                     routing = model.appRouting,

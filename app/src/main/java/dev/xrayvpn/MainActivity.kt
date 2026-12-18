@@ -34,6 +34,7 @@ import dev.xrayvpn.profiles.NodeProbe
 import dev.xrayvpn.profiles.NodeProbeResult
 import dev.xrayvpn.profiles.SubscriptionParser
 import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.chimeraBreakerConfigured
 import dev.xrayvpn.profiles.isA2RealityCandidate
 import dev.xrayvpn.profiles.withA2Reality
 import dev.xrayvpn.profiles.XrayJsonSubscription
@@ -64,7 +65,7 @@ import dev.xrayvpn.vpn.ConnectionTuning
 import dev.xrayvpn.vpn.AppTcpPolicy
 import dev.xrayvpn.vpn.StatusNotification
 import dev.xrayvpn.vpn.SwitchResult
-import dev.xrayvpn.vpn.Tls12IncompatibleProfile
+import dev.xrayvpn.vpn.ChimeraProfileIncompatible
 import dev.xrayvpn.vpn.TraceLayer
 import dev.xrayvpn.vpn.TraceLevel
 import dev.xrayvpn.vpn.TraceLogger
@@ -198,7 +199,7 @@ class MainActivity : ComponentActivity() {
         val traffic = model.trafficSettings
         try {
             TraceLogger.measure(TraceLayer.ADAPTER, "profile_options_validate") { traffic.core.validateFor(profile) }
-        } catch (error: Tls12IncompatibleProfile) {
+        } catch (error: ChimeraProfileIncompatible) {
             model.error = error.message
             return
         } catch (_: IllegalArgumentException) {
@@ -228,7 +229,7 @@ class MainActivity : ComponentActivity() {
                 model.pendingRequest = PendingStart(launch, setup)
                 consent.launch(request)
             }
-        } catch (error: Tls12IncompatibleProfile) {
+        } catch (error: ChimeraProfileIncompatible) {
             model.pendingRequest = null
             model.error = error.message
         } catch (_: Exception) {
@@ -259,6 +260,7 @@ class MainActivity : ComponentActivity() {
                 CoreConfigInput(
                     profile, traffic.core, traffic.vpn.mtu, traffic.dns, traffic.vpn.dns,
                     setup.policies, advanced, model.userRules,
+                    chimeraAutoBreaker = model.autoBreakerFor(profile.id),
                 ),
             )
         }
@@ -273,7 +275,7 @@ class MainActivity : ComponentActivity() {
                 TraceLogger.event(TraceLayer.APP, "switch_requested", "transport=${profile.transport.name}")
                 val config = try {
                     buildConfig(profile, traffic)
-                } catch (error: Tls12IncompatibleProfile) {
+                } catch (error: ChimeraProfileIncompatible) {
                     model.error = error.message
                     return
                 } catch (_: Exception) {
@@ -547,12 +549,17 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     private var loadedRevision = -1L
     private var autoBreakerJob: Job? = null
     private var breakerReconnectPending = false
+    private var breakerReconnectProfileId: String? = null
+    // Runtime-only per-profile fallback; never persisted into global traffic settings.
+    private val autoBreakerProfiles = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     var breakerNotice by mutableStateOf<String?>(null)
         private set
 
     fun dismissBreakerNotice() {
         breakerNotice = null
     }
+
+    fun autoBreakerFor(profileId: String): Boolean = profileId in autoBreakerProfiles
 
     init {
         viewModelScope.launch {
@@ -565,14 +572,17 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 if (status == TunnelStatus.Active) {
                     if (breakerReconnectPending) {
                         breakerReconnectPending = false
-                        if (trafficSettings.core.chimeraBreakerEnabled) {
-                            breakerNotice = "Обнаружено ограничение 16 КБ. 16KB-Breaker включён автоматически, туннель переподключён."
+                        val profileId = breakerReconnectProfileId
+                        breakerReconnectProfileId = null
+                        if (profileId != null && profileId in autoBreakerProfiles) {
+                            breakerNotice = "Обнаружено ограничение 16 КБ. 16KB-Breaker включён автоматически для этого профиля, туннель переподключён."
                         }
                     }
                     scheduleAutoBreakerCheck()
                 } else {
                     if (status == TunnelStatus.Failed && breakerReconnectPending) {
                         breakerReconnectPending = false
+                        breakerReconnectProfileId = null
                         breakerNotice = "Не удалось переподключить туннель с 16KB-Breaker. Проверьте профиль или сеть."
                     }
                     if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) autoBreakerJob?.cancel()
@@ -609,12 +619,13 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun scheduleAutoBreakerCheck() {
-        if (trafficSettings.core.chimeraBreakerEnabled) return
         val selectedPair = selected ?: return
         val profile = groups.firstOrNull { it.source.id == selectedPair.first }
             ?.profiles?.firstOrNull { it.id == selectedPair.second } ?: return
+        if (profile.chimeraBreakerConfigured || profile.id in autoBreakerProfiles) return
         val target = autoProbeTarget(profile) ?: return
         if (autoBreakerJob?.isActive == true) return
+        val profileId = profile.id
         autoBreakerJob = viewModelScope.launch {
             delay(1200)
             if (TunnelSession.status.value != TunnelStatus.Active) return@launch
@@ -627,11 +638,12 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
             } ?: return@launch
             if (TunnelSession.status.value != TunnelStatus.Active || selected != selectedPair) return@launch
             if (report.status != DownloadProbeStatus.FROZEN_16KB) return@launch
-            if (trafficSettings.core.chimeraBreakerEnabled) return@launch
+            if (profileId in autoBreakerProfiles) return@launch
             TraceLogger.event(TraceLayer.APP, "auto_16kb_breaker_enabled", level = TraceLevel.WARN)
+            autoBreakerProfiles += profileId
             breakerReconnectPending = true
-            breakerNotice = "Обнаружено ограничение 16 КБ. Включаю автоматический обход 16KB-Breaker и переподключаю туннель…"
-            saveTraffic(trafficSettings.copy(core = trafficSettings.core.copy(chimeraBreakerEnabled = true)))
+            breakerReconnectProfileId = profileId
+            breakerNotice = "Обнаружено ограничение 16 КБ. Включаю автоматический обход 16KB-Breaker для этого профиля и переподключаю туннель…"
             reconnectRequest = true
             TunnelService.stop(getApplication())
         }

@@ -28,6 +28,12 @@ internal fun ServerSettingsScreen(model: HomeModel, profile: VlessProfile, onClo
                     Text(profile.name, style = MaterialTheme.typography.titleMedium)
                     Text(profile.summary(), style = MaterialTheme.typography.bodySmall)
                     Text("Эти настройки применяются только к этому серверу.", style = MaterialTheme.typography.bodySmall)
+                    if (profile.chimeraSettings != null || profile.xhttpSettings?.relayBearerToken.isNullOrEmpty() == false) {
+                        Text(
+                            "Режим Chimera, версии TLS и обход 16 КБ задаются профилем подписки.",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
                 }
             }
         },

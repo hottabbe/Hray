@@ -81,6 +81,16 @@ class XrayJsonSubscriptionTest {
         assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token\r\nX-A: b"}""")).isEmpty())
         assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token"}""", reality)).isEmpty())
         assertTrue(SubscriptionParser.parse(relay("{}", mode = "chimera-16kb")).isEmpty())
+        assertTrue(SubscriptionParser.parse(relay(
+            """{"Authorization":"Bearer test-credential"}""", mode = "stream-up",
+        )).isEmpty())
+        val breaker = SubscriptionParser.parse(relay(
+            """{"Authorization":"Bearer test-credential"}""", mode = "chimera-16kb",
+        )).single()
+        assertEquals("chimera-16kb", breaker.xhttpMode)
+        assertEquals("chimera-16kb", breaker.xhttpSettings?.mode)
+        assertEquals("test-credential", breaker.xhttpSettings?.relayBearerToken)
+        assertFalse(breaker.canShareLink)
     }
 
     @Test

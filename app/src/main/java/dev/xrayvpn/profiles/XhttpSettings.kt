@@ -35,7 +35,7 @@ data class XhttpSettings(
     val relayBearerToken: String = "",
 ) {
     init {
-        require(mode.isEmpty() || mode in MODES)
+        require(mode.isEmpty() || mode in MODES || mode == CHIMERA_BREAKER_MODE)
         require(relayBearerToken.isEmpty() || BEARER_TOKEN.matches(relayBearerToken))
         require(validRange(xPaddingBytes, 1, 1_048_576))
         require(validRange(uplinkChunkSize, 1, 1_048_576))

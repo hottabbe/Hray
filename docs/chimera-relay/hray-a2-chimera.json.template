@@ -1,5 +1,5 @@
 {
-  "remarks": "${CHIMERA_HOST} · Chimera A2",
+  "remarks": "Защищённый",
   "outbounds": [
     {
       "tag": "edge",

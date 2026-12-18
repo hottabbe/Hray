@@ -7,15 +7,32 @@ internal enum class ChimeraMode(val label: String) {
     val displayName: String get() = "Chimera $label"
 }
 
+/**
+ * A Chimera relay profile: the standalone `chimera` transport, or the legacy XHTTP relay
+ * identified by its server-provided Bearer token.
+ */
+internal val VlessProfile.isChimeraRelayProfile: Boolean
+    get() = transport == VlessTransport.CHIMERA ||
+        (transport == VlessTransport.XHTTP && xhttpSettings?.relayBearerToken?.isNotEmpty() == true)
+
+/** True when the server profile itself requests the 16KB breaker mode. */
+internal val VlessProfile.chimeraBreakerConfigured: Boolean
+    get() = when (transport) {
+        VlessTransport.CHIMERA -> chimeraSettings?.mode == XhttpSettings.CHIMERA_BREAKER_MODE
+        VlessTransport.XHTTP -> xhttpSettings?.relayBearerToken?.isNotEmpty() == true &&
+            (xhttpSettings.mode == XhttpSettings.CHIMERA_BREAKER_MODE || xhttpMode == XhttpSettings.CHIMERA_BREAKER_MODE)
+        else -> false
+    }
+
 /** Effective Chimera mode of the selected profile, or null for other transports. */
 internal val VlessProfile.chimeraMode: ChimeraMode?
     get() {
         val plan = subscriptionPlan
-        if (plan == null) return if (transport == VlessTransport.CHIMERA) ChimeraMode.A1 else null
+        if (plan == null) return if (isChimeraRelayProfile) ChimeraMode.A1 else null
         val default = plan.nodes.firstOrNull { it.tag == plan.defaultTag } ?: return null
         val relay = default.dialerTag?.let { tag -> plan.nodes.firstOrNull { it.tag == tag } }
-        if (relay?.profile?.transport == VlessTransport.CHIMERA) return ChimeraMode.A2
-        if (default.profile.transport == VlessTransport.CHIMERA) return ChimeraMode.A1
+        if (relay?.profile?.isChimeraRelayProfile == true) return ChimeraMode.A2
+        if (default.profile.isChimeraRelayProfile) return ChimeraMode.A1
         return null
     }
 

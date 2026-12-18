@@ -2,6 +2,7 @@ package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.XhttpSettings
 
 internal data class CoreTrafficOptions(
     val sniffing: Boolean = false,
@@ -26,12 +27,7 @@ internal data class CoreTrafficOptions(
     val udpMux: Boolean = false,
     val fastDialBudget: Boolean = false,
     val tcpUplinkKibPerSecond: Int = 0,
-    val forceTls12: Boolean = false,
-    val chimeraEnabled: Boolean = false,
-    val chimeraBreakerEnabled: Boolean = false,
-    val chimeraTls13: Boolean = false,
 ) {
-    val requireOuterTls12: Boolean get() = forceTls12 || chimeraEnabled
     fun validate() {
         require(muxTcp in -1..128) { "TCP Mux concurrency must be between -1 and 128" }
         require(muxXudp in -1..1024) { "XUDP concurrency must be between -1 and 1024" }
@@ -56,29 +52,8 @@ internal data class CoreTrafficOptions(
 
     internal fun validateFor(profile: VlessProfile) {
         validate()
-        if (profile.transport == VlessTransport.CHIMERA && !profile.supportsChimera) {
-            throw Tls12IncompatibleProfile(
-                "профиль Chimera должен использовать TLS 1.2 + HTTP/2 без Vision",
-                "Chimera",
-            )
-        }
-        if (chimeraEnabled) {
-            val plan = profile.subscriptionPlan
-            val node = plan?.nodes?.firstOrNull { it.tag == plan.defaultTag }
-            val relay = node?.dialerTag?.let { tag -> plan.nodes.firstOrNull { it.tag == tag } }
-            val compatible = when {
-                profile.transport == VlessTransport.CHIMERA -> profile.supportsChimera
-                plan == null -> profile.supportsChimera
-                node?.dialerTag == null -> node?.profile?.supportsChimera == true
-                else -> relay?.dialerTag == null && relay?.profile?.supportsChimera == true &&
-                    node.profile.transport == VlessTransport.TCP && node.profile.security == "reality" &&
-                    node.profile.flow.isEmpty()
-            }
-            if (!compatible) throw Tls12IncompatibleProfile(
-                "нужен XHTTP/TLS-ретранслятор A1 или каскад A2 с REALITY без Vision",
-                "Chimera",
-            )
-        }
+        profile.validateChimeraProfile()
+        profile.subscriptionPlan?.nodes?.forEach { it.profile.validateChimeraProfile() }
         val http3 = profile.transport == VlessTransport.XHTTP &&
             profile.security == "tls" && profile.alpn == listOf("h3")
         require(!http3 || (!fragmentEnabled && tcpKeepAliveIdle == 0 && tcpKeepAliveInterval == 0)) {
@@ -101,13 +76,39 @@ internal data class CoreTrafficOptions(
     }
 }
 
-internal val VlessProfile.supportsChimera: Boolean
-    get() = when (transport) {
-        VlessTransport.CHIMERA -> isHttp2Tls && flow.isEmpty()
-        VlessTransport.XHTTP -> isHttp2Tls && flow.isEmpty() &&
-            (xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode } in setOf("", "auto", "stream-one"))
-        else -> false
-    }
+/** Standalone `chimera` and the token-bearing legacy XHTTP relay are strict TLS/HTTP/2 profiles. */
+internal val VlessProfile.isChimeraStrictProfile: Boolean
+    get() = transport == VlessTransport.CHIMERA ||
+        (transport == VlessTransport.XHTTP && xhttpSettings?.relayBearerToken?.isNotEmpty() == true)
 
-internal class Tls12IncompatibleProfile(reason: String, option: String = "Только TLS 1.2") :
-    IllegalArgumentException("Для этого подключения нельзя включить «$option»: $reason.")
+/** Effective legacy XHTTP relay mode. Empty means the core profile default (`auto`). */
+internal val VlessProfile.legacyRelayMode: String
+    get() = xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode }.ifEmpty { "auto" }
+
+internal fun VlessProfile.validateChimeraProfile() {
+    when (transport) {
+        VlessTransport.CHIMERA -> {
+            if (security != "tls" || flow.isNotEmpty() || alpn.any { it != "h2" }) {
+                throw ChimeraProfileIncompatible("транспорт chimera требует TLS и HTTP/2 без Vision")
+            }
+        }
+        VlessTransport.XHTTP -> {
+            val relayToken = xhttpSettings?.relayBearerToken.orEmpty()
+            val mode = legacyRelayMode
+            if (relayToken.isNotEmpty()) {
+                if (security != "tls" || flow.isNotEmpty() || (alpn.isNotEmpty() && alpn != listOf("h2"))) {
+                    throw ChimeraProfileIncompatible("токен ретранслятора требует XHTTP поверх TLS и HTTP/2 без Vision")
+                }
+                if (mode !in setOf("auto", "stream-one", XhttpSettings.CHIMERA_BREAKER_MODE)) {
+                    throw ChimeraProfileIncompatible("ретранслятор поддерживает только режимы stream-one и chimera-16kb")
+                }
+            } else if (mode == XhttpSettings.CHIMERA_BREAKER_MODE) {
+                throw ChimeraProfileIncompatible("режим chimera-16kb требует Bearer-токен ретранслятора")
+            }
+        }
+        else -> Unit
+    }
+}
+
+internal class ChimeraProfileIncompatible(reason: String) :
+    IllegalArgumentException("Профиль Chimera несовместим: $reason.")

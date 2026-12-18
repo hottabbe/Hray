@@ -14,6 +14,8 @@ internal data class CoreConfigInput(
     val appPolicies: List<AppTcpPolicy>,
     val advanced: XrayAdvancedOptions,
     val userRules: List<UserRouteRule>,
+    /** Runtime-only auto fallback for the selected Chimera profile; never persisted in traffic settings. */
+    val chimeraAutoBreaker: Boolean = false,
 ) {
     override fun toString(): String = "CoreConfigInput([redacted])"
 }
@@ -30,6 +32,7 @@ internal object XrayConfigTranslator {
             appPolicies = input.appPolicies,
             advanced = input.advanced,
             userRules = input.userRules,
+            chimeraAutoBreaker = input.chimeraAutoBreaker,
         ),
     )
 }

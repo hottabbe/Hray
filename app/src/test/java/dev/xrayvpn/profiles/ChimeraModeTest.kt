@@ -44,6 +44,21 @@ class ChimeraModeTest {
     }
 
     @Test
+    fun recognizesTheLegacyBearerXhttpRelayAsChimeraA1() {
+        val legacy = reality.copy(
+            transport = VlessTransport.XHTTP,
+            alpn = listOf("h2"),
+            xhttpSettings = XhttpSettings(mode = "stream-one", relayBearerToken = "token"),
+        )
+        assertEquals(ChimeraMode.A1, legacy.chimeraMode)
+        val plain = legacy.copy(xhttpSettings = XhttpSettings(mode = "stream-one"))
+        assertNull(plain.chimeraMode)
+        val breaker = legacy.copy(xhttpMode = "chimera-16kb")
+        assertTrue(breaker.chimeraBreakerConfigured)
+        assertFalse(legacy.chimeraBreakerConfigured)
+    }
+
+    @Test
     fun selectingExistingRealityTurnsA1IntoA2Chain() {
         val chained = relay.withA2Reality(reality)
         assertNotNull(chained)

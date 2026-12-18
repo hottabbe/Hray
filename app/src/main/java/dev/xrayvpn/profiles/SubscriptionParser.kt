@@ -32,6 +32,7 @@ object SubscriptionParser {
         "alpn", "allowInsecure", "host", "path", "mode", "extra", "packetEncoding", "serviceName", "authority",
     )
     private val xhttpModes = setOf("auto", "packet-up", "stream-up", "stream-one")
+    private val strictRelayModes = setOf("auto", "stream-one", XhttpSettings.CHIMERA_BREAKER_MODE)
     private fun isEmptyJsonObject(text: String): Boolean {
         val objectText = text.trim(' ', '\t')
         return objectText.length >= 2 && objectText.first() == '{' && objectText.last() == '}' &&
@@ -203,7 +204,10 @@ object SubscriptionParser {
             if (!isTransportPath(transportPath, transport)) return null
             if (transport == VlessTransport.XHTTP) {
                 xhttpMode = query["mode"].orEmpty().ifEmpty { "auto" }
-                if (xhttpMode !in xhttpModes) return null
+                if (xhttpMode !in xhttpModes && xhttpMode != XhttpSettings.CHIMERA_BREAKER_MODE) return null
+                val relayToken = xhttpSettings?.relayBearerToken.orEmpty()
+                if (xhttpMode == XhttpSettings.CHIMERA_BREAKER_MODE && relayToken.isEmpty()) return null
+                if (relayToken.isNotEmpty() && xhttpMode !in strictRelayModes) return null
                 // Arbitrary extras can override wire settings and enter unchecked native code.
                 if (query["extra"]?.let { it.isNotEmpty() && !isEmptyJsonObject(it) } == true) return null
             } else {
@@ -256,6 +260,11 @@ object SubscriptionParser {
                 alpn = emptyList()
             }
             else -> return null
+        }
+        if (transport == VlessTransport.XHTTP && xhttpSettings?.relayBearerToken?.isNotEmpty() == true) {
+            if (security != "tls" || flow.isNotEmpty() || (alpn.isNotEmpty() && alpn != listOf("h2")) ||
+                xhttpMode !in strictRelayModes
+            ) return null
         }
         val name = rawName.trim()
         if (name.length > 256) return null

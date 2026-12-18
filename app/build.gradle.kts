@@ -82,8 +82,8 @@ android {
         applicationId = "dev.xrayvpn"
         minSdk = 26
         targetSdk = 36
-        versionCode = 61
-        versionName = "1.2.0-chimera.11"
+        versionCode = 62
+        versionName = "1.2.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // A universal build would package every ABI from libXray.aar and approach 250 MB.
         // Default to the phone ABI; the emulator build explicitly requests x86_64.

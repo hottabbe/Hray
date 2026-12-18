@@ -3,6 +3,7 @@ package dev.xrayvpn.vpn
 import dev.xrayvpn.profiles.ChimeraSettings
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.XhttpSettings
 import org.junit.Assert.assertThrows
 import org.junit.Test
 
@@ -61,24 +62,30 @@ class CoreTrafficOptionsTest {
     }
 
     @Test
-    fun explicitChimeraRejectsNonHttp2RelaysAndIncompatibleModes() {
-        val options = defaults.copy(chimeraEnabled = true)
-        val relay = tcpProfile.copy(transport = VlessTransport.XHTTP, alpn = listOf("h2"))
-        options.validateFor(relay)
-        assertThrows(IllegalArgumentException::class.java) { options.validateFor(tcpProfile) }
-        assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(alpn = listOf("h3"))) }
-        assertThrows(IllegalArgumentException::class.java) { options.validateFor(relay.copy(xhttpMode = "packet-up")) }
+    fun legacyRelayTokenDrivesStrictProfileValidation() {
+        val relay = tcpProfile.copy(
+            transport = VlessTransport.XHTTP,
+            alpn = listOf("h2"),
+            xhttpSettings = XhttpSettings(relayBearerToken = "token"),
+        )
+        defaults.validateFor(relay)
+        defaults.validateFor(relay.copy(xhttpMode = "chimera-16kb"))
+        defaults.validateFor(tcpProfile)
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(relay.copy(alpn = listOf("h3"))) }
+        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(relay.copy(xhttpMode = "packet-up")) }
+        assertThrows(IllegalArgumentException::class.java) {
+            defaults.validateFor(relay.copy(xhttpSettings = XhttpSettings(mode = "chimera-16kb")))
+        }
     }
 
     @Test
-    fun standaloneChimeraProfileNeedsNoLegacyToggleButRejectsIncompatibleSettings() {
+    fun standaloneChimeraProfileIsServerDrivenAndRejectsIncompatibleSettings() {
         val chimera = tcpProfile.copy(
             transport = VlessTransport.CHIMERA,
             alpn = listOf("h2"),
             chimeraSettings = ChimeraSettings(path = "/api/stream/", bearerToken = "token"),
         )
         defaults.validateFor(chimera)
-        defaults.copy(chimeraEnabled = true).validateFor(chimera)
         assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(alpn = listOf("h3"))) }
         assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(alpn = listOf("http/1.1"))) }
         assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(chimera.copy(flow = "xtls-rprx-vision")) }

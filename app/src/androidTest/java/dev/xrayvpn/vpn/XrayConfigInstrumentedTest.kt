@@ -17,7 +17,7 @@ import org.junit.Test
 
 class XrayConfigInstrumentedTest {
     @Test
-    fun constrainsOnlyTheOuterRelayForRealityAndVision() {
+    fun strictProfileRelayConstrainsOnlyTheOuterHopAndLeavesOrdinaryProfilesAlone() {
         val body = """
             {"outbounds":[
               {"tag":"edge","protocol":"vless",
@@ -29,51 +29,39 @@ class XrayConfigInstrumentedTest {
               {"tag":"relay","protocol":"vless",
                "settings":{"address":"relay.example","port":443,
                  "id":"00000000-0000-4000-8000-000000000002","encryption":"none"},
-               "streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}}
+               "streamSettings":{"network":"xhttp","security":"tls",
+                 "xhttpSettings":{"host":"relay.example","path":"/api/stream","mode":"stream-one",
+                    "headers":{"Authorization":"Bearer test-credential"}},
+                 "tlsSettings":{"serverName":"relay.example","alpn":["h2"]}}}
             ]}
         """.trimIndent()
         val profile = SubscriptionParser.parse(body).single()
-        val normal = JSONObject(XrayConfig.create(profile)).getJSONArray("outbounds")
-        val forced = JSONObject(XrayConfig.create(profile, CoreTrafficOptions(forceTls12 = true)))
-            .getJSONArray("outbounds")
-        val edge = forced.getJSONObject(0).getJSONObject("streamSettings")
-        val relay = forced.getJSONObject(1)
-        assertEquals(normal.getJSONObject(0).getJSONObject("streamSettings").toString(), edge.toString())
-        assertEquals(relay.getString("tag"), edge.getJSONObject("sockopt").getString("dialerProxy"))
-        val tls = relay.getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        val outbounds = JSONObject(XrayConfig.create(profile)).getJSONArray("outbounds")
+        val edge = outbounds.getJSONObject(0).getJSONObject("streamSettings")
+        val relay = outbounds.getJSONObject(1)
+        val relayStream = relay.getJSONObject("streamSettings")
+        assertEquals("relay", edge.getJSONObject("sockopt").getString("dialerProxy"))
+        assertEquals("reality", edge.getString("security"))
+        assertFalse(edge.has("tlsSettings"))
+        val tls = relayStream.getJSONObject("tlsSettings")
         assertEquals("1.2", tls.getString("minVersion"))
         assertEquals("1.2", tls.getString("maxVersion"))
-        assertEquals("unsafe", tls.getString("fingerprint"))
-        assertFalse(normal.getJSONObject(1).getJSONObject("streamSettings").getJSONObject("tlsSettings").has("maxVersion"))
-
-        val http2Relay = body.replace(
-            """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
-            """"streamSettings":{"network":"xhttp","security":"tls",
-                "xhttpSettings":{"host":"relay.example","path":"/api/stream","mode":"stream-up"},
-                "tlsSettings":{"serverName":"relay.example","alpn":["h2"]}}""",
-        )
-        val http2Outbounds = JSONObject(XrayConfig.create(
-            SubscriptionParser.parse(http2Relay).single(),
-            CoreTrafficOptions(forceTls12 = true),
-        )).getJSONArray("outbounds")
-        val http2Edge = http2Outbounds.getJSONObject(0).getJSONObject("streamSettings")
-        val http2Stream = http2Outbounds.getJSONObject(1).getJSONObject("streamSettings")
-        assertEquals(edge.toString(), http2Edge.toString())
-        val http2Tls = http2Stream.getJSONObject("tlsSettings")
-        assertEquals("yandex", http2Tls.getString("fingerprint"))
-        assertEquals("1.2", http2Tls.getString("minVersion"))
-        assertEquals("1.2", http2Tls.getString("maxVersion"))
-        assertEquals("[\"h2\"]", http2Tls.getJSONArray("alpn").toString())
-        assertEquals(8_000, http2Stream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
-        assertFalse(http2Edge.getJSONObject("sockopt").has("tcpUserTimeout"))
+        assertEquals("yandex", tls.getString("fingerprint"))
+        assertEquals("[\"h2\"]", tls.getJSONArray("alpn").toString())
+        assertEquals(8_000, relayStream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertFalse(edge.getJSONObject("sockopt").has("tcpUserTimeout"))
+        val rich = relayStream.getJSONObject("xhttpSettings")
+        assertEquals("stream-one", rich.getString("mode"))
+        assertEquals("8-16", rich.getJSONObject("xmux").getString("maxConcurrency"))
+        assertEquals(-1, rich.getJSONObject("xmux").getInt("hKeepAlivePeriod"))
+        assertEquals("Bearer test-credential", rich.getJSONObject("headers").getString("Authorization"))
 
         val withoutVision = SubscriptionParser.parse(
-            http2Relay.replace(""","flow":"xtls-rprx-vision"""", "")
-                .replace(""""mode":"stream-up"""", """"mode":"stream-one""""),
+            body.replace(""","flow":"xtls-rprx-vision"""", ""),
         ).single()
         val noVisionOutbounds = JSONObject(XrayConfig.create(
             withoutVision,
-            CoreTrafficOptions(forceTls12 = true, tcpUserTimeoutMs = 12_000),
+            CoreTrafficOptions(tcpUserTimeoutMs = 12_000),
         )).getJSONArray("outbounds")
         val noVisionEdge = noVisionOutbounds.getJSONObject(0)
         val noVisionUser = noVisionEdge.getJSONObject("settings").getJSONArray("vnext")
@@ -84,65 +72,86 @@ class XrayConfigInstrumentedTest {
             .getJSONObject("sockopt").getInt("tcpUserTimeout"))
         val breakerOutbounds = JSONObject(XrayConfig.create(
             withoutVision,
-            CoreTrafficOptions(chimeraEnabled = true, chimeraBreakerEnabled = true),
+            chimeraAutoBreaker = true,
         )).getJSONArray("outbounds")
         assertEquals(edge.toString(), breakerOutbounds.getJSONObject(0).getJSONObject("streamSettings").toString())
         val breakerRelay = breakerOutbounds.getJSONObject(1).getJSONObject("streamSettings").getJSONObject("xhttpSettings")
         assertEquals("/api/stream/16kb/", breakerRelay.getString("path"))
         assertEquals("chimera-16kb", breakerRelay.getString("mode"))
 
-        val withoutTls = body.replace(
-            """"streamSettings":{"security":"tls","tlsSettings":{"serverName":"relay.example"}}""",
-            """"streamSettings":{"security":"none"}""",
+        val ordinaryBody = body.replace(
+            """"xhttpSettings":{"host":"relay.example","path":"/api/stream","mode":"stream-one",
+                    "headers":{"Authorization":"Bearer test-credential"}},""",
+            """"xhttpSettings":{"host":"relay.example","path":"/api/stream","mode":"stream-up"},""",
         )
-        val insecureRelay = SubscriptionParser.parse(withoutTls).single()
-        assertThrows(Tls12IncompatibleProfile::class.java) {
-            XrayConfig.create(insecureRelay, CoreTrafficOptions(forceTls12 = true))
+        val ordinaryRelay = JSONObject(XrayConfig.create(SubscriptionParser.parse(ordinaryBody).single()))
+            .getJSONArray("outbounds").getJSONObject(1).getJSONObject("streamSettings")
+        val ordinaryTls = ordinaryRelay.getJSONObject("tlsSettings")
+        assertFalse(ordinaryTls.has("maxVersion"))
+        assertFalse(ordinaryTls.has("minVersion"))
+        assertFalse(ordinaryRelay.getJSONObject("xhttpSettings").has("xmux"))
+        assertEquals("stream-up", ordinaryRelay.getJSONObject("xhttpSettings").getString("mode"))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(profile.copy(security = "none"))
         }
     }
 
     @Test
-    fun constrainsStandaloneXhttpWithoutAddingAClientSideCascade() {
+    fun ordinaryXhttpProfilesAreNotForcedIntoStrictTls() {
         val endpoint = profile.copy(
             transport = VlessTransport.XHTTP,
             xhttpSettings = XhttpSettings(mode = "stream-up"),
         )
-        val proxy = JSONObject(XrayConfig.create(endpoint, CoreTrafficOptions(forceTls12 = true))).proxy()
-        val stream = proxy.getJSONObject("streamSettings")
+        val stream = JSONObject(XrayConfig.create(endpoint)).proxy().getJSONObject("streamSettings")
         val tls = stream.getJSONObject("tlsSettings")
         assertFalse(stream.optJSONObject("sockopt")?.has("dialerProxy") == true)
         assertEquals("xhttp", stream.getString("network"))
-        assertEquals("yandex", tls.getString("fingerprint"))
-        assertEquals("1.2", tls.getString("minVersion"))
-        assertEquals("1.2", tls.getString("maxVersion"))
-        assertEquals("h2", tls.getJSONArray("alpn").getString(0))
-        assertEquals(8_000, stream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
-        assertEquals(-1, stream.getJSONObject("xhttpSettings").getJSONObject("xmux").getInt("hKeepAlivePeriod"))
-        val ordinaryStream = JSONObject(XrayConfig.create(endpoint)).proxy().getJSONObject("streamSettings")
-        assertFalse(ordinaryStream.optJSONObject("sockopt")?.has("tcpUserTimeout") == true)
-        assertFalse(ordinaryStream.getJSONObject("xhttpSettings").has("xmux"))
+        assertFalse(tls.has("minVersion"))
+        assertFalse(tls.has("maxVersion"))
+        assertFalse(stream.optJSONObject("sockopt")?.has("tcpUserTimeout") == true)
+        assertFalse(stream.getJSONObject("xhttpSettings").has("xmux"))
+        assertEquals("stream-up", stream.getJSONObject("xhttpSettings").getString("mode"))
+
+        val invalidRelay = endpoint.copy(
+            xhttpSettings = XhttpSettings(mode = "stream-up", relayBearerToken = "test-credential"),
+        )
+        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(invalidRelay) }
+        val relay = invalidRelay.copy(xhttpSettings = XhttpSettings(mode = "stream-one", relayBearerToken = "test-credential"))
+        val relayStream = JSONObject(XrayConfig.create(relay)).proxy().getJSONObject("streamSettings")
+        val relayTls = relayStream.getJSONObject("tlsSettings")
+        assertEquals("yandex", relayTls.getString("fingerprint"))
+        assertEquals("1.2", relayTls.getString("minVersion"))
+        assertEquals("1.2", relayTls.getString("maxVersion"))
+        assertEquals("h2", relayTls.getJSONArray("alpn").getString(0))
+        assertEquals(8_000, relayStream.getJSONObject("sockopt").getInt("tcpUserTimeout"))
+        assertEquals(-1, relayStream.getJSONObject("xhttpSettings").getJSONObject("xmux").getInt("hKeepAlivePeriod"))
+        assertEquals("stream-one", relayStream.getJSONObject("xhttpSettings").getString("mode"))
     }
 
     @Test
-    fun enablesBreakerOnlyWithStrictChimeraAndPreservesQuery() {
+    fun serverProfileSelectsBreakerForLegacyRelayAndPreservesQuery() {
         val endpoint = profile.copy(
             transport = VlessTransport.XHTTP,
             transportPath = "/api/stream/?site=1",
-            xhttpSettings = XhttpSettings(mode = "stream-one"),
+            xhttpSettings = XhttpSettings(mode = "stream-one", relayBearerToken = "test-credential"),
         )
-        val options = CoreTrafficOptions(chimeraBreakerEnabled = true)
-        val previous = JSONObject(XrayConfig.create(endpoint, options)).proxy()
+        val normal = JSONObject(XrayConfig.create(endpoint)).proxy()
             .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
-        assertEquals("stream-one", previous.getString("mode"))
-        assertEquals("/api/stream/?site=1", previous.getString("path"))
-        val enabled = JSONObject(XrayConfig.create(endpoint, options.copy(forceTls12 = true))).proxy()
+        assertEquals("stream-one", normal.getString("mode"))
+        assertEquals("/api/stream/?site=1", normal.getString("path"))
+        val breakerEndpoint = endpoint.copy(xhttpMode = XhttpSettings.CHIMERA_BREAKER_MODE)
+        val enabled = JSONObject(XrayConfig.create(breakerEndpoint)).proxy()
             .getJSONObject("streamSettings").getJSONObject("xhttpSettings")
         assertEquals("chimera-16kb", enabled.getString("mode"))
         assertEquals("/api/stream/16kb/?site=1", enabled.getString("path"))
+        assertEquals("Bearer test-credential", enabled.getJSONObject("headers").getString("Authorization"))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(endpoint.copy(xhttpSettings = XhttpSettings(mode = "chimera-16kb")))
+        }
     }
 
     @Test
-    fun standaloneChimeraTransportBuildsStrictTls12H2ConfigWithoutLegacyXhttpFields() {
+    fun standaloneChimeraTransportBuildsProfileDrivenTlsAndBreakerConfig() {
         val endpoint = profile.copy(
             transport = VlessTransport.CHIMERA,
             alpn = listOf("h2"),
@@ -167,32 +176,28 @@ class XrayConfigInstrumentedTest {
         assertEquals("/api/stream/", chimera.getString("path"))
         assertEquals("test-credential", chimera.getString("token"))
         assertFalse(stream.has("xhttpSettings"))
-        val breaker = JSONObject(XrayConfig.create(
-            endpoint,
-            CoreTrafficOptions(chimeraBreakerEnabled = true),
-        )).proxy().getJSONObject("streamSettings").getJSONObject("chimeraSettings")
+        val breakerEndpoint = endpoint.copy(
+            chimeraSettings = endpoint.chimeraSettings?.copy(mode = "chimera-16kb"),
+        )
+        val breaker = JSONObject(XrayConfig.create(breakerEndpoint)).proxy()
+            .getJSONObject("streamSettings").getJSONObject("chimeraSettings")
         assertEquals("chimera-16kb", breaker.getString("mode"))
         assertEquals("test-credential", breaker.getString("token"))
-        val tls13 = JSONObject(XrayConfig.create(
+        val autoBreaker = JSONObject(XrayConfig.create(
             endpoint,
-            CoreTrafficOptions(chimeraTls13 = true),
-        )).proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
-        assertEquals("1.2", tls13.getString("minVersion"))
-        assertEquals("1.3", tls13.getString("maxVersion"))
-        assertEquals("yandex", tls13.getString("fingerprint"))
-        assertEquals("h2", tls13.getJSONArray("alpn").getString(0))
-        assertTrue(tls13.getBoolean("enableSessionResumption"))
-        val forced12 = JSONObject(XrayConfig.create(
-            endpoint,
-            CoreTrafficOptions(chimeraTls13 = true, forceTls12 = true),
-        )).proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
-        assertEquals("1.2", forced12.getString("maxVersion"))
+            chimeraAutoBreaker = true,
+        )).proxy().getJSONObject("streamSettings").getJSONObject("chimeraSettings")
+        assertEquals("chimera-16kb", autoBreaker.getString("mode"))
         val profileTls13 = endpoint.copy(
             chimeraSettings = endpoint.chimeraSettings?.copy(allowTls13 = true),
         )
         val tls13FromProfile = JSONObject(XrayConfig.create(profileTls13)).proxy()
             .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertEquals("1.2", tls13FromProfile.getString("minVersion"))
         assertEquals("1.3", tls13FromProfile.getString("maxVersion"))
+        assertEquals("yandex", tls13FromProfile.getString("fingerprint"))
+        assertEquals("h2", tls13FromProfile.getJSONArray("alpn").getString(0))
+        assertTrue(tls13FromProfile.getBoolean("enableSessionResumption"))
         assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
         assertThrows(IllegalArgumentException::class.java) {
             XrayConfig.create(endpoint.copy(alpn = listOf("h3")))
@@ -264,23 +269,29 @@ class XrayConfigInstrumentedTest {
     }
 
     @Test
-    fun explicitChimeraUsesStreamOneXmuxAndTheImportedBearerToken() {
+    fun legacyRelayTokenDrivesStrictXhttpWithoutGlobalToggles() {
         val endpoint = profile.copy(
             transport = VlessTransport.XHTTP,
             transportPath = "/api/stream/",
             xhttpSettings = XhttpSettings(relayBearerToken = "test-credential"),
         )
-        val options = CoreTrafficOptions(chimeraEnabled = true)
-        val proxy = JSONObject(XrayConfig.create(endpoint, options)).proxy()
-        val xhttp = proxy.getJSONObject("streamSettings").getJSONObject("xhttpSettings")
+        val proxy = JSONObject(XrayConfig.create(endpoint)).proxy()
+        val stream = proxy.getJSONObject("streamSettings")
+        val xhttp = stream.getJSONObject("xhttpSettings")
         assertEquals("stream-one", xhttp.getString("mode"))
         assertEquals("8-16", xhttp.getJSONObject("xmux").getString("maxConcurrency"))
         assertEquals("Bearer test-credential", xhttp.getJSONObject("headers").getString("Authorization"))
-        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(endpoint) }
-        assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(profile, options) }
+        assertEquals("yandex", stream.getJSONObject("tlsSettings").getString("fingerprint"))
+        assertEquals("1.2", stream.getJSONObject("tlsSettings").getString("maxVersion"))
+        assertFalse(stream.optJSONObject("sockopt")?.has("dialerProxy") == true)
         assertThrows(IllegalArgumentException::class.java) {
-            XrayConfig.create(endpoint.copy(alpn = listOf("h3")), options)
+            XrayConfig.create(endpoint.copy(alpn = listOf("h3")))
         }
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(endpoint.copy(security = "none"))
+        }
+        val ordinary = JSONObject(XrayConfig.create(profile)).proxy().getJSONObject("streamSettings")
+        assertFalse(ordinary.getJSONObject("tlsSettings").has("minVersion"))
     }
 
     @Test
@@ -318,12 +329,11 @@ class XrayConfigInstrumentedTest {
         assertEquals("proxy", choice.getString("fallbackTag"))
         assertEquals("[\"proxy\",\"subscription-node-1-end\"]", choice.getJSONArray("selector").toString())
         assertEquals(3, native.getJSONObject("burstObservatory").getJSONObject("pingConfig").getInt("sampling"))
-        val forced = JSONObject(XrayConfig.create(parsed, CoreTrafficOptions(forceTls12 = true)))
-            .getJSONArray("outbounds")
+        val outbounds = native.getJSONArray("outbounds")
         for (index in 0..1) {
-            val tls = forced.getJSONObject(index).getJSONObject("streamSettings").getJSONObject("tlsSettings")
-            assertEquals("1.2", tls.getString("minVersion"))
-            assertEquals("1.2", tls.getString("maxVersion"))
+            val tls = outbounds.getJSONObject(index).getJSONObject("streamSettings").getJSONObject("tlsSettings")
+            assertFalse(tls.has("minVersion"))
+            assertFalse(tls.has("maxVersion"))
         }
     }
 
@@ -621,37 +631,59 @@ class XrayConfigInstrumentedTest {
     }
 
     @Test
-    fun forceTls12AppliesOnlyWhenEnabledOnSupportedTransports() {
-        for (transport in VlessTransport.entries) {
+    fun strictTlsIsAppliedOnlyByChimeraProfiles() {
+        for (transport in VlessTransport.entries.filter { it != VlessTransport.CHIMERA }) {
             val endpoint = profile.copy(transport = transport, grpc = GrpcSettings(), fingerprint = "chrome")
-            for (enabled in listOf(false, true)) {
-                val tls = JSONObject(XrayConfig.create(endpoint, CoreTrafficOptions(forceTls12 = enabled)))
-                    .proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
-                assertEquals(enabled, tls.has("minVersion"))
-                assertEquals(enabled, tls.has("maxVersion"))
-                if (enabled) {
-                    assertEquals("1.2", tls.getString("minVersion"))
-                    assertEquals("1.2", tls.getString("maxVersion"))
-                }
-            }
+            val tls = JSONObject(XrayConfig.create(endpoint)).proxy()
+                .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+            assertFalse(tls.has("minVersion"))
+            assertFalse(tls.has("maxVersion"))
+        }
+        val standalone = profile.copy(
+            transport = VlessTransport.CHIMERA,
+            alpn = listOf("h2"),
+            chimeraSettings = ChimeraSettings(path = "/api/stream/", bearerToken = "token"),
+        )
+        val legacy = profile.copy(
+            transport = VlessTransport.XHTTP,
+            xhttpSettings = XhttpSettings(relayBearerToken = "token"),
+        )
+        for (endpoint in listOf(standalone, legacy)) {
+            val tls = JSONObject(XrayConfig.create(endpoint)).proxy()
+                .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+            assertEquals("1.2", tls.getString("minVersion"))
+            assertEquals("1.2", tls.getString("maxVersion"))
+            assertEquals("yandex", tls.getString("fingerprint"))
         }
     }
 
     @Test
-    fun tls12RejectsTls13OnlyModesWithoutChangingTheSelectedTransport() {
-        val options = CoreTrafficOptions(forceTls12 = true)
-        val incompatible = listOf(
-            profile.copy(security = "reality") to "REALITY",
-            profile.copy(flow = "xtls-rprx-vision") to "Vision",
-            profile.copy(transport = VlessTransport.XHTTP, alpn = listOf("h3")) to "HTTP/3",
+    fun incompatibleChimeraProfilesAreRejectedWithoutChangingTheSelectedTransport() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.CHIMERA,
+            chimeraSettings = ChimeraSettings(path = "/api/stream/"),
         )
-        for ((endpoint, reason) in incompatible) {
-            assertTrue(XrayConfig.create(endpoint).isNotEmpty())
-            val error = assertThrows(Tls12IncompatibleProfile::class.java) { XrayConfig.create(endpoint, options) }
+        val incompatible = listOf(
+            endpoint.copy(alpn = listOf("h3")) to "HTTP/2",
+            endpoint.copy(flow = "xtls-rprx-vision") to "Vision",
+            endpoint.copy(security = "reality") to "TLS",
+        )
+        for ((bad, reason) in incompatible) {
+            val error = assertThrows(ChimeraProfileIncompatible::class.java) { XrayConfig.create(bad) }
             assertTrue(error.message.orEmpty().contains(reason))
         }
-        val plain = JSONObject(XrayConfig.create(profile.copy(security = "none"), options))
-            .proxy().getJSONObject("streamSettings")
+        val token = profile.copy(
+            transport = VlessTransport.XHTTP,
+            xhttpSettings = XhttpSettings(relayBearerToken = "token"),
+        )
+        assertThrows(ChimeraProfileIncompatible::class.java) {
+            XrayConfig.create(token.copy(alpn = listOf("h3")))
+        }
+        assertThrows(ChimeraProfileIncompatible::class.java) {
+            XrayConfig.create(token.copy(xhttpMode = "packet-up"))
+        }
+        val plain = JSONObject(XrayConfig.create(profile.copy(security = "none"))).proxy()
+            .getJSONObject("streamSettings")
         assertEquals("none", plain.getString("security"))
         assertFalse(plain.has("tlsSettings"))
     }

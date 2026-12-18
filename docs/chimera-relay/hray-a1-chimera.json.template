@@ -1,5 +1,5 @@
 {
-  "remarks": "${CHIMERA_HOST} · Chimera A1",
+  "remarks": "Основной",
   "outbounds": [{
     "tag": "proxy",
     "protocol": "vless",

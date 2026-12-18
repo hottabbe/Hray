@@ -57,10 +57,6 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
                     icmpUdp443 = prefs.getBoolean("icmpUdp443", false),
                     udpMux = prefs.getBoolean("udpMux", false),
                     fastDialBudget = prefs.getBoolean("fastDialBudget", false),
-                    forceTls12 = prefs.getBoolean("forceTls12", core.forceTls12),
-                    chimeraEnabled = prefs.getBoolean("chimeraEnabled", core.chimeraEnabled),
-                    chimeraBreakerEnabled = prefs.getBoolean("chimeraBreakerEnabled", core.chimeraBreakerEnabled),
-                    chimeraTls13 = prefs.getBoolean("chimeraTls13", core.chimeraTls13),
                     tcpUplinkKibPerSecond = prefs.getInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond),
                     tcpKeepAliveIdle = prefs.getInt("keepAliveIdle", core.tcpKeepAliveIdle),
                     tcpKeepAliveInterval = prefs.getInt("keepAliveInterval", core.tcpKeepAliveInterval),
@@ -172,10 +168,10 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("icmpUdp443", core.icmpUdp443)
             .putBoolean("udpMux", core.udpMux)
             .putBoolean("fastDialBudget", core.fastDialBudget)
-            .putBoolean("forceTls12", core.forceTls12)
-            .putBoolean("chimeraEnabled", core.chimeraEnabled)
-            .putBoolean("chimeraBreakerEnabled", core.chimeraBreakerEnabled)
-            .putBoolean("chimeraTls13", core.chimeraTls13)
+            .remove("forceTls12")
+            .remove("chimeraEnabled")
+            .remove("chimeraBreakerEnabled")
+            .remove("chimeraTls13")
             .putInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond)
             .putInt("keepAliveIdle", core.tcpKeepAliveIdle)
             .putInt("keepAliveInterval", core.tcpKeepAliveInterval)
