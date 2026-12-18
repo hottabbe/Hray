@@ -99,6 +99,11 @@ class XrayJsonSubscriptionTest {
         assertFalse(profile.toString().contains("relay-token"))
         assertFalse(profile.chimeraSettings.toString().contains("relay-token"))
 
+        val breaker = SubscriptionParser.parse(chimera(
+            """{"host":"Relay.Example","path":"/api/stream/","token":"relay-token","mode":"chimera-16kb"}""",
+        )).single()
+        assertEquals("chimera-16kb", breaker.chimeraSettings?.mode)
+
         val viaHeader = SubscriptionParser.parse(chimera(
             """{"host":"Relay.Example","path":"/api/stream/","headers":{"Authorization":"Bearer header-token"}}""",
         )).single()
@@ -109,7 +114,8 @@ class XrayJsonSubscriptionTest {
         assertTrue(SubscriptionParser.parse(chimera(
             """{"path":"/api/stream/","token":"a","headers":{"Authorization":"Bearer b"}}""",
         )).isEmpty())
-        assertTrue(SubscriptionParser.parse(chimera("""{"mode":"stream-one"}""")).isEmpty())
+        assertEquals("stream-one", SubscriptionParser.parse(chimera("""{"mode":"stream-one"}""")).single().chimeraSettings?.mode)
+        assertTrue(SubscriptionParser.parse(chimera("""{"mode":"unknown"}""")).isEmpty())
         assertTrue(SubscriptionParser.parse(chimera(
             """{"path":"/api/stream/","token":"a\r\nX: y"}""",
         )).isEmpty())

@@ -1,5 +1,9 @@
 package dev.xrayvpn.vpn
 
+import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.chimeraMode
+import dev.xrayvpn.profiles.chimeraOuterProfile
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -198,4 +202,16 @@ internal data class LatencyReport(
             )
         }
     }
+}
+
+/** HTTPS origin served by the outer Chimera listener for automatic 16 KB probes. */
+internal fun autoProbeOrigin(profile: VlessProfile): URI? {
+    if (profile.chimeraMode == null) return null
+    val outer = profile.chimeraOuterProfile
+    if (outer.transport != VlessTransport.CHIMERA) return null
+    val host = outer.serverName.ifEmpty { outer.transportHost.ifEmpty { outer.host } }
+    if (host.isEmpty()) return null
+    val authority = if (':' in host && !host.startsWith('[')) "[$host]" else host
+    val port = if (outer.port != 443) ":${outer.port}" else ""
+    return LatencyProbe.downloadProbeOrigin("https://$authority$port")
 }

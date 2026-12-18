@@ -159,6 +159,667 @@ index 0cdc267..99cbcdc 100644
  	if c.KCPSettings != nil {
  		ts, err := c.KCPSettings.Build()
  		if err != nil {
+diff --git a/transport/internet/chimera/breaker.go b/transport/internet/chimera/breaker.go
+new file mode 100644
+index 0000000..5b36ec9
+--- /dev/null
++++ b/transport/internet/chimera/breaker.go
+@@ -0,0 +1,460 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	cryptorand "crypto/rand"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	randv2 "math/rand/v2"
++	"net"
++	"net/http"
++	"net/url"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/xtls/xray-core/transport/internet/stat"
++	chimerah2 "golang.org/x/net/http2/chimera"
++)
++
++const (
++	breakerMinChunk   = 8192
++	breakerMaxChunk   = 11264
++	breakerWindow     = 8
++	breakerIdle       = 20 * time.Second
++	breakerBurst      = 3 * time.Second
++	breakerIdleExpiry = 60 * time.Second
++)
++
++// breakerRead waits for the first byte, then fills a bounded batch for up to 5–15 ms.
++func breakerRead(conn net.Conn, maxSize int) ([]byte, error) {
++	b := make([]byte, maxSize)
++	n, err := conn.Read(b)
++	if err != nil || n == len(b) {
++		return b[:n], err
++	}
++	_ = conn.SetReadDeadline(time.Now().Add(time.Duration(5+randv2.IntN(11)) * time.Millisecond))
++	defer conn.SetReadDeadline(time.Time{})
++	extra, err := io.ReadFull(conn, b[n:])
++	if e, ok := err.(net.Error); ok && e.Timeout() {
++		err = nil
++	}
++	return b[:n+extra], err
++}
++
++type breakerClient struct {
++	cfg       *Config
++	url       url.URL
++	authority string
++	dial      func(context.Context) (net.Conn, error)
++	h2        *chimerah2.Transport
++	maxWindow int
++}
++
++func (c breakerClient) request(ctx context.Context, timeout time.Duration, method string, query url.Values, body []byte) ([]byte, int, bool, error) {
++	ctx, cancel := context.WithTimeout(ctx, timeout)
++	defer cancel()
++	conn, err := c.dial(ctx)
++	if err != nil {
++		return nil, 0, false, err
++	}
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
++	defer stop()
++	cc, err := c.h2.NewClientConn(conn)
++	if err != nil {
++		return nil, 0, false, err
++	}
++	u := c.url
++	q := u.Query()
++	for k, values := range query {
++		q[k] = values
++	}
++	u.RawQuery = q.Encode()
++	var reader io.Reader
++	if body != nil {
++		reader = bytes.NewReader(body)
++	}
++	req, err := http.NewRequestWithContext(ctx, method, u.String(), reader)
++	if err != nil {
++		return nil, 0, false, err
++	}
++	req.Host = c.authority
++	applyRequestHeaders(req, c.cfg)
++	resp, err := cc.RoundTrip(req)
++	if err != nil {
++		return nil, 0, false, err
++	}
++	defer resp.Body.Close()
++	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent {
++		return nil, resp.StatusCode, false, fmt.Errorf("chimera-16kb: unexpected HTTP status %d", resp.StatusCode)
++	}
++	data, err := io.ReadAll(io.LimitReader(resp.Body, breakerMaxChunk+1))
++	if len(data) > breakerMaxChunk {
++		return nil, resp.StatusCode, false, errors.New("chimera-16kb: oversized response")
++	}
++	if err != nil {
++		return nil, 0, false, err
++	}
++	return data, resp.StatusCode, resp.Header.Get("X-Chimera-EOF") == "1", nil
++}
++
++func (c breakerClient) open(ctx context.Context) (stat.Connection, error) {
++	var key [16]byte
++	if _, err := cryptorand.Read(key[:]); err != nil {
++		return nil, err
++	}
++	id := hex.EncodeToString(key[:])
++	q := url.Values{"hray16": {id}, "op": {"open"}}
++	_, status, _, err := c.retry(ctx, 5*time.Second, http.MethodPost, q, nil)
++	if err != nil {
++		return nil, err
++	}
++	if status != http.StatusNoContent {
++		return nil, fmt.Errorf("chimera-16kb open: unexpected HTTP status %d", status)
++	}
++	session, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	app, worker := net.Pipe()
++	context.AfterFunc(session, func() {
++		_ = worker.Close()
++		q := url.Values{"hray16": {id}, "op": {"close"}}
++		_, _, _, _ = c.request(context.WithoutCancel(ctx), 2*time.Second, http.MethodPost, q, nil)
++	})
++	go func() {
++		defer cancel()
++		c.upload(session, worker, id)
++	}()
++	go func() {
++		defer cancel()
++		c.download(session, worker, id)
++	}()
++	return stat.Connection(&splitConn{reader: app, writer: app, cancel: cancel,
++		remote: app.RemoteAddr(), local: app.LocalAddr()}), nil
++}
++
++func (c breakerClient) retry(ctx context.Context, timeout time.Duration, method string, q url.Values, body []byte) ([]byte, int, bool, error) {
++	var err error
++	for range 3 {
++		var data []byte
++		var status int
++		var eof bool
++		data, status, eof, err = c.request(ctx, timeout, method, q, body)
++		if err == nil || status != 0 || ctx.Err() != nil {
++			return data, status, eof, err
++		}
++	}
++	return nil, 0, false, err
++}
++
++func (c breakerClient) upload(ctx context.Context, conn net.Conn, id string) {
++	for seq := uint64(0); ; seq++ {
++		b, err := breakerRead(conn, breakerMaxChunk)
++		if len(b) > 0 {
++			q := url.Values{"hray16": {id}, "op": {"up"}, "seq": {strconv.FormatUint(seq, 10)}}
++			if _, status, _, sendErr := c.retry(ctx, 5*time.Second, http.MethodPost, q, b); sendErr != nil || status != http.StatusNoContent {
++				return
++			}
++		}
++		if err != nil {
++			return
++		}
++	}
++}
++
++func (c breakerClient) download(ctx context.Context, conn net.Conn, id string) {
++	type result struct {
++		seq  uint64
++		data []byte
++		eof  bool
++		err  error
++	}
++	results := make(chan result, breakerWindow)
++	pending := make(map[uint64]result, breakerWindow)
++	running := make(map[uint64]bool, breakerWindow)
++	window := 1
++	var next uint64
++	for {
++		for seq := next; seq < next+uint64(window); seq++ {
++			if _, buffered := pending[seq]; buffered || running[seq] {
++				continue
++			}
++			running[seq] = true
++			go func(seq, ack uint64, active bool) {
++				q := url.Values{"hray16": {id}, "op": {"down"}, "seq": {strconv.FormatUint(seq, 10)}, "ack": {strconv.FormatUint(ack, 10)}}
++				wait := breakerIdle
++				if active {
++					wait = breakerBurst
++					q.Set("active", "1")
++				}
++				data, _, eof, err := c.retry(ctx, wait+2*time.Second, http.MethodGet, q, nil)
++				select {
++				case results <- result{seq, data, eof, err}:
++				case <-ctx.Done():
++				}
++			}(seq, next, window > 1)
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case part := <-results:
++			delete(running, part.seq)
++			if part.err != nil {
++				return
++			}
++			if len(part.data) == 0 && !part.eof {
++				window = 1
++				continue
++			}
++			pending[part.seq] = part
++			for {
++				part, ok := pending[next]
++				if !ok {
++					break
++				}
++				delete(pending, next)
++				if len(part.data) > 0 {
++					if _, err := conn.Write(part.data); err != nil {
++						return
++					}
++				}
++				if part.eof {
++					return
++				}
++				next++
++				if len(part.data) > 4096 {
++					window = c.maxWindow
++				}
++			}
++		}
++	}
++}
++
++type breakerChunk struct {
++	data []byte
++	eof  bool
++}
++
++type breakerSession struct {
++	worker net.Conn
++	touch  atomic.Int64
++	done   chan struct{}
++
++	upMu   sync.Mutex
++	nextUp uint64
++
++	downMu   sync.Mutex
++	changed  chan struct{}
++	chunks   [breakerWindow]breakerChunk
++	nextDown uint64
++	ack      uint64
++	eof      bool
++}
++
++func (s *breakerSession) notify() {
++	close(s.changed)
++	s.changed = make(chan struct{})
++}
++
++func (s *breakerSession) produce() {
++	for {
++		s.downMu.Lock()
++		for s.nextDown-s.ack >= breakerWindow {
++			wait := s.changed
++			s.downMu.Unlock()
++			select {
++			case <-wait:
++			case <-s.done:
++				return
++			}
++			s.downMu.Lock()
++		}
++		s.downMu.Unlock()
++		data, err := breakerRead(s.worker, breakerMinChunk+randv2.IntN(breakerMaxChunk-breakerMinChunk+1))
++		s.downMu.Lock()
++		s.chunks[s.nextDown%breakerWindow] = breakerChunk{data, err != nil}
++		s.nextDown++
++		s.eof = err != nil
++		s.notify()
++		s.downMu.Unlock()
++		if err != nil {
++			return
++		}
++	}
++}
++
++func (h *requestHandler) getBreaker(id string, open bool, remote net.Addr) *breakerSession {
++	h.sessionMu.Lock()
++	defer h.sessionMu.Unlock()
++	if s := h.breakers[id]; s != nil || !open {
++		return s
++	}
++	if h.breakers == nil {
++		h.breakers = make(map[string]*breakerSession)
++	}
++	if len(h.breakers) >= 128 {
++		return nil
++	}
++	peer, worker := net.Pipe()
++	s := &breakerSession{worker: worker, changed: make(chan struct{}), done: make(chan struct{})}
++	s.touch.Store(time.Now().UnixNano())
++	h.breakers[id] = s
++	go h.addConn(stat.Connection(&splitConn{reader: peer, writer: peer, remote: remote}))
++	go s.produce()
++	go func() {
++		ticker := time.NewTicker(breakerIdle)
++		defer ticker.Stop()
++		for {
++			select {
++			case now := <-ticker.C:
++				if now.Sub(time.Unix(0, s.touch.Load())) >= breakerIdleExpiry {
++					h.closeBreaker(id, s)
++					return
++				}
++			case <-s.done:
++				return
++			}
++		}
++	}()
++	return s
++}
++
++func (h *requestHandler) closeBreaker(id string, s *breakerSession) {
++	h.sessionMu.Lock()
++	if h.breakers[id] != s {
++		h.sessionMu.Unlock()
++		return
++	}
++	delete(h.breakers, id)
++	h.sessionMu.Unlock()
++	close(s.done)
++	_ = s.worker.Close()
++}
++
++func (h *requestHandler) serveBreaker(w http.ResponseWriter, r *http.Request) {
++	q := r.URL.Query()
++	id, op := q.Get("hray16"), q.Get("op")
++	if len(id) != 32 {
++		http.NotFound(w, r)
++		return
++	}
++	if _, err := hex.DecodeString(id); err != nil {
++		http.NotFound(w, r)
++		return
++	}
++	remote, _ := net.ResolveTCPAddr("tcp", r.RemoteAddr)
++	s := h.getBreaker(id, op == "open" && r.Method == http.MethodPost && r.ContentLength == 0, remote)
++	if s == nil {
++		http.NotFound(w, r)
++		return
++	}
++	switch {
++	case op == "open" && r.Method == http.MethodPost && r.ContentLength == 0:
++		w.WriteHeader(http.StatusNoContent)
++	case op == "close" && r.Method == http.MethodPost && r.ContentLength == 0:
++		h.closeBreaker(id, s)
++		w.WriteHeader(http.StatusNoContent)
++	case op == "up" && r.Method == http.MethodPost:
++		s.serveUpload(w, r, q.Get("seq"))
++	case op == "down" && r.Method == http.MethodGet:
++		s.serveDownload(w, r, q)
++	default:
++		http.NotFound(w, r)
++	}
++}
++
++func (s *breakerSession) serveUpload(w http.ResponseWriter, r *http.Request, seqText string) {
++	seq, err := strconv.ParseUint(seqText, 10, 64)
++	if err != nil || r.ContentLength < 1 || r.ContentLength > breakerMaxChunk {
++		http.NotFound(w, r)
++		return
++	}
++	data, err := io.ReadAll(io.LimitReader(r.Body, breakerMaxChunk+1))
++	if err != nil || int64(len(data)) != r.ContentLength {
++		http.NotFound(w, r)
++		return
++	}
++	s.upMu.Lock()
++	defer s.upMu.Unlock()
++	switch {
++	case seq == s.nextUp:
++		// Commit the accepted write once; retries of this sequence only acknowledge it.
++		_ = s.worker.SetWriteDeadline(time.Now().Add(5 * time.Second))
++		_, err = s.worker.Write(data)
++		_ = s.worker.SetWriteDeadline(time.Time{})
++		if err != nil {
++			_ = s.worker.Close()
++			http.NotFound(w, r)
++			return
++		}
++		s.nextUp++
++	case s.nextUp == 0 || seq != s.nextUp-1:
++		http.NotFound(w, r)
++		return
++	}
++	s.touch.Store(time.Now().UnixNano())
++	w.WriteHeader(http.StatusNoContent)
++}
++
++func (s *breakerSession) serveDownload(w http.ResponseWriter, r *http.Request, q url.Values) {
++	seq, seqErr := strconv.ParseUint(q.Get("seq"), 10, 64)
++	ack, ackErr := strconv.ParseUint(q.Get("ack"), 10, 64)
++	if seqErr != nil || ackErr != nil || ack > seq || seq-ack >= breakerWindow {
++		http.NotFound(w, r)
++		return
++	}
++	s.downMu.Lock()
++	if ack > s.nextDown || seq < s.ack {
++		s.downMu.Unlock()
++		http.NotFound(w, r)
++		return
++	}
++	if ack > s.ack {
++		for i := s.ack; i < ack; i++ {
++			s.chunks[i%breakerWindow] = breakerChunk{}
++		}
++		s.ack = ack
++		s.notify()
++	}
++	s.touch.Store(time.Now().UnixNano())
++	wait := breakerIdle
++	if q.Get("active") == "1" {
++		wait = breakerBurst
++	}
++	timer := time.NewTimer(wait)
++	defer timer.Stop()
++	for seq >= s.nextDown && !s.eof {
++		changed := s.changed
++		s.downMu.Unlock()
++		select {
++		case <-changed:
++		case <-timer.C:
++			w.WriteHeader(http.StatusNoContent)
++			return
++		case <-s.done:
++			http.NotFound(w, r)
++			return
++		case <-r.Context().Done():
++			return
++		}
++		s.downMu.Lock()
++	}
++	if seq < s.ack {
++		s.downMu.Unlock()
++		http.NotFound(w, r)
++		return
++	}
++	chunk := breakerChunk{eof: true}
++	if seq < s.nextDown {
++		chunk = s.chunks[seq%breakerWindow]
++	}
++	s.downMu.Unlock()
++	if chunk.eof {
++		w.Header().Set("X-Chimera-EOF", "1")
++	}
++	w.Header().Set("Cache-Control", "no-store")
++	_, _ = w.Write(chunk.data)
++}
+diff --git a/transport/internet/chimera/breaker_test.go b/transport/internet/chimera/breaker_test.go
+new file mode 100644
+index 0000000..d94ab14
+--- /dev/null
++++ b/transport/internet/chimera/breaker_test.go
+@@ -0,0 +1,189 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	gotls "crypto/tls"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/url"
++	"strings"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++func TestHrayBreakerUploadRetryDoesNotWriteTwice(t *testing.T) {
++	server, peer := net.Pipe()
++	defer server.Close()
++	defer peer.Close()
++	session := &breakerSession{worker: server}
++	read := make(chan string, 1)
++	go func() {
++		payload := make([]byte, 4)
++		_, _ = io.ReadFull(peer, payload)
++		read <- string(payload)
++	}()
++	send := func(seq string) int {
++		w := httptest.NewRecorder()
++		r := httptest.NewRequest(http.MethodPost, "/", strings.NewReader("data"))
++		session.serveUpload(w, r, seq)
++		return w.Code
++	}
++	if got := send("1"); got != http.StatusNotFound {
++		t.Fatalf("out of order: %d", got)
++	}
++	if got := send("0"); got != http.StatusNoContent || <-read != "data" {
++		t.Fatalf("initial upload: %d", got)
++	}
++	if got := send("0"); got != http.StatusNoContent || session.nextUp != 1 {
++		t.Fatalf("duplicate upload: %d, sequence %d", got, session.nextUp)
++	}
++}
++
++func TestHrayBreakerDownloadAckKeepsChunksForRetry(t *testing.T) {
++	session := &breakerSession{nextDown: 2, changed: make(chan struct{})}
++	session.chunks[0].data = []byte("first")
++	session.chunks[1].data = []byte("second")
++	get := func(seq, ack string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		r := httptest.NewRequest(http.MethodGet, "/", nil)
++		session.serveDownload(w, r, url.Values{"seq": {seq}, "ack": {ack}})
++		return w
++	}
++	for range 2 {
++		if got := get("0", "0"); got.Code != http.StatusOK || got.Body.String() != "first" {
++			t.Fatalf("retry received %d %q", got.Code, got.Body)
++		}
++	}
++	if got := get("1", "1"); got.Code != http.StatusOK || got.Body.String() != "second" || session.chunks[0].data != nil {
++		t.Fatalf("ack received %d %q", got.Code, got.Body)
++	}
++	if get("0", "0").Code != http.StatusNotFound || get("12", "2").Code != http.StatusNotFound {
++		t.Fatal("out-of-window sequences must return 404")
++	}
++}
++
++func TestHrayBreakerReadBoundedChunk(t *testing.T) {
++	reader, writer := net.Pipe()
++	defer reader.Close()
++	defer writer.Close()
++	go func() {
++		_, _ = writer.Write([]byte("abcd"))
++	}()
++	start := time.Now()
++	chunk, err := breakerRead(reader, breakerMaxChunk)
++	if err != nil || string(chunk) != "abcd" || time.Since(start) > time.Second {
++		t.Fatalf("partial batch: %q, %v", chunk, err)
++	}
++}
++
++func TestHrayChimeraBreakerRoundTrip(t *testing.T) {
++	port := freeTCPPort(t)
++	accepted := make(chan stat.Connection, 1)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(conn stat.Connection) { accepted <- conn })
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
++	defer cancel()
++	clientSettings := transportSettings(false, "secret-token", certPEM, keyPEM)
++	clientSettings.ProtocolSettings.(*Config).Mode = "chimera-16kb"
++	client, err := Dial(ctx, xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port)), clientSettings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++
++	var server stat.Connection
++	select {
++	case server = <-accepted:
++	case <-ctx.Done():
++		t.Fatal("server did not accept breaker stream")
++	}
++	defer server.Close()
++
++	payload := bytes.Repeat([]byte("Hray-Chimera-16KB-Breaker/"), 4096)
++	errCh := make(chan error, 1)
++	go func() {
++		got := make([]byte, len(payload))
++		_, err := io.ReadFull(server, got)
++		if err != nil {
++			errCh <- err
++			return
++		}
++		if !bytes.Equal(got, payload) {
++			errCh <- io.ErrUnexpectedEOF
++			return
++		}
++		_, err = server.Write(payload)
++		errCh <- err
++	}()
++	if _, err := client.Write(payload); err != nil {
++		t.Fatal(err)
++	}
++	got := make([]byte, len(payload))
++	if _, err := io.ReadFull(client, got); err != nil {
++		t.Fatal(err)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatal("breaker round trip payload mismatch")
++	}
++	if err := <-errCh; err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestHrayChimeraProbeEndpointsAndBreakerPathShareListener(t *testing.T) {
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	client := &http.Client{Transport: &http.Transport{
++		TLSClientConfig:   &gotls.Config{InsecureSkipVerify: true},
++		ForceAttemptHTTP2: true,
++	}}
++	base := "https://" + listener.Addr().String()
++	resp, err := client.Get(base + "/generate_204")
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusNoContent {
++		t.Fatalf("generate_204 status = %d", resp.StatusCode)
++	}
++	resp, err = client.Get(base + "/probe-64k.bin")
++	if err != nil {
++		t.Fatal(err)
++	}
++	body, err := io.ReadAll(resp.Body)
++	resp.Body.Close()
++	if err != nil || resp.StatusCode != http.StatusOK || len(body) != 64*1024 || resp.ContentLength != 64*1024 {
++		t.Fatalf("probe status=%d len=%d contentLength=%d err=%v", resp.StatusCode, len(body), resp.ContentLength, err)
++	}
++	// Breaker path without an active session must not leak a different response.
++	req, _ := http.NewRequest(http.MethodPost, base+"/api/stream/16kb/", nil)
++	resp, err = client.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	resp.Body.Close()
++	if resp.StatusCode != http.StatusNotFound {
++		t.Fatalf("unknown breaker path status = %d", resp.StatusCode)
++	}
++}
 diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
 new file mode 100644
 index 0000000..d1cfbc8
@@ -369,10 +1030,10 @@ index 0000000..d1cfbc8
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..bf6d278
+index 0000000..987b912
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,110 @@
+@@ -0,0 +1,131 @@
 +package chimera
 +
 +import (
@@ -384,7 +1045,10 @@ index 0000000..bf6d278
 +	"github.com/xtls/xray-core/transport/internet"
 +)
 +
-+const protocolName = "chimera"
++const (
++	protocolName = "chimera"
++	breakerMode  = "chimera-16kb"
++)
 +
 +// Config is the standalone wire configuration of the Chimera HTTPS transport.
 +// It deliberately shares no XHTTP settings: one request carries one full-duplex
@@ -410,6 +1074,19 @@ index 0000000..bf6d278
 +	return query
 +}
 +
++func (c *Config) GetBreakerPath() string {
++	base := strings.TrimSuffix(c.GetNormalizedPath(), "/")
++	return base + "/16kb/"
++}
++
++func (c *Config) GetNormalizedMode() string {
++	mode := c.GetMode()
++	if mode == "" {
++		return "stream-one"
++	}
++	return mode
++}
++
 +func (c *Config) GetNormalizedMaxHeaderBytes() int {
 +	if c.GetMaxHeaderBytes() <= 0 {
 +		return 8192
@@ -433,6 +1110,11 @@ index 0000000..bf6d278
 +	}
 +	if path := c.GetPath(); len(path) > 2048 || strings.ContainsAny(path, "\r\n\x00") {
 +		return errors.New("chimera: invalid path")
++	}
++	switch c.Mode {
++	case "", "stream-one", breakerMode:
++	default:
++		return errors.New("chimera: unsupported mode")
 +	}
 +	if c.MaxHeaderBytes < 0 || c.MaxHeaderBytes > 1<<20 {
 +		return errors.New("chimera: maxHeaderBytes must be between 0 and 1048576")
@@ -485,10 +1167,10 @@ index 0000000..bf6d278
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..467296f
+index 0000000..858d3e1
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,163 @@
+@@ -0,0 +1,172 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
@@ -519,6 +1201,7 @@ index 0000000..467296f
 +	Headers        map[string]string      `protobuf:"bytes,3,rep,name=headers,proto3" json:"headers,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
 +	Token          string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
 +	MaxHeaderBytes int32                  `protobuf:"varint,5,opt,name=max_header_bytes,json=maxHeaderBytes,proto3" json:"max_header_bytes,omitempty"`
++	Mode           string                 `protobuf:"bytes,6,opt,name=mode,proto3" json:"mode,omitempty"`
 +	unknownFields  protoimpl.UnknownFields
 +	sizeCache      protoimpl.SizeCache
 +}
@@ -588,17 +1271,25 @@ index 0000000..467296f
 +	return 0
 +}
 +
++func (x *Config) GetMode() string {
++	if x != nil {
++		return x.Mode
++	}
++	return ""
++}
++
 +var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
 +	"\n" +
-+	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\xfc\x01\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x90\x02\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
 +	"\aheaders\x18\x03 \x03(\v24.xray.transport.internet.chimera.Config.HeadersEntryR\aheaders\x12\x14\n" +
 +	"\x05token\x18\x04 \x01(\tR\x05token\x12(\n" +
-+	"\x10max_header_bytes\x18\x05 \x01(\x05R\x0emaxHeaderBytes\x1a:\n" +
++	"\x10max_header_bytes\x18\x05 \x01(\x05R\x0emaxHeaderBytes\x12\x12\n" +
++	"\x04mode\x18\x06 \x01(\tR\x04mode\x1a:\n" +
 +	"\fHeadersEntry\x12\x10\n" +
 +	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 +	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
@@ -654,10 +1345,10 @@ index 0000000..467296f
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..eed2d27
+index 0000000..964c01a
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,12 @@
+@@ -0,0 +1,13 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
@@ -669,6 +1360,7 @@ index 0000000..eed2d27
 +  map<string, string> headers = 3;
 +  string token = 4;
 +  int32 max_header_bytes = 5;
++  string mode = 6;
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
@@ -747,10 +1439,10 @@ index 0000000..25ccf2c
 +func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..1c28be2
+index 0000000..c212675
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,294 @@
 +package chimera
 +
 +import (
@@ -764,6 +1456,7 @@ index 0000000..1c28be2
 +	"strings"
 +	"sync"
 +
++	utls "github.com/refraction-networking/utls"
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
 +	xnet "github.com/xtls/xray-core/common/net"
@@ -829,7 +1522,7 @@ index 0000000..1c28be2
 +}
 +
 +func dialStrictTLS(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
-+	tlsConfig *tls.Config, gotlsConfig *gotls.Config) (net.Conn, error) {
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config, cache utls.ClientSessionCache) (net.Conn, error) {
 +	var raw net.Conn
 +	var err error
 +	if streamSettings.FinalMask != nil {
@@ -846,6 +1539,9 @@ index 0000000..1c28be2
 +		return nil, errors.New("chimera: unknown TLS fingerprint")
 +	}
 +	client := tls.UClient(raw, gotlsConfig.Clone(), fingerprint).(*tls.UConn)
++	if cache != nil {
++		client.SetSessionCache(cache)
++	}
 +	if err := client.HandshakeContext(ctx); err != nil {
 +		raw.Close()
 +		return nil, err
@@ -862,7 +1558,7 @@ index 0000000..1c28be2
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *httpClient {
 +	transport := &chimerah2.Transport{
 +		DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-+			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig)
++			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig, nil)
 +		},
 +		IdleConnTimeout: xnet.ConnIdleTimeout,
 +		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
@@ -889,6 +1585,18 @@ index 0000000..1c28be2
 +	return actual.(*httpClient).client
 +}
 +
++func applyRequestHeaders(req *http.Request, cfg *Config) {
++	header := cfg.RequestHeaders()
++	utils.TryDefaultHeadersWith(header, "fetch")
++	if header.Get("Content-Type") == "" {
++		header.Set("Content-Type", "application/octet-stream")
++	}
++	if cfg.Token != "" {
++		header.Set("Authorization", "Bearer "+cfg.Token)
++	}
++	req.Header = header
++}
++
 +func buildRequest(ctx context.Context, authority string, cfg *Config, body io.Reader) (*http.Request, error) {
 +	requestURL := url.URL{
 +		Scheme:   "https",
@@ -901,16 +1609,32 @@ index 0000000..1c28be2
 +		return nil, err
 +	}
 +	req.Host = authority
-+	header := cfg.RequestHeaders()
-+	utils.TryDefaultHeadersWith(header, "fetch")
-+	if header.Get("Content-Type") == "" {
-+		header.Set("Content-Type", "application/octet-stream")
-+	}
-+	if cfg.Token != "" {
-+		header.Set("Authorization", "Bearer "+cfg.Token)
-+	}
-+	req.Header = header
++	applyRequestHeaders(req, cfg)
 +	return req, nil
++}
++
++func dialBreaker(ctx context.Context, dest xnet.Destination, cfg *Config, authority string,
++	streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config, gotlsConfig *gotls.Config) (stat.Connection, error) {
++	cache := utls.NewLRUClientSessionCache(8)
++	dial := func(dialCtx context.Context) (net.Conn, error) {
++		return dialStrictTLS(dialCtx, dest, streamSettings, tlsConfig, gotlsConfig, cache)
++	}
++	u := url.URL{
++		Scheme:   "https",
++		Host:     authority,
++		Path:     cfg.GetBreakerPath(),
++		RawQuery: cfg.GetNormalizedQuery(),
++	}
++	breaker := breakerClient{
++		cfg:       cfg,
++		url:       u,
++		authority: authority,
++		dial:      dial,
++		h2:        &chimerah2.Transport{},
++		maxWindow: breakerWindow,
++	}
++	errors.LogInfo(ctx, "Chimera 16KB-Breaker is dialing ", authority, cfg.GetBreakerPath())
++	return breaker.open(ctx)
 +}
 +
 +func Dial(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
@@ -929,6 +1653,9 @@ index 0000000..1c28be2
 +	gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 +	if err := verifyStrictAuthority(gotlsConfig, authority); err != nil {
 +		return nil, err
++	}
++	if cfg.GetNormalizedMode() == breakerMode {
++		return dialBreaker(ctx, dest, cfg, authority, streamSettings, tlsConfig, gotlsConfig)
 +	}
 +	client := getHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
 +
@@ -1012,10 +1739,10 @@ index 0000000..1c28be2
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..d8c5263
+index 0000000..6a5c66c
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,260 @@
 +package chimera
 +
 +import (
@@ -1026,6 +1753,7 @@ index 0000000..d8c5263
 +	"io"
 +	"net"
 +	"net/http"
++	"strconv"
 +	"sync"
 +	"time"
 +
@@ -1042,8 +1770,11 @@ index 0000000..d8c5263
 +type requestHandler struct {
 +	config         *Config
 +	path           string
++	breakerPath    string
 +	addConn        internet.ConnHandler
 +	socketSettings *internet.SocketConfig
++	sessionMu      sync.Mutex
++	breakers       map[string]*breakerSession
 +}
 +
 +func (h *requestHandler) validHost(requestHost string) bool {
@@ -1068,7 +1799,42 @@ index 0000000..d8c5263
 +	http.NotFound(w, r)
 +}
 +
++func serveProbeEndpoint(writer http.ResponseWriter, request *http.Request) bool {
++	if request.Method != http.MethodGet {
++		return false
++	}
++	switch request.URL.Path {
++	case "/generate_204":
++		writer.WriteHeader(http.StatusNoContent)
++		return true
++	case "/probe-64k.bin":
++		const size = 64 * 1024
++		data := make([]byte, size)
++		for i := range data {
++			data[i] = byte((i*31 + 17) % 251)
++		}
++		writer.Header().Set("Content-Type", "application/octet-stream")
++		writer.Header().Set("Content-Length", strconv.Itoa(size))
++		writer.Header().Set("Cache-Control", "no-store")
++		writer.WriteHeader(http.StatusOK)
++		_, _ = writer.Write(data)
++		return true
++	}
++	return false
++}
++
 +func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
++	if serveProbeEndpoint(writer, request) {
++		return
++	}
++	if request.URL.Path == h.breakerPath && request.URL.Query().Get("hray16") != "" {
++		if request.ProtoMajor != 2 || !h.validHost(request.Host) || !h.authorized(request) {
++			h.reject(writer, request)
++			return
++		}
++		h.serveBreaker(writer, request)
++		return
++	}
 +	if request.ProtoMajor != 2 || request.Method != http.MethodPost ||
 +		request.URL.Path != h.path || !h.validHost(request.Host) || !h.authorized(request) {
 +		h.reject(writer, request)
@@ -1199,6 +1965,7 @@ index 0000000..d8c5263
 +	handler := &requestHandler{
 +		config:         cfg,
 +		path:           cfg.GetNormalizedPath(),
++		breakerPath:    cfg.GetBreakerPath(),
 +		addConn:        addConn,
 +		socketSettings: streamSettings.SocketSettings,
 +	}

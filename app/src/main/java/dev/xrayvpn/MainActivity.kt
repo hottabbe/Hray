@@ -75,6 +75,9 @@ import dev.xrayvpn.vpn.TunnelService
 import dev.xrayvpn.vpn.TunnelRequest
 import dev.xrayvpn.vpn.TunnelSession
 import dev.xrayvpn.vpn.TunnelStatus
+import dev.xrayvpn.vpn.DownloadProbeStatus
+import dev.xrayvpn.vpn.LatencyProbe
+import dev.xrayvpn.vpn.autoProbeOrigin
 import dev.xrayvpn.vpn.CoreConfig
 import dev.xrayvpn.vpn.CoreConfigInput
 import dev.xrayvpn.vpn.XrayConfigTranslator
@@ -82,6 +85,7 @@ import dev.xrayvpn.vpn.measure
 import dev.xrayvpn.update.UpdateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
@@ -541,6 +545,7 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     private var loaded by mutableStateOf(false)
     val canImport: Boolean get() = loaded && !busy && !probing
     private var loadedRevision = -1L
+    private var autoBreakerJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -550,6 +555,8 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 if (status == TunnelStatus.Starting || status == TunnelStatus.Switching ||
                     status == TunnelStatus.Stopping || status == TunnelStatus.Blocked
                 ) cancelProbes()
+                if (status == TunnelStatus.Active) scheduleAutoBreakerCheck()
+                else if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) autoBreakerJob?.cancel()
             }
         }
         runOperation("Не удалось открыть сохранённые подписки") {
@@ -578,6 +585,29 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                     error = "Не удалось прочитать обновлённые подписки"
                 }
             }
+        }
+    }
+
+    private fun scheduleAutoBreakerCheck() {
+        if (trafficSettings.core.chimeraBreakerEnabled) return
+        val selectedPair = selected ?: return
+        val profile = groups.firstOrNull { it.source.id == selectedPair.first }
+            ?.profiles?.firstOrNull { it.id == selectedPair.second } ?: return
+        val origin = autoProbeOrigin(profile) ?: return
+        if (autoBreakerJob?.isActive == true) return
+        autoBreakerJob = viewModelScope.launch {
+            delay(1200)
+            if (TunnelSession.status.value != TunnelStatus.Active) return@launch
+            val report = withContext(Dispatchers.IO) {
+                runCatching { LatencyProbe.checkDownload(origin) }.getOrNull()
+            } ?: return@launch
+            if (TunnelSession.status.value != TunnelStatus.Active || selected != selectedPair) return@launch
+            if (report.status != DownloadProbeStatus.FROZEN_16KB) return@launch
+            if (trafficSettings.core.chimeraBreakerEnabled) return@launch
+            TraceLogger.event(TraceLayer.APP, "auto_16kb_breaker_enabled", level = TraceLevel.WARN)
+            saveTraffic(trafficSettings.copy(core = trafficSettings.core.copy(chimeraBreakerEnabled = true)))
+            reconnectRequest = true
+            TunnelService.stop(getApplication())
         }
     }
 

@@ -273,6 +273,7 @@ object SubscriptionParser {
                 path = transportPath,
                 bearerToken = chimeraSettings?.bearerToken.orEmpty(),
                 maxHeaderBytes = chimeraSettings?.maxHeaderBytes ?: 0,
+                mode = chimeraSettings?.mode.orEmpty(),
             )
         } else null
         val advanced = mutableListOf<String>()

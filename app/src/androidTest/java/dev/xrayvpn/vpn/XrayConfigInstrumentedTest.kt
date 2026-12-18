@@ -167,6 +167,12 @@ class XrayConfigInstrumentedTest {
         assertEquals("/api/stream/", chimera.getString("path"))
         assertEquals("test-credential", chimera.getString("token"))
         assertFalse(stream.has("xhttpSettings"))
+        val breaker = JSONObject(XrayConfig.create(
+            endpoint,
+            CoreTrafficOptions(chimeraBreakerEnabled = true),
+        )).proxy().getJSONObject("streamSettings").getJSONObject("chimeraSettings")
+        assertEquals("chimera-16kb", breaker.getString("mode"))
+        assertEquals("test-credential", breaker.getString("token"))
         assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
         assertThrows(IllegalArgumentException::class.java) {
             XrayConfig.create(endpoint.copy(alpn = listOf("h3")))

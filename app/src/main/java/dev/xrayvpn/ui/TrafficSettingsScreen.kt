@@ -459,7 +459,7 @@ internal fun TrafficSettingsScreen(
                         "Для совместимых профилей A1 и A2. Включает XHTTP stream-one. Применяется после переподключения.",
                         core.chimeraEnabled,
                     ) { update { draft.copy(core = core.copy(chimeraEnabled = it)) } }
-                    if (core.requireOuterTls12) {
+                    if (core.requireOuterTls12 || core.chimeraBreakerEnabled) {
                         TrafficToggle(
                             "Обход 16 КБ блокировок (16KB-Breaker)",
                             "Экспериментальный аварийный режим Chimera. Требует отдельной поддержки на ретрансляторе; " +

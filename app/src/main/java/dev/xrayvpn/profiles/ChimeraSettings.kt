@@ -12,6 +12,7 @@ data class ChimeraSettings(
     val path: String = "/",
     val bearerToken: String = "",
     val maxHeaderBytes: Int = 0,
+    val mode: String = "",
 ) {
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
@@ -19,6 +20,7 @@ data class ChimeraSettings(
             path.none { it.isISOControl() })
         require(bearerToken.isEmpty() || BEARER_TOKEN.matches(bearerToken))
         require(maxHeaderBytes in 0..1_048_576)
+        require(mode.isEmpty() || mode in MODES)
     }
 
     internal val isEmpty: Boolean
@@ -31,15 +33,17 @@ data class ChimeraSettings(
         if (maxHeaderBytes > 0) put("maxHeaderBytes", maxHeaderBytes)
     }
 
-    internal fun signature(): String = listOf(host, path, bearerToken, maxHeaderBytes).joinToString("\u0000")
+    internal fun signature(): String = listOf(host, path, bearerToken, maxHeaderBytes).joinToString("\u0000") +
+        if (mode.isEmpty()) "" else "\u0000$mode"
 
     override fun toString(): String = "ChimeraSettings([redacted])"
 
     companion object {
         private val BEARER_TOKEN = Regex("[A-Za-z0-9._~+/-]{1,512}={0,2}")
+        internal val MODES = setOf("stream-one", "chimera-16kb")
 
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
-            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes")
+            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode")
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
@@ -64,7 +68,8 @@ data class ChimeraSettings(
             }
             try {
                 ChimeraSettings(host = text("host"), path = path,
-                    bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes)
+                    bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes,
+                    mode = text("mode"))
             } catch (_: IllegalArgumentException) {
                 throw UnsupportedXhttp
             }

@@ -306,6 +306,9 @@ internal object XrayConfig {
                 put("path", path)
                 if (chimera.bearerToken.isNotEmpty()) put("token", chimera.bearerToken)
                 if (chimera.maxHeaderBytes > 0) put("maxHeaderBytes", chimera.maxHeaderBytes)
+                if (options.chimeraBreakerEnabled || chimera.mode == XhttpSettings.CHIMERA_BREAKER_MODE) {
+                    put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
+                }
             })
         } else if (browserTls12) {
             val xhttp = stream.getJSONObject("xhttpSettings")

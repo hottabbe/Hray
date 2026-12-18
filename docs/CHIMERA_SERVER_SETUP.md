@@ -144,7 +144,7 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
 
 Импортируйте `hray-a1-chimera.json` или `hray-a2-chimera.json` в Hray. Переключатель **Chimera · TLS 1.2 + HTTP/2** для этих профилей включать не нужно: транспорт сам требует `fingerprint: "yandex"`, TLS 1.2 и ALPN `h2`. Для одного сервера с прямым выходом замените в `relay-a1-chimera.json.template` исходящий REALITY-узел на `{"protocol":"freedom","settings":{}}` так же, как показано выше. В A2 внешний `relay` — это `chimera`, а внутренний `edge` остаётся TCP/REALITY без `flow`.
 
-Если Xray слушает TLS напрямую (без Nginx), в `tlsSettings` сервера укажите `alpn: ["h2"]`, `minVersion: "1.2"`, `maxVersion: "1.2"` и при необходимости `chimeraSettings.token`: сервер отвергает HTTP/1.1 и любой другой путь тем же `404`.
+Если Xray слушает TLS напрямую (без Nginx), в `tlsSettings` сервера укажите `alpn: ["h2"]`, `minVersion: "1.2"`, `maxVersion: "1.2"` и при необходимости `chimeraSettings.token`: сервер отвергает HTTP/1.1 и любой другой путь тем же `404`. Тот же listener автоматически обслуживает путь `<path>/16kb/` для `16KB-Breaker` и диагностические `GET /generate_204` и `/probe-64k.bin` (64 КиБ) для автоматической проверки 16 КБ в Hray. Если перед Xray стоит Nginx, проксируйте эти пути на тот же backend.
 
 
 ## 5. Проверьте установку
