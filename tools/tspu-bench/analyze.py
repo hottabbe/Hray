@@ -161,7 +161,10 @@ def main():
                 data = describe(row["flows"])
                 datasets[scope][row["lane"]].append((row["session"], *data))
     pairs = (("https13", "reality"), ("https12", "chimera-a1"), ("https13", "chimera-a1"),
-             ("https12", "chimera-a2"), ("https12-same", "chimera-a1"))
+             ("https12", "chimera-a2"), ("https12-same", "chimera-a1"),
+             ("https12-same", "xhttp"), ("https12-same", "chimera12"),
+             ("https13-same", "chimera13"), ("https12", "chimera12"),
+             ("https13", "chimera13"), ("xhttp", "chimera12"))
     for (profile, workload), dataset in sorted(datasets.items()):
         for reference, candidate in pairs:
             if reference in dataset and candidate in dataset:

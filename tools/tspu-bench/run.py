@@ -29,6 +29,7 @@ RELAY = 18446
 SOCKS = 18447
 SITE = 18080
 LANES = ("https12", "https13", "reality", "chimera-a1", "chimera-a2")
+COMPARE_LANES = ("https12-same", "https13-same", "xhttp", "chimera12", "chimera13")
 
 
 def stop(process, sig=signal.SIGTERM):
@@ -99,7 +100,7 @@ def nginx_config(args, lane, identity, folder):
     content = site(ORIGIN, "TLSv1.2 TLSv1.3")
     if lane in ("https12", "https13"):
         content += site(PORT, "TLSv1.2" if lane == "https12" else "TLSv1.3")
-    if lane.startswith("chimera") or lane == "https12-same":
+    if lane.startswith("chimera") or lane in ("https12-same", "https13-same", "xhttp"):
         template = (HERE.parents[1] / "docs/chimera-relay/nginx.conf.template").read_text()
         config = Template(template).safe_substitute(
             CHIMERA_LISTEN=f"127.0.0.1:{PORT}", CHIMERA_HOST="localhost",
@@ -109,6 +110,10 @@ def nginx_config(args, lane, identity, folder):
         config = config.replace("        location / {\n            try_files $uri $uri/ =404;\n        }",
                                 f"        location / {{ client_max_body_size 3m; proxy_intercept_errors on; "
                                 f"proxy_pass http://127.0.0.1:{SITE}; }}")
+        if lane in ("https13-same", "chimera13"):
+            config, count = re.subn(r"ssl_protocols TLSv1\.2;", "ssl_protocols TLSv1.3;", config)
+            if count != 1:
+                raise ValueError("expected exactly one ssl_protocols directive in relay template")
         if args.relay_body_buffer_kib != 256:
             for directive in ("http2_body_preread_size", "client_body_buffer_size"):
                 config, count = re.subn(rf"({directive}) \d+k;",
@@ -136,7 +141,34 @@ def run(args, lane, trial, folder):
         start(stack, folder, "nginx", [args.nginx, "-p", str(folder), "-c", str(config),
                                        "-g", "daemon off; master_process off;"], ORIGIN)
         proxy = []
-        if not lane.startswith("https"):
+        if lane in ("xhttp", "chimera12", "chimera13"):
+            if lane == "xhttp":
+                backend = dict(network="xhttp", security="none", xhttpSettings=dict(
+                    path="/api/stream/", mode="stream-one", host="localhost"))
+                front = dict(network="xhttp", security="tls", tlsSettings=dict(
+                    serverName="localhost", minVersion="1.2", maxVersion="1.2", alpn=["h2"], fingerprint="yandex",
+                    certificates=[dict(usage="verify", certificateFile=args.cert)]),
+                    xhttpSettings=dict(path="/api/stream/", mode="stream-one", host="localhost",
+                                       headers={"Authorization": f"Bearer {identity}"},
+                                       xmux=dict(maxConcurrency="8-16", hKeepAlivePeriod=-1)),
+                    sockopt=dict(tcpUserTimeout=8000))
+            else:
+                backend = dict(network="chimera", security="none", chimeraSettings=dict(
+                    host="localhost", path="/api/stream/"))
+                max_version = "1.3" if lane == "chimera13" else "1.2"
+                front = dict(network="chimera", security="tls", tlsSettings=dict(
+                    serverName="localhost", minVersion="1.2", maxVersion=max_version, alpn=["h2"],
+                    fingerprint="yandex", enableSessionResumption=True,
+                    certificates=[dict(usage="verify", certificateFile=args.cert)]),
+                    chimeraSettings=dict(host="localhost", path="/api/stream/", token=identity),
+                    sockopt=dict(tcpUserTimeout=8000))
+            relay = outbound(PORT, identity, front, tag="proxy")
+            relay_routes = [dict(protocol="freedom", settings=dict(finalRules=[
+                dict(action="allow", network="tcp", ip=["127.0.0.1"], port=str(ORIGIN)), dict(action="block")]))]
+            xray("relay", RELAY, [inbound(RELAY, identity, backend)], relay_routes)
+            xray("client", SOCKS, [dict(protocol="socks", listen="127.0.0.1", port=SOCKS)], [relay])
+            proxy = ["--socks", f"socks5://127.0.0.1:{SOCKS}"]
+        if lane in ("reality", "chimera-a1", "chimera-a2"):
             keys = re.findall(r":\s*(\S+)", subprocess.check_output([args.xray, "x25519"], text=True))
             private, public = keys[:2]
             short = "0123456789abcdef"
@@ -177,8 +209,11 @@ def run(args, lane, trial, folder):
                 xray("relay", RELAY, [inbound(RELAY, identity, backend)], relay_routes)
             xray("client", SOCKS, [dict(protocol="socks", listen="127.0.0.1", port=SOCKS)], routes)
             proxy = ["--socks", f"socks5://127.0.0.1:{SOCKS}"]
-        if lane == "https12-same":
-            start(stack, folder, "same-stack", [args.same_stack, "-ca", args.cert], SOCKS)
+        if lane in ("https12-same", "https13-same"):
+            same_cmd = [args.same_stack, "-ca", args.cert]
+            if lane == "https13-same":
+                same_cmd.append("-tls13")
+            start(stack, folder, "same-stack", same_cmd, SOCKS)
         if args.check_http:
             raw = subprocess.check_output([sys.executable, HERE / "check-endpoint.py", "--ca", args.cert], text=True)
             return {"lane": lane, "session": f"{trial:04}", "profile": args.profile,
@@ -191,7 +226,7 @@ def run(args, lane, trial, folder):
                 captures.enter_context(capture_tcp(backend_pcap, RELAY))
             origin_port = PORT if not proxy else ORIGIN
             origin = f"https://localhost:{origin_port}"
-            if lane == "https12-same":
+            if lane in ("https12-same", "https13-same"):
                 origin = f"http://127.0.0.1:{SOCKS}"
                 proxy = ["--h2c"]
             cmd = [sys.executable, HERE / "workload.py", args.workload, "--origin",
@@ -232,7 +267,7 @@ def main():
     parser.add_argument("--workload", required=True, choices=("W1", "W2-2m", "W2-10m", "W3", "W4", "W5"))
     parser.add_argument("--rounds", default=20, type=int)
     parser.add_argument("--start-trial", default=0, type=int, help="first session number for a separate batch")
-    parser.add_argument("--lanes", choices=(*LANES, "https12-same"), nargs="+", default=LANES)
+    parser.add_argument("--lanes", choices=(*LANES, *COMPARE_LANES), nargs="+", default=LANES)
     parser.add_argument("--same-stack", type=lambda s: str(Path(s).resolve()),
                         help="local HTTPS same-stack control bridge")
     parser.add_argument("--check-http", action="store_true", help="run separate fresh HTTPS conformance checks")
@@ -244,8 +279,8 @@ def main():
     parser.add_argument("--relay-padding", choices=("16-64",),
                         help="override XHTTP padding on both ends of the loopback relay")
     args = parser.parse_args()
-    if "https12-same" in args.lanes and not args.same_stack:
-        parser.error("--lanes https12-same requires --same-stack")
+    if any(lane.endswith("-same") for lane in args.lanes) and not args.same_stack:
+        parser.error("--lanes *-same requires --same-stack")
     if args.nginx_flow_audit and (args.check_http or any(not lane.startswith("chimera") for lane in args.lanes)):
         parser.error("--nginx-flow-audit requires only Chimera workload lanes")
     os.environ["HRAY_LAB_COALESCE"] = "1"

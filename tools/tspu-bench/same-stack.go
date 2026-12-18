@@ -20,6 +20,7 @@ import (
 
 func main() {
 	caPath := flag.String("ca", "", "PEM certificate for the local fixture")
+	tls13 := flag.Bool("tls13", false, "require TLS 1.3 instead of TLS 1.2")
 	flag.Parse()
 	ca, err := os.ReadFile(*caPath)
 	if err != nil {
@@ -42,18 +43,23 @@ func main() {
 				if err != nil {
 					return nil, err
 				}
+				minVersion, maxVersion := uint16(tls.VersionTLS12), uint16(tls.VersionTLS12)
+				required := uint16(tls.VersionTLS12)
+				if *tls13 {
+					minVersion, maxVersion, required = tls.VersionTLS13, tls.VersionTLS13, tls.VersionTLS13
+				}
 				conn := xraytls.UClient(raw, &tls.Config{
 					RootCAs: roots, ServerName: "localhost", NextProtos: []string{"h2"},
-					MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12,
+					MinVersion: minVersion, MaxVersion: maxVersion,
 				}, xraytls.GetFingerprint("yandex")).(*xraytls.UConn)
 				if err := conn.HandshakeContext(ctx); err != nil {
 					raw.Close()
 					return nil, err
 				}
 				state := conn.ConnectionState()
-				if state.Version != tls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
+				if state.Version != required || state.NegotiatedProtocol != "h2" {
 					raw.Close()
-					return nil, fmt.Errorf("fixture must negotiate TLS 1.2 and h2")
+					return nil, fmt.Errorf("fixture must negotiate TLS %s and h2", map[bool]string{true: "1.3", false: "1.2"}[*tls13])
 				}
 				return conn, nil
 			},

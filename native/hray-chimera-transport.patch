@@ -1906,6 +1906,133 @@ index 0000000..70fab79
 +func init() {
 +	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 +}
+diff --git a/transport/internet/chimera/downlink_test.go b/transport/internet/chimera/downlink_test.go
+new file mode 100644
+index 0000000..9129064
+--- /dev/null
++++ b/transport/internet/chimera/downlink_test.go
+@@ -0,0 +1,121 @@
++package chimera
++
++import (
++	"bytes"
++	"io"
++	"net/http"
++	"testing"
++	"time"
++)
++
++type recordingResponseWriter struct {
++	header  http.Header
++	status  int
++	writes  [][]byte
++	flushes int
++}
++
++func (w *recordingResponseWriter) Header() http.Header {
++	if w.header == nil {
++		w.header = make(http.Header)
++	}
++	return w.header
++}
++
++func (w *recordingResponseWriter) WriteHeader(status int) { w.status = status }
++
++func (w *recordingResponseWriter) Write(p []byte) (int, error) {
++	w.writes = append(w.writes, append([]byte(nil), p...))
++	return len(p), nil
++}
++
++func (w *recordingResponseWriter) Flush() { w.flushes++ }
++
++func TestHrayChimeraDownlinkPassesInteractiveWrites(t *testing.T) {
++	writer := &recordingResponseWriter{}
++	conn := newResponseConn(writer, writer)
++	defer conn.Close()
++	msg := []byte("interactive-echo")
++	if n, err := conn.Write(msg); err != nil || n != len(msg) {
++		t.Fatalf("Write = %d, %v", n, err)
++	}
++	if len(writer.writes) != 1 || !bytes.Equal(writer.writes[0], msg) || writer.flushes != 1 {
++		t.Fatalf("interactive write was not passed through: %#v, flushes=%d", writer.writes, writer.flushes)
++	}
++	if conn.batchTimer != nil {
++		t.Fatal("interactive write left a batch timer")
++	}
++}
++
++func TestHrayChimeraDownlinkCoalescesBulkWrites(t *testing.T) {
++	writer := &recordingResponseWriter{}
++	conn := newResponseConn(writer, writer)
++	defer conn.Close()
++	payload := make([]byte, 40_000)
++	for i := range payload {
++		payload[i] = byte(i * 31)
++	}
++	for offset := 0; offset < len(payload); {
++		end := offset + 8192
++		if end > len(payload) {
++			end = len(payload)
++		}
++		if n, err := conn.Write(payload[offset:end]); err != nil || n != end-offset {
++			t.Fatalf("Write = %d, %v", n, err)
++		}
++		offset = end
++	}
++	if err := conn.Close(); err != nil {
++		t.Fatal(err)
++	}
++	var got []byte
++	for _, chunk := range writer.writes {
++		if len(chunk) > downlinkBatchSize {
++			t.Fatalf("write chunk = %d, want <= %d", len(chunk), downlinkBatchSize)
++		}
++		got = append(got, chunk...)
++	}
++	if !bytes.Equal(got, payload) {
++		t.Fatalf("downlink differs: got %d bytes, want %d", len(got), len(payload))
++	}
++	if len(writer.writes) != 3 || len(writer.writes[0]) != downlinkBatchSize ||
++		len(writer.writes[1]) != downlinkBatchSize {
++		t.Fatalf("bulk chunk sizes = %d/%d/%d, want %d/%d/remainder",
++			len(writer.writes[0]), len(writer.writes[1]), len(writer.writes[len(writer.writes)-1]),
++			downlinkBatchSize, downlinkBatchSize)
++	}
++	if writer.flushes != len(writer.writes) {
++		t.Fatalf("flushes = %d, writes = %d", writer.flushes, len(writer.writes))
++	}
++}
++
++func TestHrayChimeraDownlinkFlushesPartialBatchOnTimer(t *testing.T) {
++	writer := &recordingResponseWriter{}
++	conn := newResponseConn(writer, writer)
++	defer conn.Close()
++	chunk := bytes.Repeat([]byte{0x5a}, 4096)
++	if _, err := conn.Write(chunk); err != nil {
++		t.Fatal(err)
++	}
++	if len(writer.writes) != 0 {
++		t.Fatalf("bulk write flushed eagerly: %d", len(writer.writes))
++	}
++	deadline := time.Now().Add(time.Second)
++	for len(writer.writes) == 0 && time.Now().Before(deadline) {
++		time.Sleep(5 * time.Millisecond)
++	}
++	if len(writer.writes) != 1 || !bytes.Equal(writer.writes[0], chunk) {
++		t.Fatalf("partial batch was not flushed by timer: %#v", writer.writes)
++	}
++}
++
++func TestHrayChimeraDownlinkRejectsWritesAfterClose(t *testing.T) {
++	writer := &recordingResponseWriter{}
++	conn := newResponseConn(writer, writer)
++	if err := conn.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := conn.Write([]byte("late")); err != io.ErrClosedPipe {
++		t.Fatalf("Write after Close error = %v, want ErrClosedPipe", err)
++	}
++}
 diff --git a/transport/internet/chimera/headers.go b/transport/internet/chimera/headers.go
 new file mode 100644
 index 0000000..328d80e
@@ -2052,10 +2179,10 @@ index 0000000..271df62
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..143e476
+index 0000000..a0b1913
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,273 @@
+@@ -0,0 +1,360 @@
 +package chimera
 +
 +import (
@@ -2210,16 +2337,53 @@ index 0000000..143e476
 +	conn.Close()
 +}
 +
++const (
++	downlinkBatchSize  = (16 << 10) - 9
++	downlinkBatchDelay = time.Millisecond
++)
++
 +type responseConn struct {
-+	mu      sync.Mutex
-+	writer  http.ResponseWriter
-+	flusher http.Flusher
-+	done    chan struct{}
-+	closed  bool
++	mu         sync.Mutex
++	writer     http.ResponseWriter
++	flusher    http.Flusher
++	done       chan struct{}
++	closed     bool
++	batch      []byte
++	batchTimer *time.Timer
++	batchErr   error
 +}
 +
 +func newResponseConn(writer http.ResponseWriter, flusher http.Flusher) *responseConn {
 +	return &responseConn{writer: writer, flusher: flusher, done: make(chan struct{})}
++}
++
++// flushLocked writes one response chunk and flushes it to the HTTP/2 layer.
++// Called with c.mu held.
++func (c *responseConn) flushLocked() error {
++	if len(c.batch) == 0 || c.batchErr != nil {
++		return c.batchErr
++	}
++	n, err := c.writer.Write(c.batch)
++	if err == nil && n != len(c.batch) {
++		err = io.ErrShortWrite
++	}
++	if err == nil && c.flusher != nil {
++		c.flusher.Flush()
++	}
++	c.batch = c.batch[:0]
++	if err != nil {
++		c.batchErr = err
++	}
++	return err
++}
++
++// flushTimerLocked flushes a partially filled batch after a bounded delay so
++// short final writes and interactive streams do not wait indefinitely.
++func (c *responseConn) flushTimerLocked() {
++	c.batchTimer = nil
++	if !c.closed {
++		_ = c.flushLocked()
++	}
 +}
 +
 +func (c *responseConn) Write(p []byte) (int, error) {
@@ -2228,19 +2392,69 @@ index 0000000..143e476
 +	if c.closed {
 +		return 0, io.ErrClosedPipe
 +	}
-+	n, err := c.writer.Write(p)
-+	if err == nil && c.flusher != nil {
-+		c.flusher.Flush()
++	if c.batchErr != nil {
++		return 0, c.batchErr
 +	}
-+	return n, err
++	if len(p) == 0 {
++		return 0, nil
++	}
++	// Small standalone writes are interactive or control traffic: forward
++	// them immediately. Once a bulk write starts, keep batching until the
++	// chunk fills or the short timer expires.
++	if len(c.batch) == 0 && len(p) < 4096 {
++		n, err := c.writer.Write(p)
++		if err == nil && n != len(p) {
++			err = io.ErrShortWrite
++		}
++		if err == nil && c.flusher != nil {
++			c.flusher.Flush()
++		}
++		if err != nil {
++			c.batchErr = err
++		}
++		return n, err
++	}
++	accepted := 0
++	for len(p) > 0 {
++		space := downlinkBatchSize - len(c.batch)
++		if space > len(p) {
++			space = len(p)
++		}
++		c.batch = append(c.batch, p[:space]...)
++		p = p[space:]
++		accepted += space
++		if len(c.batch) == downlinkBatchSize {
++			if c.batchTimer != nil {
++				c.batchTimer.Stop()
++				c.batchTimer = nil
++			}
++			if err := c.flushLocked(); err != nil {
++				return accepted, err
++			}
++		}
++	}
++	if len(c.batch) != 0 && c.batchTimer == nil {
++		c.batchTimer = time.AfterFunc(downlinkBatchDelay, func() {
++			c.mu.Lock()
++			defer c.mu.Unlock()
++			c.flushTimerLocked()
++		})
++	}
++	return accepted, nil
 +}
 +
 +func (c *responseConn) Close() error {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
 +	if !c.closed {
++		if c.batchTimer != nil {
++			c.batchTimer.Stop()
++			c.batchTimer = nil
++		}
++		err := c.flushLocked()
 +		c.closed = true
 +		close(c.done)
++		return err
 +	}
 +	return nil
 +}
