@@ -13,6 +13,7 @@ data class ChimeraSettings(
     val bearerToken: String = "",
     val maxHeaderBytes: Int = 0,
     val mode: String = "",
+    val allowTls13: Boolean = false,
 ) {
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
@@ -34,7 +35,8 @@ data class ChimeraSettings(
     }
 
     internal fun signature(): String = listOf(host, path, bearerToken, maxHeaderBytes).joinToString("\u0000") +
-        if (mode.isEmpty()) "" else "\u0000$mode"
+        if (mode.isEmpty()) "" else "\u0000$mode" +
+        if (!allowTls13) "" else "\u0000tls13"
 
     override fun toString(): String = "ChimeraSettings([redacted])"
 
@@ -43,7 +45,7 @@ data class ChimeraSettings(
         internal val MODES = setOf("stream-one", "chimera-16kb")
 
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
-            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode")
+            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13")
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
@@ -62,6 +64,11 @@ data class ChimeraSettings(
                 is String -> raw.toIntOrNull() ?: throw UnsupportedXhttp
                 else -> throw UnsupportedXhttp
             }
+            val allowTls13 = when (val raw = obj.fields["tls13"]) {
+                null -> false
+                is Boolean -> raw
+                else -> throw UnsupportedXhttp
+            }
             val path = text("path").ifEmpty { "/" }
             if (path.length > 2048 || !path.startsWith("/") || path.startsWith("//") || path.any { it.isISOControl() }) {
                 throw UnsupportedXhttp
@@ -69,7 +76,7 @@ data class ChimeraSettings(
             try {
                 ChimeraSettings(host = text("host"), path = path,
                     bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes,
-                    mode = text("mode"))
+                    mode = text("mode"), allowTls13 = allowTls13)
             } catch (_: IllegalArgumentException) {
                 throw UnsupportedXhttp
             }

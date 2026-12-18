@@ -293,7 +293,7 @@ internal object XrayConfig {
         val clampTls = strictTls && !retainInnerTls13
         val browserTls12 = clampTls && profile.isHttp2Tls
         val allowTls13 = browserTls12 && profile.transport == VlessTransport.CHIMERA &&
-            options.chimeraTls13 && !options.forceTls12
+            (options.chimeraTls13 || profile.chimeraSettings?.allowTls13 == true) && !options.forceTls12
         val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
         val chimeraRelay = browserTls12 && dialer == null && profile.supportsChimera
         if (relayToken.isNotEmpty() && !chimeraRelay) {

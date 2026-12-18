@@ -187,6 +187,12 @@ class XrayConfigInstrumentedTest {
             CoreTrafficOptions(chimeraTls13 = true, forceTls12 = true),
         )).proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
         assertEquals("1.2", forced12.getString("maxVersion"))
+        val profileTls13 = endpoint.copy(
+            chimeraSettings = endpoint.chimeraSettings?.copy(allowTls13 = true),
+        )
+        val tls13FromProfile = JSONObject(XrayConfig.create(profileTls13)).proxy()
+            .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertEquals("1.3", tls13FromProfile.getString("maxVersion"))
         assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
         assertThrows(IllegalArgumentException::class.java) {
             XrayConfig.create(endpoint.copy(alpn = listOf("h3")))

@@ -274,6 +274,7 @@ object SubscriptionParser {
                 bearerToken = chimeraSettings?.bearerToken.orEmpty(),
                 maxHeaderBytes = chimeraSettings?.maxHeaderBytes ?: 0,
                 mode = chimeraSettings?.mode.orEmpty(),
+                allowTls13 = chimeraSettings?.allowTls13 == true,
             )
         } else null
         val advanced = mutableListOf<String>()

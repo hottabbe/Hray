@@ -103,6 +103,11 @@ class XrayJsonSubscriptionTest {
             """{"host":"Relay.Example","path":"/api/stream/","token":"relay-token","mode":"chimera-16kb"}""",
         )).single()
         assertEquals("chimera-16kb", breaker.chimeraSettings?.mode)
+        val tls13 = SubscriptionParser.parse(chimera(
+            """{"host":"Relay.Example","path":"/api/stream/","token":"relay-token","tls13":true}""",
+        )).single()
+        assertEquals(true, tls13.chimeraSettings?.allowTls13)
+        assertTrue(SubscriptionParser.parse(chimera("""{"tls13":"yes"}""")).isEmpty())
 
         val viaHeader = SubscriptionParser.parse(chimera(
             """{"host":"Relay.Example","path":"/api/stream/","headers":{"Authorization":"Bearer header-token"}}""",
