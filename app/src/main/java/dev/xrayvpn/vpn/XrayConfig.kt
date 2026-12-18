@@ -292,6 +292,8 @@ internal object XrayConfig {
         val settings = json("serverName" to profile.serverName)
         val clampTls = strictTls && !retainInnerTls13
         val browserTls12 = clampTls && profile.isHttp2Tls
+        val allowTls13 = browserTls12 && profile.transport == VlessTransport.CHIMERA &&
+            options.chimeraTls13 && !options.forceTls12
         val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
         val chimeraRelay = browserTls12 && dialer == null && profile.supportsChimera
         if (relayToken.isNotEmpty() && !chimeraRelay) {
@@ -355,8 +357,9 @@ internal object XrayConfig {
                 }
                 if (clampTls) {
                     settings.put("minVersion", "1.2")
-                    settings.put("maxVersion", "1.2")
+                    settings.put("maxVersion", if (allowTls13) "1.3" else "1.2")
                 }
+                if (profile.transport == VlessTransport.CHIMERA) settings.put("enableSessionResumption", true)
                 stream.put("tlsSettings", settings)
             }
             "none" -> Unit

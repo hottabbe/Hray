@@ -173,6 +173,20 @@ class XrayConfigInstrumentedTest {
         )).proxy().getJSONObject("streamSettings").getJSONObject("chimeraSettings")
         assertEquals("chimera-16kb", breaker.getString("mode"))
         assertEquals("test-credential", breaker.getString("token"))
+        val tls13 = JSONObject(XrayConfig.create(
+            endpoint,
+            CoreTrafficOptions(chimeraTls13 = true),
+        )).proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertEquals("1.2", tls13.getString("minVersion"))
+        assertEquals("1.3", tls13.getString("maxVersion"))
+        assertEquals("yandex", tls13.getString("fingerprint"))
+        assertEquals("h2", tls13.getJSONArray("alpn").getString(0))
+        assertTrue(tls13.getBoolean("enableSessionResumption"))
+        val forced12 = JSONObject(XrayConfig.create(
+            endpoint,
+            CoreTrafficOptions(chimeraTls13 = true, forceTls12 = true),
+        )).proxy().getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertEquals("1.2", forced12.getString("maxVersion"))
         assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
         assertThrows(IllegalArgumentException::class.java) {
             XrayConfig.create(endpoint.copy(alpn = listOf("h3")))

@@ -29,6 +29,7 @@ internal data class CoreTrafficOptions(
     val forceTls12: Boolean = false,
     val chimeraEnabled: Boolean = false,
     val chimeraBreakerEnabled: Boolean = false,
+    val chimeraTls13: Boolean = false,
 ) {
     val requireOuterTls12: Boolean get() = forceTls12 || chimeraEnabled
     fun validate() {

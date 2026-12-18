@@ -1598,10 +1598,10 @@ index 0000000..25ccf2c
 +func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..5a6948b
+index 0000000..70fab79
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,304 @@
 +package chimera
 +
 +import (
@@ -1643,9 +1643,15 @@ index 0000000..5a6948b
 +	if tlsConfig == nil {
 +		return nil, errors.New("chimera requires TLS security")
 +	}
-+	if tlsConfig.Fingerprint != "yandex" || tlsConfig.MinVersion != "1.2" || tlsConfig.MaxVersion != "1.2" ||
-+		len(tlsConfig.NextProtocol) != 1 || tlsConfig.NextProtocol[0] != "h2" {
-+		return nil, errors.New("chimera requires fingerprint yandex, TLS 1.2 only and ALPN h2")
++	if tlsConfig.Fingerprint != "yandex" || len(tlsConfig.NextProtocol) != 1 || tlsConfig.NextProtocol[0] != "h2" {
++		return nil, errors.New("chimera requires fingerprint yandex and ALPN h2")
++	}
++	if tlsConfig.MinVersion == "1.2" {
++		if tlsConfig.MaxVersion != "1.2" && tlsConfig.MaxVersion != "1.3" {
++			return nil, errors.New("chimera requires TLS 1.2 or TLS 1.3")
++		}
++	} else if tlsConfig.MinVersion != "1.3" || tlsConfig.MaxVersion != "1.3" {
++		return nil, errors.New("chimera requires TLS 1.2 or TLS 1.3")
 +	}
 +	if tls.GetFingerprint(tlsConfig.Fingerprint) == nil {
 +		return nil, errors.New("chimera: unknown TLS fingerprint")
@@ -1717,18 +1723,23 @@ index 0000000..5a6948b
 +		return nil, err
 +	}
 +	state := client.ConnectionState()
-+	if state.Version != gotls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
++	if state.NegotiatedProtocol != "h2" ||
++		(state.Version != gotls.VersionTLS12 && state.Version != gotls.VersionTLS13) ||
++		(tlsConfig.MaxVersion == "1.2" && state.Version != gotls.VersionTLS12) ||
++		(tlsConfig.MinVersion == "1.3" && state.Version != gotls.VersionTLS13) {
 +		raw.Close()
-+		return nil, errors.New("chimera requires TLS 1.2 and HTTP/2, got ", gotls.VersionName(state.Version), " alpn ", state.NegotiatedProtocol)
++		return nil, errors.New("chimera requires compatible TLS 1.2/1.3 with HTTP/2, got ",
++			gotls.VersionName(state.Version), " alpn ", state.NegotiatedProtocol)
 +	}
 +	return client, nil
 +}
 +
 +func newHTTPClient(dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *httpClient {
++	cache := utls.NewLRUClientSessionCache(8)
 +	transport := &chimerah2.Transport{
 +		DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-+			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig, nil)
++			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig, cache)
 +		},
 +		IdleConnTimeout: xnet.ConnIdleTimeout,
 +		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
@@ -2041,10 +2052,10 @@ index 0000000..271df62
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..05cb175
+index 0000000..143e476
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,278 @@
+@@ -0,0 +1,273 @@
 +package chimera
 +
 +import (
@@ -2273,12 +2284,7 @@ index 0000000..05cb175
 +	}
 +	if tlsConfig := tls.ConfigFromStreamSettings(streamSettings); tlsConfig != nil {
 +		if gotlsConfig := tlsConfig.GetTLSConfig(); gotlsConfig != nil {
-+			gotlsConfig = gotlsConfig.Clone()
-+			// The browser ClientHello offers TLS 1.3; the relay must select 1.2
-+			// before the client sends any HTTP request.
-+			gotlsConfig.MinVersion = gotls.VersionTLS12
-+			gotlsConfig.MaxVersion = gotls.VersionTLS12
-+			ln = gotls.NewListener(ln, gotlsConfig)
++			ln = gotls.NewListener(ln, gotlsConfig.Clone())
 +		}
 +	}
 +
@@ -2544,6 +2550,98 @@ index 0000000..dd7ae3f
 +	resp, traversal := request(http.MethodGet, "/%2e%2e/%2e%2e/etc/passwd", "", "")
 +	if resp.StatusCode != http.StatusNotFound || !strings.Contains(traversal, "missing") {
 +		t.Fatalf("traversal status=%d body=%q", resp.StatusCode, traversal)
++	}
++}
+diff --git a/transport/internet/chimera/tls13_test.go b/transport/internet/chimera/tls13_test.go
+new file mode 100644
+index 0000000..4d035bb
+--- /dev/null
++++ b/transport/internet/chimera/tls13_test.go
+@@ -0,0 +1,86 @@
++package chimera
++
++import (
++	"context"
++	"io"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestHrayChimeraTLS13OptionalRoundTrip(t *testing.T) {
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	certificateConfig := &xraytls.Certificate{
++		Certificate: certPEM,
++		Key:         keyPEM,
++	}
++	accepted := make(chan stat.Connection, 1)
++	serverSettings := &internet.MemoryStreamConfig{
++		ProtocolName:     protocolName,
++		ProtocolSettings: &Config{Host: "localhost", Path: "/api/stream/", Token: "secret-token"},
++		SecuritySettings: &xraytls.Config{
++			MinVersion:   "1.3",
++			MaxVersion:   "1.3",
++			NextProtocol: []string{"h2"},
++			Certificate:  []*xraytls.Certificate{certificateConfig},
++		},
++	}
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(conn stat.Connection) { accepted <- conn })
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	clientSettings := &internet.MemoryStreamConfig{
++		ProtocolName:     protocolName,
++		ProtocolSettings: &Config{Host: "localhost", Path: "/api/stream/", Token: "secret-token"},
++		SecuritySettings: &xraytls.Config{
++			Fingerprint:  "yandex",
++			MinVersion:   "1.3",
++			MaxVersion:   "1.3",
++			ServerName:   "localhost",
++			NextProtocol: []string{"h2"},
++			Certificate: []*xraytls.Certificate{{
++				Certificate: certPEM,
++				Usage:       xraytls.Certificate_AUTHORITY_VERIFY,
++			}},
++		},
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
++	defer cancel()
++	client, err := Dial(ctx, xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port)), clientSettings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer client.Close()
++	var server stat.Connection
++	select {
++	case server = <-accepted:
++	case <-ctx.Done():
++		t.Fatal("TLS 1.3 server did not accept")
++	}
++	defer server.Close()
++	if _, err := client.Write([]byte("tls13")); err != nil {
++		t.Fatal(err)
++	}
++	buf := make([]byte, 5)
++	if _, err := io.ReadFull(server, buf); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := server.Write(buf); err != nil {
++		t.Fatal(err)
++	}
++	got := make([]byte, 5)
++	if _, err := io.ReadFull(client, got); err != nil {
++		t.Fatal(err)
++	}
++	if string(got) != "tls13" {
++		t.Fatalf("got %q", got)
 +	}
 +}
 diff --git a/transport/internet/chimera/upload_pipe.go b/transport/internet/chimera/upload_pipe.go

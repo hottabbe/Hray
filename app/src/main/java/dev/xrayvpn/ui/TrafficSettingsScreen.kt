@@ -71,6 +71,7 @@ internal fun TrafficSettingsScreen(
     header: (@Composable () -> Unit)? = null,
     networkPreset: NetworkPreset = activeNetworkPreset(current),
     onPresetSelected: (NetworkPreset) -> Unit = { save(it.applyTo(current)) },
+    showChimeraOptions: Boolean = false,
 ) {
     var draft by remember(current) { mutableStateOf(current) }
     val showServer = mode == TrafficSettingsMode.SERVER
@@ -459,13 +460,22 @@ internal fun TrafficSettingsScreen(
                         "Для совместимых профилей A1 и A2. Включает XHTTP stream-one. Применяется после переподключения.",
                         core.chimeraEnabled,
                     ) { update { draft.copy(core = core.copy(chimeraEnabled = it)) } }
-                    if (core.requireOuterTls12 || core.chimeraBreakerEnabled) {
+                    if (showChimeraOptions || core.requireOuterTls12 || core.chimeraBreakerEnabled) {
                         TrafficToggle(
                             "Обход 16 КБ блокировок (16KB-Breaker)",
                             "Экспериментальный аварийный режим Chimera. Требует отдельной поддержки на ретрансляторе; " +
                                 "повышает расход трафика и батареи. Применяется после переподключения.",
                             core.chimeraBreakerEnabled,
                         ) { update { draft.copy(core = core.copy(chimeraBreakerEnabled = it)) } }
+                    }
+                    if (showChimeraOptions) {
+                        TrafficToggle(
+                            "Chimera · разрешить TLS 1.3",
+                            "Браузерный ClientHello согласует TLS 1.3 с сервером, который его поддерживает; " +
+                                "TLS 1.2 остаётся минимальной версией и fallback. Для максимальной мимикрии " +
+                                "включите TLS 1.3 и на сервере. Применяется после переподключения.",
+                            core.chimeraTls13,
+                        ) { update { draft.copy(core = core.copy(chimeraTls13 = it)) } }
                     }
                 }
             }

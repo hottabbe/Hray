@@ -60,6 +60,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
                     forceTls12 = prefs.getBoolean("forceTls12", core.forceTls12),
                     chimeraEnabled = prefs.getBoolean("chimeraEnabled", core.chimeraEnabled),
                     chimeraBreakerEnabled = prefs.getBoolean("chimeraBreakerEnabled", core.chimeraBreakerEnabled),
+                    chimeraTls13 = prefs.getBoolean("chimeraTls13", core.chimeraTls13),
                     tcpUplinkKibPerSecond = prefs.getInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond),
                     tcpKeepAliveIdle = prefs.getInt("keepAliveIdle", core.tcpKeepAliveIdle),
                     tcpKeepAliveInterval = prefs.getInt("keepAliveInterval", core.tcpKeepAliveInterval),
@@ -174,6 +175,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("forceTls12", core.forceTls12)
             .putBoolean("chimeraEnabled", core.chimeraEnabled)
             .putBoolean("chimeraBreakerEnabled", core.chimeraBreakerEnabled)
+            .putBoolean("chimeraTls13", core.chimeraTls13)
             .putInt("tcpUplinkKibPerSecond", core.tcpUplinkKibPerSecond)
             .putInt("keepAliveIdle", core.tcpKeepAliveIdle)
             .putInt("keepAliveInterval", core.tcpKeepAliveInterval)
