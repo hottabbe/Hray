@@ -20,7 +20,11 @@ class AutoProbeOriginTest {
 
     @Test
     fun derivesProbeOriginFromOuterChimeraEndpointForA1AndA2() {
-        assertEquals("https://83.141.76.165", autoProbeOrigin(relay.copy(port = 443)).toString())
+        val a1 = requireNotNull(autoProbeTarget(relay.copy(port = 443)))
+        assertEquals("https://83.141.76.165", a1.origin.toString())
+        assertEquals("/api/a2/stream/probe/204", a1.healthPath)
+        assertEquals("/api/a2/stream/probe/64k", a1.payloadPath)
+        assertEquals("token", a1.authorization)
         val edge = VlessProfile(
             id = "edge", name = "Edge", host = "83.141.76.165", port = 9443,
             uuid = "22222222-2222-4222-8222-222222222222", security = "reality",
@@ -36,7 +40,11 @@ class AutoProbeOriginTest {
             blockTags = emptyList(), routes = emptyList(),
         )
         val a2 = edge.withSubscriptionPlan("a2", plan)
-        assertEquals("https://83.141.76.165:8443", autoProbeOrigin(a2).toString())
-        assertNull(autoProbeOrigin(edge))
+        val target = requireNotNull(autoProbeTarget(a2))
+        assertEquals("https://83.141.76.165:8443", target.origin.toString())
+        assertEquals("/api/a2/stream/probe/204", target.healthPath)
+        assertEquals("/api/a2/stream/probe/64k", target.payloadPath)
+        assertEquals("token", target.authorization)
+        assertNull(autoProbeTarget(edge))
     }
 }

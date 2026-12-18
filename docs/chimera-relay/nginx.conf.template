@@ -46,6 +46,29 @@ http {
             proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
         }
 
+        # Breaker requests use short requests under /api/stream/16kb/.
+        location ^~ /api/stream/16kb/ {
+            if ($relay_authorized = 0) { return 404; }
+            client_max_body_size 0;
+            proxy_http_version 2;
+            proxy_set_header Host $http_host;
+            proxy_set_header Authorization "";
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
+        }
+
+        # Automatic 16 KB diagnostic endpoints also require the relay token.
+        location ~ ^/api/stream/probe/(204|64k)$ {
+            if ($request_method !~ ^(GET|HEAD)$) { return 404; }
+            if ($relay_authorized = 0) { return 404; }
+            proxy_http_version 2;
+            proxy_set_header Host $http_host;
+            proxy_set_header Authorization "";
+            proxy_buffering off;
+            proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
+        }
+
         location @not_found {
             default_type text/plain;
             return 404 "Not found\n";

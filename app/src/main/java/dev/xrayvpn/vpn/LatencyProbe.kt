@@ -57,7 +57,12 @@ internal object LatencyProbe {
     }
 
     /** Run only while this app is routed through the active VPN. */
-    suspend fun checkDownload(origin: URI): DownloadProbeReport = withContext(Dispatchers.IO) {
+    suspend fun checkDownload(
+        origin: URI,
+        healthPath: String = "/generate_204",
+        payloadPath: String = "/probe-64k.bin",
+        authorization: String? = null,
+    ): DownloadProbeReport = withContext(Dispatchers.IO) {
         suspend fun request(path: String, inspect: suspend (HttpsURLConnection) -> Unit) {
             val connection = origin.resolve(path).toURL().openConnection() as HttpsURLConnection
             try {
@@ -67,6 +72,9 @@ internal object LatencyProbe {
                 connection.useCaches = false
                 connection.setRequestProperty("Accept-Encoding", "identity")
                 connection.setRequestProperty("Connection", "close")
+                if (!authorization.isNullOrEmpty()) {
+                    connection.setRequestProperty("Authorization", "Bearer $authorization")
+                }
                 inspect(connection)
             } finally {
                 connection.disconnect()
@@ -78,7 +86,7 @@ internal object LatencyProbe {
         var completed = false
         var stalled = false
         try {
-            request("/generate_204") { connection ->
+            request(healthPath) { connection ->
                 val started = System.nanoTime()
                 if (connection.responseCode == 204) {
                     healthRttMs = (System.nanoTime() - started) / 1_000_000L
@@ -86,7 +94,7 @@ internal object LatencyProbe {
             }
             ensureActive()
             if (healthRttMs != null) {
-                request("/probe-64k.bin") { connection ->
+                request(payloadPath) { connection ->
                     val deadline = System.nanoTime() + DOWNLOAD_TIMEOUT_MS * 1_000_000L
                     if (connection.responseCode == 200 && connection.contentLength == DownloadProbeReport.EXPECTED_BYTES &&
                         connection.contentEncoding?.equals("identity", ignoreCase = true) != false
@@ -204,8 +212,15 @@ internal data class LatencyReport(
     }
 }
 
-/** HTTPS origin served by the outer Chimera listener for automatic 16 KB probes. */
-internal fun autoProbeOrigin(profile: VlessProfile): URI? {
+internal data class AutoProbeTarget(
+    val origin: URI,
+    val healthPath: String,
+    val payloadPath: String,
+    val authorization: String?,
+)
+
+/** HTTPS target served by the outer Chimera listener for automatic 16 KB probes. */
+internal fun autoProbeTarget(profile: VlessProfile): AutoProbeTarget? {
     if (profile.chimeraMode == null) return null
     val outer = profile.chimeraOuterProfile
     if (outer.transport != VlessTransport.CHIMERA) return null
@@ -213,5 +228,15 @@ internal fun autoProbeOrigin(profile: VlessProfile): URI? {
     if (host.isEmpty()) return null
     val authority = if (':' in host && !host.startsWith('[')) "[$host]" else host
     val port = if (outer.port != 443) ":${outer.port}" else ""
-    return LatencyProbe.downloadProbeOrigin("https://$authority$port")
+    val origin = LatencyProbe.downloadProbeOrigin("https://$authority$port") ?: return null
+    val rawPath = outer.chimeraSettings?.path.orEmpty().ifEmpty { outer.transportPath.ifEmpty { "/" } }
+        .substringBefore('?')
+    val normalized = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+    val prefix = normalized.trimEnd('/')
+    return AutoProbeTarget(
+        origin = origin,
+        healthPath = "$prefix/probe/204",
+        payloadPath = "$prefix/probe/64k",
+        authorization = outer.chimeraSettings?.bearerToken?.takeIf { it.isNotEmpty() },
+    )
 }

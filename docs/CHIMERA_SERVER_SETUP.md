@@ -144,7 +144,18 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
 
 Импортируйте `hray-a1-chimera.json` или `hray-a2-chimera.json` в Hray. Переключатель **Chimera · TLS 1.2 + HTTP/2** для этих профилей включать не нужно: транспорт сам требует `fingerprint: "yandex"`, TLS 1.2 и ALPN `h2`. Для одного сервера с прямым выходом замените в `relay-a1-chimera.json.template` исходящий REALITY-узел на `{"protocol":"freedom","settings":{}}` так же, как показано выше. В A2 внешний `relay` — это `chimera`, а внутренний `edge` остаётся TCP/REALITY без `flow`.
 
-Если Xray слушает TLS напрямую (без Nginx), в `tlsSettings` сервера укажите `alpn: ["h2"]`, `minVersion: "1.2"`, `maxVersion: "1.2"` и при необходимости `chimeraSettings.token`: сервер отвергает HTTP/1.1 и любой другой путь тем же `404`. Тот же listener автоматически обслуживает путь `<path>/16kb/` для `16KB-Breaker` и диагностические `GET /generate_204` и `/probe-64k.bin` (64 КиБ) для автоматической проверки 16 КБ в Hray. Если перед Xray стоит Nginx, проксируйте эти пути на тот же backend.
+Если Xray слушает TLS напрямую (без Nginx), в `tlsSettings` сервера укажите `alpn: ["h2"]`, `minVersion: "1.2"`, `maxVersion: "1.2"` и при необходимости `chimeraSettings.token`: сервер отвергает HTTP/1.1 и любой другой путь тем же `404`. Тот же listener автоматически обслуживает путь `<path>/16kb/` для `16KB-Breaker` и диагностические `GET <path>/probe/204` и `<path>/probe/64k` (64 КиБ) — только с правильным Bearer-токеном; без токена возвращается обычный ответ сайта. Если перед Xray стоит Nginx, проксируйте эти пути на тот же backend с той же проверкой токена (location уже есть в `nginx.conf.template`).
+
+Сайт-прикрытие настраивается на конкретном сервере, а не в протоколе. Для прямого TLS на Xray добавьте в `chimeraSettings`:
+
+```json
+"webRoot": "/var/www/chimera-cover",
+"indexFile": "index.html",
+"notFoundFile": "404.html",
+"serverHeader": "nginx"
+```
+
+`webRoot` — каталог статического сайта; `indexFile` отдаётся на `/` и для каталогов, `notFoundFile` — с кодом 404 для неизвестных путей и отклонённых запросов к `/api/...` (без файла будет стандартный Go 404). `serverHeader` опционален. Безопасность путей проверяется: выход за `webRoot` и символические ссылки наружу отклоняются. За Nginx эти поля не нужны — сайт и 404 отдаёт Nginx.
 
 
 ## 5. Проверьте установку

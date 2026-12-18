@@ -1,9 +1,9 @@
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
-index 0000000..8e11ddf
+index 0000000..c206ad2
 --- /dev/null
 +++ b/infra/conf/hray_chimera_transport_test.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,76 @@
 +package conf
 +
 +import (
@@ -27,9 +27,13 @@ index 0000000..8e11ddf
 +			ALPN:        &alpn,
 +		},
 +		ChimeraSettings: &ChimeraConfig{
-+			Host:  "relay.example",
-+			Path:  "/api/stream/?edge=1",
-+			Token: "secret-token",
++			Host:         "relay.example",
++			Path:         "/api/stream/?edge=1",
++			Token:        "secret-token",
++			WebRoot:      "/var/www/cover",
++			IndexFile:    "index.html",
++			NotFoundFile: "404.html",
++			ServerHeader: "nginx",
 +		},
 +	}).Build()
 +	if err != nil {
@@ -48,6 +52,10 @@ index 0000000..8e11ddf
 +	}
 +	if config.Host != "relay.example" || config.Path != "/api/stream/?edge=1" || config.Token != "secret-token" {
 +		t.Fatalf("unexpected Chimera settings: %+v", config)
++	}
++	if config.WebRoot != "/var/www/cover" || config.IndexFile != "index.html" ||
++		config.NotFoundFile != "404.html" || config.ServerHeader != "nginx" {
++		t.Fatalf("unexpected Chimera server settings: %+v", config)
 +	}
 +	tlsSettings, err := built.GetEffectiveSecuritySettings()
 +	if err != nil {
@@ -74,10 +82,10 @@ index 0000000..8e11ddf
 +}
 diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
 new file mode 100644
-index 0000000..4d8ee2d
+index 0000000..9c11fb5
 --- /dev/null
 +++ b/infra/conf/transport_chimera.go
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,39 @@
 +package conf
 +
 +import (
@@ -93,6 +101,10 @@ index 0000000..4d8ee2d
 +	Headers        map[string]string `json:"headers"`
 +	Token          string            `json:"token"`
 +	MaxHeaderBytes int32             `json:"maxHeaderBytes"`
++	WebRoot        string            `json:"webRoot"`
++	IndexFile      string            `json:"indexFile"`
++	NotFoundFile   string            `json:"notFoundFile"`
++	ServerHeader   string            `json:"serverHeader"`
 +}
 +
 +// Build implements Buildable.
@@ -103,6 +115,10 @@ index 0000000..4d8ee2d
 +		Headers:        c.Headers,
 +		Token:          c.Token,
 +		MaxHeaderBytes: c.MaxHeaderBytes,
++		WebRoot:        c.WebRoot,
++		IndexFile:      c.IndexFile,
++		NotFoundFile:   c.NotFoundFile,
++		ServerHeader:   c.ServerHeader,
 +	}
 +	if err := config.Validate(); err != nil {
 +		return nil, errors.New("Failed to build Chimera config.").Base(err)
@@ -159,6 +175,56 @@ index 0cdc267..99cbcdc 100644
  	if c.KCPSettings != nil {
  		ts, err := c.KCPSettings.Build()
  		if err != nil {
+diff --git a/transport/internet/chimera/authority.go b/transport/internet/chimera/authority.go
+new file mode 100644
+index 0000000..3f810e3
+--- /dev/null
++++ b/transport/internet/chimera/authority.go
+@@ -0,0 +1,44 @@
++package chimera
++
++import (
++	"net"
++	"strings"
++)
++
++func splitAuthority(value string) (host, port string, hasPort bool) {
++	if value == "" {
++		return "", "", false
++	}
++	if h, p, err := net.SplitHostPort(value); err == nil {
++		return h, p, true
++	}
++	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
++		return value[1 : len(value)-1], "", false
++	}
++	return value, "", false
++}
++
++func normalizedHost(value string) string {
++	return strings.TrimSuffix(strings.ToLower(value), ".")
++}
++
++func validHTTPHost(requestHost, configHost string) bool {
++	if configHost == "" {
++		return true
++	}
++	requestName, _, _ := splitAuthority(requestHost)
++	configName, configPort, configHasPort := splitAuthority(configHost)
++	if requestName == "" || configName == "" {
++		return false
++	}
++	if normalizedHost(requestName) != normalizedHost(configName) {
++		return false
++	}
++	if configHasPort {
++		_, requestPort, requestHasPort := splitAuthority(requestHost)
++		if requestHasPort && requestPort != configPort {
++			return false
++		}
++	}
++	return true
++}
 diff --git a/transport/internet/chimera/breaker.go b/transport/internet/chimera/breaker.go
 new file mode 100644
 index 0000000..5b36ec9
@@ -627,10 +693,10 @@ index 0000000..5b36ec9
 +}
 diff --git a/transport/internet/chimera/breaker_test.go b/transport/internet/chimera/breaker_test.go
 new file mode 100644
-index 0000000..d94ab14
+index 0000000..d65e3e3
 --- /dev/null
 +++ b/transport/internet/chimera/breaker_test.go
-@@ -0,0 +1,189 @@
+@@ -0,0 +1,199 @@
 +package chimera
 +
 +import (
@@ -792,32 +858,42 @@ index 0000000..d94ab14
 +		ForceAttemptHTTP2: true,
 +	}}
 +	base := "https://" + listener.Addr().String()
-+	resp, err := client.Get(base + "/generate_204")
-+	if err != nil {
-+		t.Fatal(err)
++	do := func(method, path string, authorized bool) (*http.Response, []byte) {
++		req, err := http.NewRequest(method, base+path, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		req.Host = "localhost"
++		if authorized {
++			req.Header.Set("Authorization", "Bearer secret-token")
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body, _ := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		return resp, body
 +	}
-+	resp.Body.Close()
-+	if resp.StatusCode != http.StatusNoContent {
-+		t.Fatalf("generate_204 status = %d", resp.StatusCode)
-+	}
-+	resp, err = client.Get(base + "/probe-64k.bin")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	body, err := io.ReadAll(resp.Body)
-+	resp.Body.Close()
-+	if err != nil || resp.StatusCode != http.StatusOK || len(body) != 64*1024 || resp.ContentLength != 64*1024 {
-+		t.Fatalf("probe status=%d len=%d contentLength=%d err=%v", resp.StatusCode, len(body), resp.ContentLength, err)
-+	}
-+	// Breaker path without an active session must not leak a different response.
-+	req, _ := http.NewRequest(http.MethodPost, base+"/api/stream/16kb/", nil)
-+	resp, err = client.Do(req)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	resp.Body.Close()
++	resp, _ := do(http.MethodGet, "/api/stream/probe/204", false)
 +	if resp.StatusCode != http.StatusNotFound {
-+		t.Fatalf("unknown breaker path status = %d", resp.StatusCode)
++		t.Fatalf("unauthorized probe status = %d", resp.StatusCode)
++	}
++	resp, _ = do(http.MethodGet, "/generate_204", true)
++	if resp.StatusCode != http.StatusNotFound {
++		t.Fatalf("legacy public probe status = %d", resp.StatusCode)
++	}
++	resp, _ = do(http.MethodGet, "/api/stream/probe/204", true)
++	if resp.StatusCode != http.StatusNoContent {
++		t.Fatalf("probe 204 status = %d", resp.StatusCode)
++	}
++	resp, body := do(http.MethodGet, "/api/stream/probe/64k", true)
++	if resp.StatusCode != http.StatusOK || len(body) != 64*1024 || resp.ContentLength != 64*1024 {
++		t.Fatalf("probe 64k status=%d len=%d contentLength=%d", resp.StatusCode, len(body), resp.ContentLength)
++	}
++	resp, _ = do(http.MethodPost, "/api/stream/16kb/", true)
++	if resp.StatusCode != http.StatusNotFound {
++		t.Fatalf("breaker path without session status = %d", resp.StatusCode)
 +	}
 +}
 diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
@@ -1030,10 +1106,10 @@ index 0000000..d1cfbc8
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..987b912
+index 0000000..ce17e64
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,131 @@
+@@ -0,0 +1,172 @@
 +package chimera
 +
 +import (
@@ -1079,6 +1155,30 @@ index 0000000..987b912
 +	return base + "/16kb/"
 +}
 +
++func (c *Config) GetProbe204Path() string {
++	base := strings.TrimSuffix(c.GetNormalizedPath(), "/")
++	return base + "/probe/204"
++}
++
++func (c *Config) GetProbe64KPath() string {
++	base := strings.TrimSuffix(c.GetNormalizedPath(), "/")
++	return base + "/probe/64k"
++}
++
++func (c *Config) GetNormalizedIndexFile() string {
++	if c.GetIndexFile() == "" {
++		return "index.html"
++	}
++	return c.GetIndexFile()
++}
++
++func (c *Config) GetNormalizedNotFoundFile() string {
++	if c.GetNotFoundFile() == "" {
++		return "404.html"
++	}
++	return c.GetNotFoundFile()
++}
++
 +func (c *Config) GetNormalizedMode() string {
 +	mode := c.GetMode()
 +	if mode == "" {
@@ -1115,6 +1215,23 @@ index 0000000..987b912
 +	case "", "stream-one", breakerMode:
 +	default:
 +		return errors.New("chimera: unsupported mode")
++	}
++	if root := c.GetWebRoot(); len(root) > 4096 || strings.ContainsAny(root, "\x00\r\n") {
++		return errors.New("chimera: invalid webRoot")
++	}
++	for name, value := range map[string]string{
++		"indexFile":    c.GetIndexFile(),
++		"notFoundFile": c.GetNotFoundFile(),
++	} {
++		if value == "" {
++			continue
++		}
++		if len(value) > 255 || strings.ContainsAny(value, "/\\\x00\r\n") || value == "." || value == ".." {
++			return errors.New("chimera: invalid ", name)
++		}
++	}
++	if header := c.GetServerHeader(); len(header) > 128 || strings.ContainsAny(header, "\r\n\x00") {
++		return errors.New("chimera: invalid serverHeader")
 +	}
 +	if c.MaxHeaderBytes < 0 || c.MaxHeaderBytes > 1<<20 {
 +		return errors.New("chimera: maxHeaderBytes must be between 0 and 1048576")
@@ -1167,10 +1284,10 @@ index 0000000..987b912
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..858d3e1
+index 0000000..6b0d388
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,210 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
@@ -1202,6 +1319,10 @@ index 0000000..858d3e1
 +	Token          string                 `protobuf:"bytes,4,opt,name=token,proto3" json:"token,omitempty"`
 +	MaxHeaderBytes int32                  `protobuf:"varint,5,opt,name=max_header_bytes,json=maxHeaderBytes,proto3" json:"max_header_bytes,omitempty"`
 +	Mode           string                 `protobuf:"bytes,6,opt,name=mode,proto3" json:"mode,omitempty"`
++	WebRoot        string                 `protobuf:"bytes,7,opt,name=web_root,json=webRoot,proto3" json:"web_root,omitempty"`
++	IndexFile      string                 `protobuf:"bytes,8,opt,name=index_file,json=indexFile,proto3" json:"index_file,omitempty"`
++	NotFoundFile   string                 `protobuf:"bytes,9,opt,name=not_found_file,json=notFoundFile,proto3" json:"not_found_file,omitempty"`
++	ServerHeader   string                 `protobuf:"bytes,10,opt,name=server_header,json=serverHeader,proto3" json:"server_header,omitempty"`
 +	unknownFields  protoimpl.UnknownFields
 +	sizeCache      protoimpl.SizeCache
 +}
@@ -1278,18 +1399,52 @@ index 0000000..858d3e1
 +	return ""
 +}
 +
++func (x *Config) GetWebRoot() string {
++	if x != nil {
++		return x.WebRoot
++	}
++	return ""
++}
++
++func (x *Config) GetIndexFile() string {
++	if x != nil {
++		return x.IndexFile
++	}
++	return ""
++}
++
++func (x *Config) GetNotFoundFile() string {
++	if x != nil {
++		return x.NotFoundFile
++	}
++	return ""
++}
++
++func (x *Config) GetServerHeader() string {
++	if x != nil {
++		return x.ServerHeader
++	}
++	return ""
++}
++
 +var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
 +	"\n" +
-+	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x90\x02\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x95\x03\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
 +	"\aheaders\x18\x03 \x03(\v24.xray.transport.internet.chimera.Config.HeadersEntryR\aheaders\x12\x14\n" +
 +	"\x05token\x18\x04 \x01(\tR\x05token\x12(\n" +
 +	"\x10max_header_bytes\x18\x05 \x01(\x05R\x0emaxHeaderBytes\x12\x12\n" +
-+	"\x04mode\x18\x06 \x01(\tR\x04mode\x1a:\n" +
++	"\x04mode\x18\x06 \x01(\tR\x04mode\x12\x19\n" +
++	"\bweb_root\x18\a \x01(\tR\awebRoot\x12\x1d\n" +
++	"\n" +
++	"index_file\x18\b \x01(\tR\tindexFile\x12$\n" +
++	"\x0enot_found_file\x18\t \x01(\tR\fnotFoundFile\x12#\n" +
++	"\rserver_header\x18\n" +
++	" \x01(\tR\fserverHeader\x1a:\n" +
 +	"\fHeadersEntry\x12\x10\n" +
 +	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 +	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
@@ -1345,10 +1500,10 @@ index 0000000..858d3e1
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..964c01a
+index 0000000..fadb0db
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,13 @@
+@@ -0,0 +1,17 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
@@ -1361,6 +1516,10 @@ index 0000000..964c01a
 +  string token = 4;
 +  int32 max_header_bytes = 5;
 +  string mode = 6;
++  string web_root = 7;
++  string index_file = 8;
++  string not_found_file = 9;
++  string server_header = 10;
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
@@ -1439,10 +1598,10 @@ index 0000000..25ccf2c
 +func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..c212675
+index 0000000..5a6948b
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,294 @@
+@@ -0,0 +1,293 @@
 +package chimera
 +
 +import (
@@ -1460,7 +1619,6 @@ index 0000000..c212675
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
 +	xnet "github.com/xtls/xray-core/common/net"
-+	"github.com/xtls/xray-core/common/utils"
 +	"github.com/xtls/xray-core/transport/internet"
 +	"github.com/xtls/xray-core/transport/internet/stat"
 +	"github.com/xtls/xray-core/transport/internet/tls"
@@ -1512,13 +1670,25 @@ index 0000000..c212675
 +}
 +
 +func requestAuthority(dest xnet.Destination, cfg *Config, tlsConfig *tls.Config) string {
-+	if cfg.Host != "" {
-+		return cfg.Host
++	authority := cfg.Host
++	if authority == "" && tlsConfig != nil && tlsConfig.ServerName != "" {
++		authority = tlsConfig.ServerName
 +	}
-+	if tlsConfig != nil && tlsConfig.ServerName != "" {
-+		return tlsConfig.ServerName
++	if authority == "" {
++		authority = dest.Address.String()
 +	}
-+	return dest.Address.String()
++	if dest.Port != 443 && !authorityHasPort(authority) {
++		if strings.Contains(authority, ":") && !strings.HasPrefix(authority, "[") {
++			return "[" + authority + "]:" + dest.Port.String()
++		}
++		return authority + ":" + dest.Port.String()
++	}
++	return authority
++}
++
++func authorityHasPort(authority string) bool {
++	_, _, ok := splitAuthority(authority)
++	return ok
 +}
 +
 +func dialStrictTLS(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
@@ -1583,18 +1753,6 @@ index 0000000..c212675
 +	built := newHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
 +	actual, _ := clientPool.LoadOrStore(key, built)
 +	return actual.(*httpClient).client
-+}
-+
-+func applyRequestHeaders(req *http.Request, cfg *Config) {
-+	header := cfg.RequestHeaders()
-+	utils.TryDefaultHeadersWith(header, "fetch")
-+	if header.Get("Content-Type") == "" {
-+		header.Set("Content-Type", "application/octet-stream")
-+	}
-+	if cfg.Token != "" {
-+		header.Set("Authorization", "Bearer "+cfg.Token)
-+	}
-+	req.Header = header
 +}
 +
 +func buildRequest(ctx context.Context, authority string, cfg *Config, body io.Reader) (*http.Request, error) {
@@ -1737,12 +1895,156 @@ index 0000000..c212675
 +func init() {
 +	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 +}
+diff --git a/transport/internet/chimera/headers.go b/transport/internet/chimera/headers.go
+new file mode 100644
+index 0000000..328d80e
+--- /dev/null
++++ b/transport/internet/chimera/headers.go
+@@ -0,0 +1,78 @@
++package chimera
++
++import (
++	"net/http"
++	"strings"
++)
++
++// Defaults mirror the measured Yandex Browser 26.12.1.118 Android request.
++// A server profile may override any of them through chimeraSettings.headers.
++const (
++	yandexUserAgent  = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.8078.118 YaBrowser/26.12.1.118.00 Mobile Safari/537.36"
++	yandexChUa       = `"Chromium";v="156", "Not)A;Brand";v="24", "YaBrowser";v="26"`
++	yandexChUaMobile = "?1"
++	yandexChPlatform = `"Android"`
++	yandexLanguages  = "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7"
++	yandexEncoding   = "gzip, deflate, br, zstd, sdch"
++)
++
++func applyRequestHeaders(req *http.Request, cfg *Config) {
++	header := cfg.RequestHeaders()
++	customUserAgent := len(header.Values("User-Agent")) > 0
++	if !customUserAgent {
++		header.Set("User-Agent", yandexUserAgent)
++		header.Set("Sec-CH-UA", yandexChUa)
++		header.Set("Sec-CH-UA-Mobile", yandexChUaMobile)
++		header.Set("Sec-CH-UA-Platform", yandexChPlatform)
++	}
++	if header.Get("Accept") == "" {
++		header.Set("Accept", "*/*")
++	}
++	if header.Get("Accept-Language") == "" {
++		header.Set("Accept-Language", yandexLanguages)
++	}
++	if header.Get("Accept-Encoding") == "" {
++		header.Set("Accept-Encoding", yandexEncoding)
++	}
++	if header.Get("Content-Type") == "" {
++		header.Set("Content-Type", "application/octet-stream")
++	}
++	if header.Get("Sec-Fetch-Mode") == "" {
++		header.Set("Sec-Fetch-Mode", "cors")
++	}
++	if header.Get("Sec-Fetch-Dest") == "" {
++		header.Set("Sec-Fetch-Dest", "empty")
++	}
++	if header.Get("Sec-Fetch-Site") == "" {
++		header.Set("Sec-Fetch-Site", "same-origin")
++	}
++	if header.Get("Priority") == "" {
++		header.Set("Priority", "u=1, i")
++	}
++	if header.Get("Cache-Control") == "" {
++		header.Set("Cache-Control", "no-cache")
++	}
++	if header.Get("Pragma") == "" {
++		header.Set("Pragma", "no-cache")
++	}
++	if req.Host != "" {
++		origin := "https://" + req.Host
++		if header.Get("Origin") == "" {
++			header.Set("Origin", origin)
++		}
++		if header.Get("Referer") == "" {
++			header.Set("Referer", origin+"/")
++		}
++	}
++	if cfg.Token != "" {
++		header.Set("Authorization", "Bearer "+cfg.Token)
++	}
++	req.Header = header
++}
++
++func authorityHost(authority string) string {
++	if host, _, ok := splitAuthority(authority); ok {
++		return host
++	}
++	return strings.Trim(authority, "[]")
++}
+diff --git a/transport/internet/chimera/headers_test.go b/transport/internet/chimera/headers_test.go
+new file mode 100644
+index 0000000..271df62
+--- /dev/null
++++ b/transport/internet/chimera/headers_test.go
+@@ -0,0 +1,54 @@
++package chimera
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++)
++
++func TestHrayChimeraBrowserHeadersAndAuthority(t *testing.T) {
++	req := httptest.NewRequest(http.MethodPost, "https://relay.example:8443/api/stream/", nil)
++	req.Host = "relay.example:8443"
++	cfg := &Config{Token: "secret"}
++	applyRequestHeaders(req, cfg)
++	if got := req.Header.Get("User-Agent"); !strings.Contains(got, "YaBrowser/26.12.1.118.00") || !strings.Contains(got, "Mobile Safari") {
++		t.Fatalf("User-Agent = %q", got)
++	}
++	if req.Header.Get("Sec-CH-UA-Mobile") != "?1" || req.Header.Get("Sec-CH-UA-Platform") != `"Android"` ||
++		!strings.Contains(req.Header.Get("Accept-Encoding"), "sdch") {
++		t.Fatalf("browser headers = %#v", req.Header)
++	}
++	if req.Header.Get("Origin") != "https://relay.example:8443" ||
++		req.Header.Get("Referer") != "https://relay.example:8443/" ||
++		req.Header.Get("Authorization") != "Bearer secret" {
++		t.Fatalf("origin/referer/auth = %#v", req.Header)
++	}
++	custom := httptest.NewRequest(http.MethodGet, "https://relay.example/", nil)
++	custom.Host = "relay.example"
++	applyRequestHeaders(custom, &Config{Headers: map[string]string{
++		"User-Agent": "custom-agent", "Origin": "https://example.org", "Accept-Language": "en-US",
++	}})
++	if custom.Header.Get("User-Agent") != "custom-agent" || custom.Header.Get("Origin") != "https://example.org" ||
++		custom.Header.Get("Accept-Language") != "en-US" || custom.Header.Get("Sec-CH-UA") != "" {
++		t.Fatalf("custom headers overridden: %#v", custom.Header)
++	}
++
++	dest := xnet.TCPDestination(xnet.LocalHostIP, 8443)
++	if got := requestAuthority(dest, &Config{Host: "relay.example"}, nil); got != "relay.example:8443" {
++		t.Fatalf("authority = %q", got)
++	}
++	if got := requestAuthority(dest, &Config{Host: "relay.example:9443"}, nil); got != "relay.example:9443" {
++		t.Fatalf("explicit authority port = %q", got)
++	}
++	dest443 := xnet.TCPDestination(xnet.LocalHostIP, 443)
++	if got := requestAuthority(dest443, &Config{Host: "relay.example"}, nil); got != "relay.example" {
++		t.Fatalf("443 authority = %q", got)
++	}
++	if !validHTTPHost("relay.example:8443", "relay.example") || !validHTTPHost("Relay.Example", "relay.example") ||
++		validHTTPHost("other.example", "relay.example") {
++		t.Fatal("validHTTPHost mismatch")
++	}
++}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..6a5c66c
+index 0000000..05cb175
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,260 @@
+@@ -0,0 +1,278 @@
 +package chimera
 +
 +import (
@@ -1778,7 +2080,7 @@ index 0000000..6a5c66c
 +}
 +
 +func (h *requestHandler) validHost(requestHost string) bool {
-+	return h.config.Host == "" || internet.IsValidHTTPHost(requestHost, h.config.Host)
++	return validHTTPHost(requestHost, h.config.Host)
 +}
 +
 +func (h *requestHandler) authorized(request *http.Request) bool {
@@ -1793,21 +2095,29 @@ index 0000000..6a5c66c
 +	return subtle.ConstantTimeCompare([]byte(values[0]), []byte(expected)) == 1
 +}
 +
-+// unreachable returns exactly the same 404 as the web server for unknown paths:
++// unreachable returns exactly the same response as the web server for unknown paths:
 +// a probe cannot distinguish a relay endpoint from missing content.
 +func (h *requestHandler) reject(w http.ResponseWriter, r *http.Request) {
++	if h.config.GetWebRoot() != "" {
++		h.serveStaticNotFound(w, r)
++		return
++	}
 +	http.NotFound(w, r)
 +}
 +
-+func serveProbeEndpoint(writer http.ResponseWriter, request *http.Request) bool {
-+	if request.Method != http.MethodGet {
++func (h *requestHandler) serveProbeEndpoint(writer http.ResponseWriter, request *http.Request) bool {
++	if request.Method != http.MethodGet && request.Method != http.MethodHead {
++		return false
++	}
++	if !h.validHost(request.Host) || !h.authorized(request) {
 +		return false
 +	}
 +	switch request.URL.Path {
-+	case "/generate_204":
++	case h.config.GetProbe204Path():
++		writer.Header().Set("Cache-Control", "no-store")
 +		writer.WriteHeader(http.StatusNoContent)
 +		return true
-+	case "/probe-64k.bin":
++	case h.config.GetProbe64KPath():
 +		const size = 64 * 1024
 +		data := make([]byte, size)
 +		for i := range data {
@@ -1817,14 +2127,19 @@ index 0000000..6a5c66c
 +		writer.Header().Set("Content-Length", strconv.Itoa(size))
 +		writer.Header().Set("Cache-Control", "no-store")
 +		writer.WriteHeader(http.StatusOK)
-+		_, _ = writer.Write(data)
++		if request.Method != http.MethodHead {
++			_, _ = writer.Write(data)
++		}
 +		return true
 +	}
 +	return false
 +}
 +
 +func (h *requestHandler) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-+	if serveProbeEndpoint(writer, request) {
++	if h.config.GetServerHeader() != "" {
++		writer.Header().Set("Server", h.config.GetServerHeader())
++	}
++	if h.serveProbeEndpoint(writer, request) {
 +		return
 +	}
 +	if request.URL.Path == h.breakerPath && request.URL.Query().Get("hray16") != "" {
@@ -1835,15 +2150,20 @@ index 0000000..6a5c66c
 +		h.serveBreaker(writer, request)
 +		return
 +	}
-+	if request.ProtoMajor != 2 || request.Method != http.MethodPost ||
-+		request.URL.Path != h.path || !h.validHost(request.Host) || !h.authorized(request) {
++	if request.ProtoMajor != 2 || request.Method != http.MethodPost || request.URL.Path != h.path {
++		if h.serveStaticSite(writer, request) {
++			return
++		}
++		h.reject(writer, request)
++		return
++	}
++	if !h.validHost(request.Host) || !h.authorized(request) {
 +		h.reject(writer, request)
 +		return
 +	}
 +
 +	writer.Header().Set("Content-Type", "application/octet-stream")
 +	writer.Header().Set("Cache-Control", "no-store")
-+	writer.Header().Set("X-Accel-Buffering", "no")
 +	writer.WriteHeader(http.StatusOK)
 +	flusher, _ := writer.(http.Flusher)
 +	if flusher != nil {
@@ -2002,6 +2322,229 @@ index 0000000..6a5c66c
 +
 +func init() {
 +	common.Must(internet.RegisterTransportListener(protocolName, Listen))
++}
+diff --git a/transport/internet/chimera/static.go b/transport/internet/chimera/static.go
+new file mode 100644
+index 0000000..a1d6b80
+--- /dev/null
++++ b/transport/internet/chimera/static.go
+@@ -0,0 +1,117 @@
++package chimera
++
++import (
++	"io"
++	"mime"
++	"net/http"
++	"os"
++	"path"
++	"path/filepath"
++	"strconv"
++	"strings"
++)
++
++func contentTypeFor(name string) string {
++	if value := mime.TypeByExtension(filepath.Ext(name)); value != "" {
++		return value
++	}
++	return "application/octet-stream"
++}
++
++func (h *requestHandler) safeStaticPath(relative string) (string, error) {
++	root, err := filepath.Abs(h.config.GetWebRoot())
++	if err != nil {
++		return "", err
++	}
++	realRoot, err := filepath.EvalSymlinks(root)
++	if err != nil {
++		return "", err
++	}
++	full := filepath.Join(realRoot, filepath.FromSlash(relative))
++	realFull, err := filepath.EvalSymlinks(full)
++	if err != nil {
++		return "", err
++	}
++	if realFull != realRoot && !strings.HasPrefix(realFull, realRoot+string(os.PathSeparator)) {
++		return "", os.ErrNotExist
++	}
++	return realFull, nil
++}
++
++func (h *requestHandler) serveStaticFile(writer http.ResponseWriter, request *http.Request, relative string, status int) bool {
++	full, err := h.safeStaticPath(relative)
++	if err != nil {
++		return false
++	}
++	file, err := os.Open(full)
++	if err != nil {
++		return false
++	}
++	defer file.Close()
++	info, err := file.Stat()
++	if err != nil || info.IsDir() {
++		return false
++	}
++	writer.Header().Set("Content-Type", contentTypeFor(full))
++	if status != http.StatusOK {
++		writer.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
++		writer.WriteHeader(status)
++		if request.Method != http.MethodHead {
++			_, _ = io.Copy(writer, file)
++		}
++		return true
++	}
++	http.ServeContent(writer, request, info.Name(), info.ModTime(), file)
++	return true
++}
++
++func (h *requestHandler) serveStaticNotFound(writer http.ResponseWriter, request *http.Request) bool {
++	if h.config.GetWebRoot() != "" {
++		if name := h.config.GetNormalizedNotFoundFile(); name != "" {
++			if h.serveStaticFile(writer, request, name, http.StatusNotFound) {
++				return true
++			}
++		}
++	}
++	http.NotFound(writer, request)
++	return true
++}
++
++func (h *requestHandler) serveStaticSite(writer http.ResponseWriter, request *http.Request) bool {
++	if h.config.GetWebRoot() == "" {
++		return false
++	}
++	if !h.validHost(request.Host) {
++		return h.serveStaticNotFound(writer, request)
++	}
++	if request.Method != http.MethodGet && request.Method != http.MethodHead {
++		return h.serveStaticNotFound(writer, request)
++	}
++	clean := path.Clean("/" + request.URL.Path)
++	relative := strings.TrimPrefix(clean, "/")
++	if relative == "" || strings.HasSuffix(request.URL.Path, "/") {
++		index := h.config.GetNormalizedIndexFile()
++		if relative == "" {
++			relative = index
++		} else {
++			relative = path.Join(relative, index)
++		}
++	}
++	if h.serveStaticFile(writer, request, relative, http.StatusOK) {
++		return true
++	}
++	if info, err := h.staticInfo(relative); err == nil && info.IsDir() {
++		if h.serveStaticFile(writer, request, path.Join(relative, h.config.GetNormalizedIndexFile()), http.StatusOK) {
++			return true
++		}
++	}
++	return h.serveStaticNotFound(writer, request)
++}
++
++func (h *requestHandler) staticInfo(relative string) (os.FileInfo, error) {
++	full, err := h.safeStaticPath(relative)
++	if err != nil {
++		return nil, err
++	}
++	return os.Stat(full)
++}
+diff --git a/transport/internet/chimera/static_test.go b/transport/internet/chimera/static_test.go
+new file mode 100644
+index 0000000..dd7ae3f
+--- /dev/null
++++ b/transport/internet/chimera/static_test.go
+@@ -0,0 +1,94 @@
++package chimera
++
++import (
++	"context"
++	gotls "crypto/tls"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet/stat"
++)
++
++func TestHrayChimeraStaticCoverSiteAndRejectedRequests(t *testing.T) {
++	root := t.TempDir()
++	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<h1>cover</h1>"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(filepath.Join(root, "404.html"), []byte("<h1>missing</h1>"), 0644); err != nil {
++		t.Fatal(err)
++	}
++	port := freeTCPPort(t)
++	certPEM, keyPEM := testCertificate(t)
++	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
++	cfg := serverSettings.ProtocolSettings.(*Config)
++	cfg.WebRoot = root
++	cfg.NotFoundFile = "404.html"
++	cfg.ServerHeader = "nginx"
++	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
++		func(stat.Connection) {})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++
++	client := &http.Client{Transport: &http.Transport{
++		TLSClientConfig:   &gotls.Config{InsecureSkipVerify: true},
++		ForceAttemptHTTP2: true,
++	}}
++	base := "https://" + listener.Addr().String()
++	request := func(method, path, host, token string) (*http.Response, string) {
++		req, err := http.NewRequest(method, base+path, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if host != "" {
++			req.Host = host
++		} else {
++			req.Host = "localhost"
++		}
++		if token != "" {
++			req.Header.Set("Authorization", "Bearer "+token)
++		}
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		body, _ := io.ReadAll(resp.Body)
++		resp.Body.Close()
++		return resp, string(body)
++	}
++
++	resp, body := request(http.MethodGet, "/", "", "")
++	if resp.StatusCode != http.StatusOK || body != "<h1>cover</h1>" || resp.Header.Get("Server") != "nginx" {
++		t.Fatalf("cover root status=%d body=%q server=%q", resp.StatusCode, body, resp.Header.Get("Server"))
++	}
++	_, missing := request(http.MethodGet, "/no-such-page", "", "")
++	if missing != "<h1>missing</h1>" {
++		t.Fatalf("site 404 body = %q", missing)
++	}
++	resp, rejected := request(http.MethodPost, "/api/stream/", "", "wrong-token")
++	if resp.StatusCode != http.StatusNotFound || rejected != missing {
++		t.Fatalf("rejected stream status=%d body=%q; want site 404 %q", resp.StatusCode, rejected, missing)
++	}
++	resp, legacy := request(http.MethodGet, "/generate_204", "", "")
++	if resp.StatusCode != http.StatusNotFound || legacy != missing {
++		t.Fatalf("legacy probe status=%d body=%q", resp.StatusCode, legacy)
++	}
++	resp, probe := request(http.MethodGet, "/api/stream/probe/64k", "", "")
++	if resp.StatusCode != http.StatusNotFound || probe != missing {
++		t.Fatalf("unauthorized probe status=%d body=%q", resp.StatusCode, probe)
++	}
++	resp, _ = request(http.MethodGet, "/api/stream/probe/204", "localhost:443", "secret-token")
++	if resp.StatusCode != http.StatusNoContent {
++		t.Fatalf("authorized probe status=%d", resp.StatusCode)
++	}
++	resp, traversal := request(http.MethodGet, "/%2e%2e/%2e%2e/etc/passwd", "", "")
++	if resp.StatusCode != http.StatusNotFound || !strings.Contains(traversal, "missing") {
++		t.Fatalf("traversal status=%d body=%q", resp.StatusCode, traversal)
++	}
 +}
 diff --git a/transport/internet/chimera/upload_pipe.go b/transport/internet/chimera/upload_pipe.go
 new file mode 100644

@@ -77,7 +77,7 @@ import dev.xrayvpn.vpn.TunnelSession
 import dev.xrayvpn.vpn.TunnelStatus
 import dev.xrayvpn.vpn.DownloadProbeStatus
 import dev.xrayvpn.vpn.LatencyProbe
-import dev.xrayvpn.vpn.autoProbeOrigin
+import dev.xrayvpn.vpn.autoProbeTarget
 import dev.xrayvpn.vpn.CoreConfig
 import dev.xrayvpn.vpn.CoreConfigInput
 import dev.xrayvpn.vpn.XrayConfigTranslator
@@ -613,13 +613,17 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
         val selectedPair = selected ?: return
         val profile = groups.firstOrNull { it.source.id == selectedPair.first }
             ?.profiles?.firstOrNull { it.id == selectedPair.second } ?: return
-        val origin = autoProbeOrigin(profile) ?: return
+        val target = autoProbeTarget(profile) ?: return
         if (autoBreakerJob?.isActive == true) return
         autoBreakerJob = viewModelScope.launch {
             delay(1200)
             if (TunnelSession.status.value != TunnelStatus.Active) return@launch
             val report = withContext(Dispatchers.IO) {
-                runCatching { LatencyProbe.checkDownload(origin) }.getOrNull()
+                runCatching {
+                    LatencyProbe.checkDownload(
+                        target.origin, target.healthPath, target.payloadPath, target.authorization,
+                    )
+                }.getOrNull()
             } ?: return@launch
             if (TunnelSession.status.value != TunnelStatus.Active || selected != selectedPair) return@launch
             if (report.status != DownloadProbeStatus.FROZEN_16KB) return@launch
