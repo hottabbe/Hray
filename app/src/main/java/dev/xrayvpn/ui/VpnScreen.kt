@@ -349,6 +349,34 @@ internal fun VpnScreen(
                         }
                     }
                 }
+                model.breakerNotice?.let { notice ->
+                    Surface(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer,
+                        shape = MaterialTheme.shapes.medium,
+                    ) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                "16 КБ",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Text(
+                                notice,
+                                Modifier.weight(1f),
+                                fontSize = 12.sp,
+                                lineHeight = 16.sp,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                            )
+                            TextButton(onClick = model::dismissBreakerNotice) { Text("Закрыть") }
+                        }
+                    }
+                }
                 if ((settings || subpage) && model.tunnelSettingsPending &&
                     (status == TunnelStatus.Active || status == TunnelStatus.Blocked)
                 ) {

@@ -546,6 +546,13 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     val canImport: Boolean get() = loaded && !busy && !probing
     private var loadedRevision = -1L
     private var autoBreakerJob: Job? = null
+    private var breakerReconnectPending = false
+    var breakerNotice by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissBreakerNotice() {
+        breakerNotice = null
+    }
 
     init {
         viewModelScope.launch {
@@ -555,8 +562,21 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 if (status == TunnelStatus.Starting || status == TunnelStatus.Switching ||
                     status == TunnelStatus.Stopping || status == TunnelStatus.Blocked
                 ) cancelProbes()
-                if (status == TunnelStatus.Active) scheduleAutoBreakerCheck()
-                else if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) autoBreakerJob?.cancel()
+                if (status == TunnelStatus.Active) {
+                    if (breakerReconnectPending) {
+                        breakerReconnectPending = false
+                        if (trafficSettings.core.chimeraBreakerEnabled) {
+                            breakerNotice = "Обнаружено ограничение 16 КБ. 16KB-Breaker включён автоматически, туннель переподключён."
+                        }
+                    }
+                    scheduleAutoBreakerCheck()
+                } else {
+                    if (status == TunnelStatus.Failed && breakerReconnectPending) {
+                        breakerReconnectPending = false
+                        breakerNotice = "Не удалось переподключить туннель с 16KB-Breaker. Проверьте профиль или сеть."
+                    }
+                    if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) autoBreakerJob?.cancel()
+                }
             }
         }
         runOperation("Не удалось открыть сохранённые подписки") {
@@ -605,6 +625,8 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
             if (report.status != DownloadProbeStatus.FROZEN_16KB) return@launch
             if (trafficSettings.core.chimeraBreakerEnabled) return@launch
             TraceLogger.event(TraceLayer.APP, "auto_16kb_breaker_enabled", level = TraceLevel.WARN)
+            breakerReconnectPending = true
+            breakerNotice = "Обнаружено ограничение 16 КБ. Включаю автоматический обход 16KB-Breaker и переподключаю туннель…"
             saveTraffic(trafficSettings.copy(core = trafficSettings.core.copy(chimeraBreakerEnabled = true)))
             reconnectRequest = true
             TunnelService.stop(getApplication())
