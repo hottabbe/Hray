@@ -177,17 +177,16 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
 Это конфигурация публичного тестового сервера Hray. Протокол и клиент не содержат адресов сайтов: все домены, их IP и параметры listener задаются только конфигами сервера и профилями подписки.
 
 1. **IP сайтов из белого списка, а не подмена сервера.** Получите IPv4 whitelist-сайтов (`getent ahostsv4 max.ru vk.ru vkvideo.ru`) и используйте их в двух местах: как `target` REALITY edge-сервера и как upstream для Nginx-прикрытия. В SNI и `Host` при этом остаётся доменное имя сайта, которому принадлежит его сертификат. Нельзя подставить чужой IP как адрес VPN-сервера: пакеты уйдут на серверы сайта, а не на ваш; нельзя получить и сертификат на чужой домен. Поэтому эталонная схема использует **свой IP-сертификат Let's Encrypt RSA2048** (`lego --key-type RSA2048 --http --http.webroot /var/www/lego`) и отдельный REALITY-слой, где TLS-рукопожатие заимствуется у реального whitelist-сайта.
-2. **Nginx-фронт с реальным сайтом-прикрытием.** Используйте [`nginx-whitelist.conf.template`](chimera-relay/nginx-whitelist.conf.template): порт `443` — строгий TLS 1.2, порт `4443` — `TLSv1.2 TLSv1.3`; для TLS 1.2 включены `ECDHE-RSA-AES128-GCM-SHA256` и `ssl_prefer_server_ciphers on` как у `max.ru`. Все запросы без валидного Bearer-токена (включая неизвестные пути, неверные методы, `Host`, probe/breaker без ключа) **проксируются без изменений** на `https://<IP max.ru>:443` с `Host: max.ru`, `proxy_ssl_name max.ru` и HTTP/2 к upstream. Nginx передаёт upstream-заголовок `Server: kittenx`, поэтому ответы `/`, `robots.txt`, ошибок и тел совпадают с настоящим `max.ru`; локальные файлы-заглушки и `302` не участвуют. Порт `80` отдаёт ACME webroot и `301 https://max.ru/`. Закройте старые нестандартные порты (`8443`/`8444` и т.п.), чтобы снаружи оставались только `443`/`4443` (и `80` для ACME).
+2. **Nginx-фронт с реальным сайтом-прикрытием.** Используйте [`nginx-whitelist.conf.template`](chimera-relay/nginx-whitelist.conf.template): порт `443` — строгий TLS 1.2, порт `4443` — `TLSv1.2 TLSv1.3`; для TLS 1.2 включены `ECDHE-RSA-AES128-GCM-SHA256` и `ssl_prefer_server_ciphers on` как у `max.ru`. Все запросы без валидного Bearer-токена (включая неизвестные пути, неверные методы, `Host`, probe/breaker без ключа) **проксируются без изменений** на `https://<IP max.ru>:443` с `Host: max.ru`, `proxy_ssl_name max.ru` и HTTP/2 к upstream. Nginx передаёт upstream-заголовок `Server: kittenx`, поэтому ответы `/`, `robots.txt`, ошибок и тел совпадают с настоящим `max.ru`; локальные файлы-заглушки и `302` не участвуют. Порт `80` снаружи закрыт: HTTP-01 продление сертификата занимает несколько секунд, скрипт продления останавливает `hray-nginx`, запускает `lego` с `--no-random-sleep` и сразу поднимает Nginx обратно. Закройте старые нестандартные порты (`8443`/`8444` и т.п.), чтобы снаружи оставались только `443`/`4443`.
 
    ```sh
    cd "$repo/docs/chimera-relay"
    export CHIMERA_HOST='83.141.76.165' CHIMERA_CERT=/etc/lego/certificates/83.141.76.165.crt
    export CHIMERA_KEY=/etc/lego/certificates/83.141.76.165.key
-   export CHIMERA_ACME_WEBROOT=/var/www/lego
    export CHIMERA_LISTEN_TLS12='0.0.0.0:443' CHIMERA_LISTEN_TLS13='0.0.0.0:4443'
    export CHIMERA_PATH='/api/stream/' CHIMERA_HTTP_TOKEN="$(openssl rand -hex 32)" CHIMERA_BACKEND_PORT=18080
    export CHIMERA_COVER_IP=155.212.204.5 CHIMERA_COVER_HOST=max.ru CHIMERA_COVER_PORT=443
-   vars='${CHIMERA_HOST} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_ACME_WEBROOT} ${CHIMERA_LISTEN_TLS12} ${CHIMERA_LISTEN_TLS13} ${CHIMERA_PATH} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_BACKEND_PORT} ${CHIMERA_COVER_IP} ${CHIMERA_COVER_HOST} ${CHIMERA_COVER_PORT}'
+   vars='${CHIMERA_HOST} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_LISTEN_TLS12} ${CHIMERA_LISTEN_TLS13} ${CHIMERA_PATH} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_BACKEND_PORT} ${CHIMERA_COVER_IP} ${CHIMERA_COVER_HOST} ${CHIMERA_COVER_PORT}'
    envsubst "$vars" < nginx-whitelist.conf.template > "$config/nginx.conf"
    ```
 
@@ -220,6 +219,18 @@ envsubst "$render" < hray-a1-chimera.json.template > "$config/hray-a1-chimera.js
    В клиентском A2-профиле внутренний узел указывает `address: "127.0.0.1"`, `port: 9444` (или `9445`) и `realitySettings.serverName: "vk.ru"` (`vkvideo.ru`); трафик к нему идёт через `dialerProxy: "relay"` внутри Chimera-туннеля. Внешний `relay` подключается к `443` для TLS 1.2-профиля или к `4443` для профиля с `"tls13": true`.
 
 4. **Клиентские профили и имена.** В тестовой подписке используются имена `Основной`, `Основной · TLS 1.3`, `Защищённый`, `Защищённый · TLS 1.3` — без IP и технических меток `A1`/`A2`/`Chimera`. Обычные `A1`-профили идут на `443` (TLS 1.2) или `4443` (TLS 1.3); `A2` использует пути `/api/a2/stream/` на тех же портах и внутренний REALITY edge на `127.0.0.1:9444` (`vk.ru`) или `127.0.0.1:9445` (`vkvideo.ru`). Проверка: тело ответа fallback на `443` и `4443` совпадает с `https://max.ru/`, заголовок `Server: kittenx`; `openssl` на `9444`/`9445` через loopback показывает сертификаты `*.vk.ru`/`*.vkvideo.ru`; авторизованные probe `204`/`64k` и breaker `204` работают на обоих портах, все четыре профиля дают `200` через SOCKS.
+
+5. **ICMP и проверка «двусторонний пинг».** Сервисы вроде 2ip.io/privacy определяют туннель, сравнивая RTT из браузера с ICMP-пингом внешнего IP клиента со стороны своего сервера. Чтобы этот тест не видел лишний «прыжок», отключите ответы на ICMP echo на публичном IP:
+
+   ```sh
+   cat >/etc/sysctl.d/99-hray-icmp.conf <<'EOF'
+   net.ipv4.icmp_echo_ignore_all = 1
+   net.ipv6.icmp.echo_ignore_all = 1
+   EOF
+   sysctl --system
+   ```
+
+   После этого `ping` до публичного IP не получает ответа, а тест 2ip «Определение туннеля (двусторонний пинг)» становится зелёным. Это не меняет VPN-протокол и не влияет на TCP-туннели `443`/`4443`, но ломает внешний ping-мониторинг — при необходимости разрешите ICMP только с доверенных адресов через firewall вместо полного `ignore_all`.
 
 Ограничение: без собственного домена и сертификата на него внешний SNI и SAN сертификата на `443`/`4443` всё ещё относятся к IP `83.141.76.165`; это видно пассивному наблюдателю TLS 1.2, хотя HTTP-ответы, порт, версии TLS, набор шифров, ключ сертификата и заголовки приведены к `max.ru`. Чтобы SNI и сертификат тоже были доменом из белого списка, нужен либо собственный домен, указывающий на сервер, либо отдельный транспорт с внешним REALITY-рукопожатием.
 

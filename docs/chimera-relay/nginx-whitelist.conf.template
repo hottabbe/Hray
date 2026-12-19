@@ -55,19 +55,9 @@ http {
         default "${CHIMERA_COVER_HOST}";
     }
 
-    server {
-        listen [::]:80 default_server;
-        listen 0.0.0.0:80 default_server;
-        server_name _;
-        location ^~ /.well-known/acme-challenge/ {
-            root ${CHIMERA_ACME_WEBROOT};
-            default_type text/plain;
-            try_files $uri =404;
-        }
-        location / {
-            return 301 https://${CHIMERA_COVER_HOST}/;
-        }
-    }
+    # Port 80 is deliberately not exposed. For HTTP-01 certificate renewal,
+    # stop this Nginx briefly, let lego bind :80 with --no-random-sleep, then
+    # start Nginx again (see docs/CHIMERA_SERVER_SETUP.md).
 
     # Strict TLS 1.2 profile: the browser-shaped ClientHello offers TLS 1.3,
     # so this listener must remain TLS 1.2-only to force the expected choice.
