@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 )
 
@@ -17,6 +18,7 @@ type clientHello struct {
 	LegacyVersion     uint16
 	SessionID         []byte
 	SessionIDOffset   int
+	CipherSuites      []byte
 	SNI               string
 	ALPN              []string
 	Ticket            []byte
@@ -79,6 +81,8 @@ func validRouteSNI(name string) bool {
 	return !allNumeric
 }
 
+// The dispatcher owns raw for the entire handshake. The returned fields are
+// read-only views; do not modify them or append into the forwarded prefix.
 func parseClientHello(raw []byte) (*clientHello, error) {
 	if len(raw) < 4 || raw[0] != 1 {
 		return nil, errBadClientHello
@@ -109,7 +113,8 @@ func parseClientHello(raw []byte) (*clientHello, error) {
 	if err != nil || cipherLen == 0 || cipherLen%2 != 0 {
 		return nil, errBadClientHello
 	}
-	if _, err := r.take(int(cipherLen)); err != nil {
+	suites, err := r.take(int(cipherLen))
+	if err != nil {
 		return nil, errBadClientHello
 	}
 	compLen, err := r.u8()
@@ -121,10 +126,11 @@ func parseClientHello(raw []byte) (*clientHello, error) {
 		return nil, errBadClientHello
 	}
 	hello := &clientHello{
-		Raw:             bytes.Clone(raw),
+		Raw:             raw,
 		LegacyVersion:   version,
-		SessionID:       bytes.Clone(sid),
+		SessionID:       sid,
 		SessionIDOffset: sidOffset,
+		CipherSuites:    suites,
 	}
 	if r.remaining() == 0 {
 		return hello, nil
@@ -212,7 +218,7 @@ func parseClientHello(raw []byte) (*clientHello, error) {
 			}
 			hello.EMS = true
 		case 35: // session_ticket
-			hello.Ticket = bytes.Clone(data)
+			hello.Ticket = data
 		case 43: // supported_versions
 			if len(data) < 3 {
 				return nil, errBadClientHello
@@ -239,8 +245,8 @@ func readClientHello(r io.Reader, maxRecords, maxPrefix, maxMessage int) ([]byte
 		return nil, nil, errBadClientHello
 	}
 	var prefix, message []byte
+	var header [5]byte
 	for records := 0; records < maxRecords; records++ {
-		var header [5]byte
 		if _, err := io.ReadFull(r, header[:]); err != nil {
 			return nil, nil, err
 		}
@@ -251,13 +257,21 @@ func readClientHello(r io.Reader, maxRecords, maxPrefix, maxMessage int) ([]byte
 		if length == 0 || length > 16384 || len(prefix)+5+length > maxPrefix {
 			return nil, nil, errBadClientHello
 		}
-		payload := make([]byte, length)
+		prefix = slices.Grow(prefix, len(header)+length)
+		prefix = append(prefix, header[:]...)
+		start := len(prefix)
+		prefix = prefix[:start+length]
+		payload := prefix[start:]
 		if _, err := io.ReadFull(r, payload); err != nil {
 			return nil, nil, err
 		}
-		prefix = append(prefix, header[:]...)
-		prefix = append(prefix, payload...)
-		message = append(message, payload...)
+		if records == 0 {
+			// A single record needs no reassembly. Limit capacity so appending
+			// a later fragment cannot overwrite the next TLS record header.
+			message = payload[:length:length]
+		} else {
+			message = append(message, payload...)
+		}
 		if len(message) < 4 {
 			continue
 		}
@@ -269,7 +283,7 @@ func readClientHello(r io.Reader, maxRecords, maxPrefix, maxMessage int) ([]byte
 			return nil, nil, errBadClientHello
 		}
 		if len(message) >= msgLen {
-			return prefix, bytes.Clone(message[:msgLen]), nil
+			return prefix, message[:msgLen:msgLen], nil
 		}
 	}
 	return nil, nil, fmt.Errorf("%w: too many TLS records before ClientHello", errBadClientHello)

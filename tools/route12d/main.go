@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -34,6 +35,8 @@ func main() {
 	}
 	defer ln.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	var handlers sync.WaitGroup
+	defer handlers.Wait()
 	defer stop()
 	dispatcher := newDispatcher(cfg)
 	log.Printf("route12d listening on %s with %d route(s)", ln.Addr(), len(cfg.routes))
@@ -64,6 +67,6 @@ func main() {
 			return
 		}
 		delay = 0
-		go dispatcher.handleConn(ctx, conn)
+		handlers.Go(func() { dispatcher.handleConn(ctx, conn) })
 	}
 }

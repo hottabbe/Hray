@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -218,9 +219,10 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 	return rc, nil
 }
 
-func dialRoute(networkAddr string, timeout time.Duration) (net.Conn, error) {
+func dialRoute(ctx context.Context, networkAddr string, timeout time.Duration) (net.Conn, error) {
+	d := net.Dialer{Timeout: timeout}
 	if strings.HasPrefix(networkAddr, "unix:") {
-		return net.DialTimeout("unix", strings.TrimPrefix(networkAddr, "unix:"), timeout)
+		return d.DialContext(ctx, "unix", strings.TrimPrefix(networkAddr, "unix:"))
 	}
-	return net.DialTimeout("tcp", networkAddr, timeout)
+	return d.DialContext(ctx, "tcp", networkAddr)
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -104,6 +105,8 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 	default:
 		return
 	}
+	stopClient := context.AfterFunc(ctx, func() { _ = client.Close() })
+	defer stopClient()
 	if tcp, ok := client.(*net.TCPConn); ok {
 		_ = tcp.SetNoDelay(true)
 	}
@@ -135,13 +138,17 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 			resumeOnly: rt.resumeOnly,
 		}
 	}
-	upstream, err := dialRoute(backend, d.cfg.dialTimeout)
+	upstream, err := dialRoute(ctx, backend, d.cfg.dialTimeout)
 	if err != nil {
 		return
 	}
 	defer upstream.Close()
+	stopUpstream := context.AfterFunc(ctx, func() { _ = upstream.Close() })
+	defer stopUpstream()
 	if gate != nil {
-		_ = upstream.SetReadDeadline(time.Now().Add(d.cfg.serverHelloTimeout))
+		deadline := time.Now().Add(d.cfg.serverHelloTimeout)
+		_ = upstream.SetReadDeadline(deadline)
+		_ = client.SetWriteDeadline(deadline)
 	}
 	splice(client, upstream, prefix, gate, d.cfg.dialTimeout)
 }
@@ -170,6 +177,7 @@ func splice(client, upstream net.Conn, prefix []byte, gate *responseGate, writeT
 	var err error
 	if gate != nil {
 		err = gate.forwardHello(client, upstream)
+		_ = client.SetWriteDeadline(time.Time{})
 	}
 	if err == nil {
 		// Preserve the TCP fast path in both directions after the gate.
@@ -217,16 +225,18 @@ type responseGate struct {
 }
 
 func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
-	var flight []byte
-	tmp := make([]byte, 16<<10)
+	const maxFlight = 128 << 10
+	var parser serverFlight
+	flight := make([]byte, 0, 4096)
 	for {
-		n, err := upstream.Read(tmp)
+		if len(flight) == maxFlight {
+			return errors.New("route12d: local TLS flight exceeds limit")
+		}
+		flight = slices.Grow(flight, 1)
+		n, err := upstream.Read(flight[len(flight):min(cap(flight), maxFlight)])
 		if n > 0 {
-			if len(flight)+n > 128<<10 {
-				return errors.New("route12d: local TLS flight exceeds limit")
-			}
-			flight = append(flight, tmp[:n]...)
-			ready, checkErr := inspectLocalServerFlight(flight, g.hello, g.resumeOnly)
+			flight = flight[:len(flight)+n]
+			ready, checkErr := parser.inspect(flight, g.hello, g.resumeOnly)
 			if checkErr != nil {
 				return checkErr
 			}
@@ -245,14 +255,20 @@ func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
 	}
 }
 
-func inspectLocalServerFlight(wire []byte, hello *clientHello, resumeOnly bool) (bool, error) {
+// offset advances only over complete records. pending holds a handshake
+// fragment across records, independently of how TCP split the flight.
+type serverFlight struct {
+	offset   int
+	pending  []byte
+	sawHello bool
+}
+
+func (s *serverFlight) inspect(wire []byte, hello *clientHello, resumeOnly bool) (bool, error) {
 	if hello == nil {
 		return false, errors.New("route12d: missing ClientHello")
 	}
-	data := wire
-	var pending []byte
-	sawHello := false
 	for {
+		data := wire[s.offset:]
 		if len(data) < 5 {
 			return false, nil
 		}
@@ -267,10 +283,10 @@ func inspectLocalServerFlight(wire []byte, hello *clientHello, resumeOnly bool) 
 		if len(data) < 5+n {
 			return false, nil
 		}
-		payload := data[5 : 5+n]
-		data = data[5+n:]
+		payload := data[5 : 5+n : 5+n]
+		s.offset += 5 + n
 		if typ == recordTypeCCS {
-			if !sawHello || len(pending) != 0 || len(payload) != 1 || payload[0] != 1 {
+			if !s.sawHello || len(s.pending) != 0 || len(payload) != 1 || payload[0] != 1 {
 				return false, errors.New("route12d: unexpected ChangeCipherSpec")
 			}
 			return true, nil
@@ -278,34 +294,36 @@ func inspectLocalServerFlight(wire []byte, hello *clientHello, resumeOnly bool) 
 		if typ != recordTypeHandshake {
 			return false, fmt.Errorf("route12d: unexpected local record type %d before handshake completion", typ)
 		}
-		pending = append(pending, payload...)
-		for len(pending) >= 4 {
-			msgLen := 4 + int(pending[1])<<16 + int(pending[2])<<8 + int(pending[3])
+		if len(s.pending) == 0 {
+			s.pending = payload
+		} else {
+			s.pending = append(s.pending, payload...)
+		}
+		for len(s.pending) >= 4 {
+			msgLen := 4 + int(s.pending[1])<<16 + int(s.pending[2])<<8 + int(s.pending[3])
 			if msgLen < 4 || msgLen > 1<<20 {
 				return false, errors.New("route12d: invalid local handshake message length")
 			}
-			if len(pending) < msgLen {
+			if len(s.pending) < msgLen {
 				break
 			}
-			msg := pending[:msgLen]
-			pending = pending[msgLen:]
-			if !sawHello {
+			msg := s.pending[:msgLen]
+			s.pending = s.pending[msgLen:]
+			if !s.sawHello {
 				if msg[0] != 2 {
 					return false, errors.New("route12d: local server did not start with ServerHello")
 				}
 				if err := validateServerHello(msg, hello, resumeOnly); err != nil {
 					return false, err
 				}
-				sawHello = true
+				s.sawHello = true
 				if !resumeOnly {
 					return true, nil
 				}
 				continue
 			}
-			if resumeOnly {
-				if msg[0] != 4 { // NewSessionTicket is allowed before CCS
-					return false, fmt.Errorf("route12d: full handshake message %d rejected in resume-only mode", msg[0])
-				}
+			if msg[0] != 4 { // NewSessionTicket is allowed before CCS
+				return false, fmt.Errorf("route12d: full handshake message %d rejected in resume-only mode", msg[0])
 			}
 		}
 	}
@@ -344,6 +362,17 @@ func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error 
 	if err != nil || (suite >= 0x1301 && suite <= 0x1305) {
 		return errors.New("route12d: local server selected TLS 1.3 cipher suite")
 	}
+	offered := false
+	for c := hello.CipherSuites; len(c) >= 2; c = c[2:] {
+		if binary.BigEndian.Uint16(c) == suite {
+			offered = true
+			break
+		}
+	}
+	if !offered || !hello.EMS || !slices.Contains(hello.ALPN, "h2") ||
+		(len(hello.SupportedVersions) > 0 && !slices.Contains(hello.SupportedVersions, uint16(0x0303))) {
+		return errors.New("route12d: local TLS parameters not offered by client")
+	}
 	comp, err := r.u8()
 	if err != nil || comp != 0 {
 		return errors.New("route12d: invalid ServerHello compression")
@@ -354,11 +383,13 @@ func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error 
 		if err != nil || int(extTotal) != r.remaining() {
 			return errors.New("route12d: malformed ServerHello extensions")
 		}
+		seen := make(map[uint16]bool)
 		for r.remaining() > 0 {
 			extType, err := r.u16()
-			if err != nil {
-				return errBadClientHello
+			if err != nil || seen[extType] {
+				return errors.New("route12d: malformed or duplicate ServerHello extension")
 			}
+			seen[extType] = true
 			extLen, err := r.u16()
 			if err != nil {
 				return errBadClientHello

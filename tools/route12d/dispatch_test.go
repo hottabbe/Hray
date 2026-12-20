@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-func testHello(t *testing.T, sni string, sid []byte, includeTLS13 bool, ticket []byte) []byte {
+func testHello(t testing.TB, sni string, sid []byte, includeTLS13 bool, ticket []byte) []byte {
 	t.Helper()
 	if len(sid) != 32 {
 		t.Fatal("test session id must be 32 bytes")
@@ -72,7 +72,7 @@ func recordOf(typ byte, payload []byte) []byte {
 	return out
 }
 
-func serverHelloRecord(t *testing.T, sid []byte, full bool) []byte {
+func serverHelloRecord(t testing.TB, sid []byte, full bool) []byte {
 	t.Helper()
 	ext := func(kind uint16, data []byte) []byte {
 		out := make([]byte, 4+len(data))
@@ -162,6 +162,10 @@ func TestRoute12MACAdmissionReplayAndStaleness(t *testing.T) {
 	if d.admit(rt, staleHello) {
 		t.Fatal("stale SID-MAC admitted")
 	}
+}
+
+func inspectLocalServerFlight(wire []byte, hello *clientHello, resumeOnly bool) (bool, error) {
+	return new(serverFlight).inspect(wire, hello, resumeOnly)
 }
 
 func TestInspectLocalServerFlight(t *testing.T) {
@@ -294,7 +298,10 @@ func TestOptionalPublicFallback(t *testing.T) {
 }
 
 func TestLocalGateWithholdsInvalidFlightAndPreservesReadAhead(t *testing.T) {
-	h := &clientHello{SessionID: bytes.Repeat([]byte{1}, 32)}
+	h, err := parseClientHello(testHello(t, "entry.test", bytes.Repeat([]byte{1}, 32), true, []byte("ticket"))[5:])
+	if err != nil {
+		t.Fatal(err)
+	}
 	gate := responseGate{hello: h, resumeOnly: true}
 	full := serverHelloRecord(t, h.SessionID, true)
 	for _, valid := range []bool{false, true} {

@@ -1,3 +1,37 @@
+--- a/http2/chimera/client_conn_pool.go
++++ b/http2/chimera/client_conn_pool.go
+@@ -2,7 +2,6 @@
+ // Use of this source code is governed by a BSD-style
+ // license that can be found in the LICENSE file.
+ 
+-
+ // Transport code's client connection pooling.
+ 
+ package http2
+@@ -62,6 +61,9 @@
+ 		return cc, nil
+ 	}
+ 	for {
++		if err := req.Context().Err(); err != nil {
++			return nil, err
++		}
+ 		p.mu.Lock()
+ 		for _, cc := range p.conns[addr] {
+ 			if cc.ReserveNewRequest() {
+@@ -83,7 +85,12 @@
+ 		traceGetConn(req, addr)
+ 		call := p.getStartDialLocked(req.Context(), addr)
+ 		p.mu.Unlock()
+-		<-call.done
++		// The shared dial may belong to a different, longer-lived request.
++		select {
++		case <-req.Context().Done():
++			return nil, req.Context().Err()
++		case <-call.done:
++		}
+ 		if shouldRetryDial(call, req) {
+ 			continue
+ 		}
 --- a/http2/chimera/flow.go
 +++ b/http2/chimera/flow.go
 @@ -17,8 +17,9 @@
@@ -25,6 +59,94 @@
  		// If there aren't at least inflowMinRefresh bytes of window to send,
  		// and this update won't at least double the window, buffer the update for later.
  		return 0
+--- a/http2/chimera/http2.go
++++ b/http2/chimera/http2.go
+@@ -153,7 +153,7 @@
+ 		if s.Val < 16384 || s.Val > 1<<24-1 {
+ 			return ConnectionError(ErrCodeProtocol)
+ 		}
+-	case SettingEnableConnectProtocol:
++	case SettingEnableConnectProtocol, SettingNoRFC7540Priorities:
+ 		if s.Val != 1 && s.Val != 0 {
+ 			return ConnectionError(ErrCodeProtocol)
+ 		}
+--- a/http2/chimera/pipe.go
++++ b/http2/chimera/pipe.go
+@@ -7,7 +7,9 @@
+ import (
+ 	"errors"
+ 	"io"
++	"os"
+ 	"sync"
++	"time"
+ )
+ 
+ // pipe is a goroutine-safe io.Reader/io.Writer pair. It's like
+@@ -22,6 +24,7 @@
+ 	breakErr error         // immediate read error (caller doesn't see rest of b)
+ 	donec    chan struct{} // closed on error
+ 	readFn   func()        // optional code to run in Read before error
++	deadline time.Time     // only for reads of this response stream
+ }
+ 
+ type pipeBuffer interface {
+@@ -50,6 +53,26 @@
+ 	return p.b.Len()
+ }
+ 
++// takeUnread claims the connection credit left by BreakWithError exactly once.
++func (p *pipe) takeUnread() int {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	n := p.unread
++	p.unread = 0
++	return n
++}
++
++func (p *pipe) setReadDeadline(t time.Time) error {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.breakErr != nil {
++		return p.breakErr
++	}
++	p.deadline = t
++	p.c.Broadcast()
++	return nil
++}
++
+ // Read waits until data is available and copies bytes
+ // from the buffer into p.
+ func (p *pipe) Read(d []byte) (n int, err error) {
+@@ -62,6 +85,9 @@
+ 		if p.breakErr != nil {
+ 			return 0, p.breakErr
+ 		}
++		if !p.deadline.IsZero() && !time.Now().Before(p.deadline) {
++			return 0, os.ErrDeadlineExceeded
++		}
+ 		if p.b != nil && p.b.Len() > 0 {
+ 			return p.b.Read(d)
+ 		}
+@@ -73,7 +99,19 @@
+ 			p.b = nil
+ 			return 0, p.err
+ 		}
++		if p.deadline.IsZero() {
++			p.c.Wait()
++			continue
++		}
++		// Arm the timer only while blocked. A stale callback can only
++		// wake us: the loop always checks the latest deadline under mu.
++		timer := time.AfterFunc(time.Until(p.deadline), func() {
++			p.mu.Lock()
++			p.c.Broadcast()
++			p.mu.Unlock()
++		})
+ 		p.c.Wait()
++		timer.Stop()
+ 	}
+ }
+ 
 --- a/http2/chimera/transport.go
 +++ b/http2/chimera/transport.go
 @@ -2,7 +2,6 @@
@@ -35,6 +157,15 @@
  // Transport code.
  
  package http2
+@@ -88,7 +87,7 @@
+ 		}
+ 	}
+ 	if n <= 0 {
+-		return 10 << 20
++		return 256 << 10
+ 	}
+ 	if n >= 0xffffffff {
+ 		return 0
 @@ -201,11 +200,11 @@
  	idleTimeout time.Duration // or 0 for never
  	idleTimer   *time.Timer
@@ -69,7 +200,7 @@
  	cc := &ClientConn{
  		t:                           t,
  		tconn:                       c,
-@@ -506,13 +509,13 @@
+@@ -506,7 +509,7 @@
  	})
  	cc.br = bufio.NewReader(c)
  	cc.fr = NewFramer(cc.bw, cc.br)
@@ -78,29 +209,22 @@
  	if t.CountError != nil {
  		cc.fr.countError = t.CountError
  	}
- 	maxHeaderTableSize := conf.MaxDecoderHeaderTableSize
- 	cc.fr.ReadMetaHeaders = hpack.NewDecoder(maxHeaderTableSize, nil)
--	cc.fr.MaxHeaderListSize = t.maxHeaderListSize()
-+	cc.fr.MaxHeaderListSize = 262144
- 
- 	cc.henc = hpack.NewEncoder(&cc.hbuf)
- 	cc.henc.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
-@@ -524,21 +527,20 @@
+@@ -524,21 +527,22 @@
  	}
  
  	initialSettings := []Setting{
 +		{ID: SettingHeaderTableSize, Val: maxHeaderTableSize},
  		{ID: SettingEnablePush, Val: 0},
  		{ID: SettingInitialWindowSize, Val: uint32(cc.initialStreamRecvWindowSize)},
--	}
+ 	}
 -	initialSettings = append(initialSettings, Setting{ID: SettingMaxFrameSize, Val: conf.MaxReadFrameSize})
 -	if max := t.maxHeaderListSize(); max != 0 {
--		initialSettings = append(initialSettings, Setting{ID: SettingMaxHeaderListSize, Val: max})
--	}
++	if max := cc.fr.MaxHeaderListSize; max != 0 {
+ 		initialSettings = append(initialSettings, Setting{ID: SettingMaxHeaderListSize, Val: max})
+ 	}
 -	if maxHeaderTableSize != initialHeaderTableSize {
 -		initialSettings = append(initialSettings, Setting{ID: SettingHeaderTableSize, Val: maxHeaderTableSize})
-+		{ID: SettingMaxHeaderListSize, Val: 262144},
- 	}
+-	}
  
  	cc.bw.Write(clientPreface)
  	cc.fr.WriteSettings(initialSettings...)
@@ -113,7 +237,7 @@
  	cc.bw.Flush()
  	if cc.werr != nil {
  		cc.Close()
-@@ -1265,18 +1267,37 @@
+@@ -1265,18 +1269,37 @@
  	// sent by writeRequestBody below, along with any Trailers,
  	// again in form HEADERS{1}, CONTINUATION{0,})
  	cc.hbuf.Reset()
@@ -152,7 +276,7 @@
  	traceWroteHeaders(cs.trace)
  	return err
  }
-@@ -1436,18 +1457,26 @@
+@@ -1436,18 +1459,26 @@
  }
  
  // requires cc.wmu be held
@@ -183,7 +307,7 @@
  				BlockFragment: chunk,
  				EndStream:     endStream,
  				EndHeaders:    endHeaders,
-@@ -1531,8 +1560,11 @@
+@@ -1531,8 +1562,11 @@
  	maxFrameSize := int(cc.maxFrameSize)
  	cc.mu.Unlock()
  
@@ -196,7 +320,7 @@
  	var buf []byte
  	index := bufPoolIndex(scratchLen)
  	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
-@@ -1584,7 +1616,7 @@
+@@ -1584,7 +1618,7 @@
  		remain := buf[:n]
  		for len(remain) > 0 && err == nil {
  			var allowed int32
@@ -205,7 +329,7 @@
  			if err != nil {
  				return err
  			}
-@@ -1640,7 +1672,7 @@
+@@ -1640,7 +1674,7 @@
  	// Two ways to send END_STREAM: either with trailers, or
  	// with an empty DATA frame.
  	if len(trls) > 0 {
@@ -214,7 +338,7 @@
  	} else {
  		err = cc.fr.WriteData(cs.ID, true, nil)
  	}
-@@ -1727,10 +1759,13 @@
+@@ -1727,10 +1761,13 @@
  }
  
  func (cc *ClientConn) writeHeader(name, value string) {
@@ -230,7 +354,7 @@
  }
  
  type resAndError struct {
-@@ -1743,6 +1778,10 @@
+@@ -1743,6 +1780,10 @@
  func (cc *ClientConn) addStreamLocked(cs *clientStream) {
  	cs.flow.conn = &cc.flow
  	cs.inflow.init(cc.initialStreamRecvWindowSize)
@@ -241,11 +365,123 @@
  	cs.ID = cc.nextStreamID
  	cc.nextStreamID += 2
  	cc.streams[cs.ID] = cs
-@@ -2556,6 +2595,8 @@
+@@ -1950,6 +1991,9 @@
+ 			err = rl.processSettings(f)
+ 		case *PushPromiseFrame:
+ 			err = rl.processPushPromise(f)
++		case *PriorityUpdateFrame:
++			// RFC 9218 §7.1: only clients may send PRIORITY_UPDATE.
++			return ConnectionError(ErrCodeProtocol)
+ 		case *WindowUpdateFrame:
+ 			err = rl.processWindowUpdate(f)
+ 		case *PingFrame:
+@@ -2208,6 +2252,15 @@
+ 		// TODO: ConnectionError might be overly harsh? Check.
+ 		return ConnectionError(ErrCodeProtocol)
+ 	}
++	// Match net/http: never publish a partial trailer block as a clean EOF.
++	if f.Truncated {
++		rl.endStreamError(cs, StreamError{
++			StreamID: f.StreamID,
++			Code:     ErrCodeProtocol,
++			Cause:    errResponseHeaderListSize,
++		})
++		return nil
++	}
+ 
+ 	trailer := make(http.Header)
+ 	for _, hf := range f.RegularFields() {
+@@ -2226,6 +2279,10 @@
+ 	cs *clientStream
+ }
+ 
++func (b transportResponseBody) SetReadDeadline(t time.Time) error {
++	return b.cs.bufPipe.setReadDeadline(t)
++}
++
+ func (b transportResponseBody) Read(p []byte) (n int, err error) {
+ 	cs := b.cs
+ 	cc := cs.cc
+@@ -2234,6 +2291,7 @@
+ 		return 0, cs.readErr
+ 	}
+ 	n, err = b.cs.bufPipe.Read(p)
++	consumed := n
+ 	if cs.bytesRemain != -1 {
+ 		if int64(n) > cs.bytesRemain {
+ 			n = int(cs.bytesRemain)
+@@ -2242,7 +2300,6 @@
+ 				cs.abortStream(err)
+ 			}
+ 			cs.readErr = err
+-			return int(cs.bytesRemain), err
+ 		}
+ 		cs.bytesRemain -= int64(n)
+ 		if err == io.EOF && cs.bytesRemain > 0 {
+@@ -2251,16 +2308,23 @@
+ 			return n, err
+ 		}
+ 	}
+-	if n == 0 {
++	if consumed == 0 {
+ 		// No flow control tokens to send back.
+ 		return
+ 	}
+ 
+ 	cc.mu.Lock()
+-	connAdd := cc.inflow.add(n)
++	// Always refund bytes removed from the pipe, including any discarded
++	// beyond Content-Length. Finished streams need no further credit.
++	connAdd := cc.inflow.add(consumed)
+ 	var streamAdd int32
+-	if err == nil { // No need to refresh if the stream is over or failed.
+-		streamAdd = cs.inflow.add(n)
++	if err == nil {
++		select {
++		case <-cs.peerClosed:
++		case <-cs.abort:
++		default:
++			streamAdd = cs.inflow.add(n)
++		}
+ 	}
+ 	cc.mu.Unlock()
+ 
+@@ -2287,22 +2351,19 @@
+ 	cs.bufPipe.BreakWithError(errClosedResponseBody)
+ 	cs.abortStream(errClosedResponseBody)
+ 
+-	unread := cs.bufPipe.Len()
++	unread := cs.bufPipe.takeUnread()
+ 	if unread > 0 {
+ 		cc.mu.Lock()
+ 		// Return connection-level flow control.
+ 		connAdd := cc.inflow.add(unread)
+ 		cc.mu.Unlock()
+ 
+-		// TODO(dneil): Acquiring this mutex can block indefinitely.
+-		// Move flow control return to a goroutine?
+-		cc.wmu.Lock()
+-		// Return connection-level flow control.
+ 		if connAdd > 0 {
++			cc.wmu.Lock()
+ 			cc.fr.WriteWindowUpdate(0, uint32(connAdd))
++			cc.bw.Flush()
++			cc.wmu.Unlock()
+ 		}
+-		cc.bw.Flush()
+-		cc.wmu.Unlock()
+ 	}
+ 
+ 	select {
+@@ -2556,6 +2617,12 @@
  			seenMaxConcurrentStreams = true
  		case SettingMaxHeaderListSize:
  			cc.peerMaxHeaderListSize = uint64(s.Val)
 +		case SettingNoRFC7540Priorities:
++			// RFC 9218 §2.1: initially zero; immutable after SETTINGS #1.
++			if cc.seenSettings && cc.peerNoRFC7540Priorities != (s.Val == 1) {
++				return ConnectionError(ErrCodeProtocol)
++			}
 +			cc.peerNoRFC7540Priorities = s.Val == 1
  		case SettingInitialWindowSize:
  			if !cc.flow.changeInitialWindowSize(int64(s.Val)) {
@@ -263,9 +499,18 @@
  	// DialTLSContext specifies an optional dial function with context for
  	// creating TLS connections for requests.
  	//
+@@ -100,7 +104,7 @@
+ 	// MaxHeaderListSize is the http2 SETTINGS_MAX_HEADER_LIST_SIZE to
+ 	// send in the initial settings frame. It is how many bytes
+ 	// of response headers are allowed. Unlike the http2 spec, zero here
+-	// means to use a default limit (currently 10MB). If you actually
++	// means to use Chimera's default limit (256 KiB). If you actually
+ 	// want to advertise an unlimited value to the peer, Transport
+ 	// interprets the highest possible value here (0xffffffff or 1<<32-1)
+ 	// to mean no limit.
 --- a/http2/chimera/hray_test.go
 +++ b/http2/chimera/hray_test.go
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,428 @@
 +package http2
 +
 +import (
@@ -273,13 +518,16 @@
 +	"bytes"
 +	"context"
 +	"crypto/sha256"
++	"errors"
 +	"io"
 +	"net"
 +	"net/http"
 +	"net/http/httptest"
 +	"slices"
++	"strings"
 +	"sync"
 +	"testing"
++	"testing/synctest"
 +	"time"
 +
 +	standardh2 "golang.org/x/net/http2"
@@ -343,6 +591,169 @@
 +	}
 +	if !slices.Equal(actual, expected) || increment != 15663105 {
 +		t.Fatalf("Chimera initial frames = %v, %d; want %v, 15663105", actual, increment, expected)
++	}
++}
++
++func TestHrayHeaderLimit(t *testing.T) {
++	const limit = 1024
++	actual, _ := initialFrames(t, func(c net.Conn) error {
++		_, err := (&Transport{MaxHeaderListSize: limit}).NewClientConn(c)
++		return err
++	})
++	if !slices.Contains(actual, Setting{SettingMaxHeaderListSize, limit}) {
++		t.Fatalf("profile limit missing in SETTINGS: %v", actual)
++	}
++}
++
++func TestHrayResponseTrailerLimit(t *testing.T) {
++	const limit = 256 << 10
++	// Each decoded field costs 1024 bytes even when HPACK indexes repeats.
++	value := strings.Repeat("x", 1024-32-len("X-Final"))
++	c, peer := net.Pipe()
++	defer peer.Close()
++	defer c.Close()
++	c.SetDeadline(time.Now().Add(5 * time.Second))
++	go (&standardh2.Server{}).ServeConn(peer, &standardh2.ServeConnOpts{
++		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("Trailer", "X-Final")
++			w.(http.Flusher).Flush()
++			for range limit / 1024 {
++				w.Header().Add("X-Final", value)
++			}
++			if r.URL.Path == "/over" {
++				w.Header().Add("X-Final", "extra")
++			}
++		}),
++	})
++	cc, err := (&Transport{MaxHeaderListSize: limit}).NewClientConn(c)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer cc.Close()
++	for _, path := range []string{"/over", "/exact"} {
++		req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://entry.test"+path, nil)
++		res, err := cc.RoundTrip(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, err = io.Copy(io.Discard, res.Body)
++		res.Body.Close()
++		n := len(res.Trailer.Values("X-Final"))
++		if path == "/over" {
++			var se StreamError
++			if !errors.As(err, &se) || se.Cause != errResponseHeaderListSize || n != 0 {
++				t.Errorf("oversized trailers: %d fields exposed, error=%v", n, err)
++			}
++		} else if err != nil || n != limit/1024 {
++			t.Fatalf("same connection at limit: got %d fields, error=%v", n, err)
++		}
++	}
++}
++
++func TestHrayPriorityNegotiation(t *testing.T) {
++	on := Setting{SettingNoRFC7540Priorities, 1}
++	off := Setting{SettingNoRFC7540Priorities, 0}
++	for _, tt := range []struct {
++		name     string
++		settings [][]Setting
++		update   bool
++		want     error
++	}{
++		{"repeat", [][]Setting{{on}, {}, {on}}, false, io.EOF},
++		{"bad-value", [][]Setting{{{SettingNoRFC7540Priorities, 2}}}, false, ConnectionError(ErrCodeProtocol)},
++		{"late", [][]Setting{{}, {on}}, false, ConnectionError(ErrCodeProtocol)},
++		{"toggle", [][]Setting{{on}, {off}}, false, ConnectionError(ErrCodeProtocol)},
++		{"server-update", [][]Setting{{on}}, true, ConnectionError(ErrCodeProtocol)},
++	} {
++		t.Run(tt.name, func(t *testing.T) {
++			var wire bytes.Buffer
++			peer := NewFramer(&wire, nil)
++			for _, settings := range tt.settings {
++				if err := peer.WriteSettings(settings...); err != nil {
++					t.Fatal(err)
++				}
++			}
++			if tt.update {
++				if err := peer.WritePriorityUpdate(1, "u=1"); err != nil {
++					t.Fatal(err)
++				}
++			}
++			bw := bufio.NewWriter(io.Discard)
++			cc := &ClientConn{t: &Transport{}, fr: NewFramer(bw, &wire), bw: bw, seenSettingsChan: make(chan struct{})}
++			if err := (&clientConnReadLoop{cc: cc}).run(); err != tt.want {
++				t.Fatalf("read loop: %v, want %v", err, tt.want)
++			}
++		})
++	}
++}
++
++func TestHrayCancelWaitingForSharedDial(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		const addr = "entry.test:443"
++		call := &dialCall{ctx: t.Context(), done: make(chan struct{})}
++		pool := &clientConnPool{dialing: map[string]*dialCall{addr: call}}
++		ctx, cancel := context.WithCancel(t.Context())
++		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+addr, nil)
++		result := make(chan error, 1)
++		go func() {
++			_, err := pool.GetClientConn(req, addr)
++			result <- err
++		}()
++		synctest.Wait()
++		cancel()
++		synctest.Wait()
++		select {
++		case err := <-result:
++			if !errors.Is(err, context.Canceled) || call.ctx.Err() != nil {
++				t.Fatalf("waiter=%v owner=%v", err, call.ctx.Err())
++			}
++		default:
++			call.err = io.EOF
++			close(call.done)
++			t.Fatal("canceled request still waiting for another request's dial")
++		}
++	})
++}
++
++func TestHrayTerminalResponseCredit(t *testing.T) {
++	const size = 8192
++	for _, mode := range []string{"end-stream", "overlong", "double-close"} {
++		t.Run(mode, func(t *testing.T) {
++			var wire bytes.Buffer
++			bw := bufio.NewWriter(&wire)
++			cc := &ClientConn{bw: bw, fr: NewFramer(bw, nil)}
++			cs := &clientStream{
++				cc: cc, ctx: t.Context(), ID: 1, bytesRemain: -1,
++				peerClosed: make(chan struct{}), abort: make(chan struct{}), donec: make(chan struct{}),
++			}
++			close(cs.donec)
++			cc.inflow.init(size)
++			cs.inflow.init(size)
++			takeInflows(&cc.inflow, &cs.inflow, size)
++			cs.bufPipe.setBuffer(bytes.NewBuffer(make([]byte, size)))
++			body := transportResponseBody{cs}
++			switch mode {
++			case "end-stream":
++				(&clientConnReadLoop{cc: cc}).endStream(cs)
++				if n, err := body.Read(make([]byte, size)); n != size || err != nil {
++					t.Fatalf("final read: %d, %v", n, err)
++				}
++			case "overlong":
++				cs.bytesRemain = 7
++				if n, err := body.Read(make([]byte, size)); n != 7 || err == nil {
++					t.Fatalf("Content-Length mismatch: %d, %v", n, err)
++				}
++			case "double-close":
++				body.Close()
++			}
++			body.Close()
++			fr := NewFramer(nil, &wire)
++			f, err := fr.ReadFrame()
++			wu, ok := f.(*WindowUpdateFrame)
++			if err != nil || !ok || wu.StreamID != 0 || wu.Increment != size || wire.Len() != 0 {
++				t.Fatalf("want exactly one connection refund, got %v, %v; %d extra bytes", f, err, wire.Len())
++			}
++		})
 +	}
 +}
 +

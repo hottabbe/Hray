@@ -330,10 +330,10 @@ index 0000000..3f810e3
 +}
 diff --git a/transport/internet/chimera/breaker.go b/transport/internet/chimera/breaker.go
 new file mode 100644
-index 0000000..5b36ec9
+index 0000000..30f9b5b
 --- /dev/null
 +++ b/transport/internet/chimera/breaker.go
-@@ -0,0 +1,460 @@
+@@ -0,0 +1,478 @@
 +package chimera
 +
 +import (
@@ -625,6 +625,9 @@ index 0000000..5b36ec9
 +func (h *requestHandler) getBreaker(id string, open bool, remote net.Addr) *breakerSession {
 +	h.sessionMu.Lock()
 +	defer h.sessionMu.Unlock()
++	if h.closing {
++		return nil
++	}
 +	if s := h.breakers[id]; s != nil || !open {
 +		return s
 +	}
@@ -666,6 +669,21 @@ index 0000000..5b36ec9
 +	}
 +	delete(h.breakers, id)
 +	h.sessionMu.Unlock()
++	s.stop()
++}
++
++func (h *requestHandler) stopBreakers() {
++	h.sessionMu.Lock()
++	h.closing = true
++	sessions := h.breakers
++	h.breakers = nil
++	h.sessionMu.Unlock()
++	for _, s := range sessions {
++		s.stop()
++	}
++}
++
++func (s *breakerSession) stop() {
 +	close(s.done)
 +	_ = s.worker.Close()
 +}
@@ -796,10 +814,10 @@ index 0000000..5b36ec9
 +}
 diff --git a/transport/internet/chimera/breaker_test.go b/transport/internet/chimera/breaker_test.go
 new file mode 100644
-index 0000000..d65e3e3
+index 0000000..96f715b
 --- /dev/null
 +++ b/transport/internet/chimera/breaker_test.go
-@@ -0,0 +1,199 @@
+@@ -0,0 +1,226 @@
 +package chimera
 +
 +import (
@@ -881,6 +899,33 @@ index 0000000..d65e3e3
 +	chunk, err := breakerRead(reader, breakerMaxChunk)
 +	if err != nil || string(chunk) != "abcd" || time.Since(start) > time.Second {
 +		t.Fatalf("partial batch: %q, %v", chunk, err)
++	}
++}
++
++func TestHrayBreakerListenerShutdown(t *testing.T) {
++	cert, key := testCertificate(t)
++	accepted := make(chan stat.Connection, 1)
++	l, err := Listen(t.Context(), xnet.LocalHostIP, xnet.Port(freeTCPPort(t)),
++		transportSettings(true, "", cert, key), func(c stat.Connection) { accepted <- c })
++	if err != nil {
++		t.Fatal(err)
++	}
++	h := l.(*Listener).server.Handler.(*requestHandler)
++	s := h.getBreaker("test", true, &net.TCPAddr{})
++	defer h.closeBreaker("test", s)
++	c := <-accepted
++	defer c.Close()
++	if err := l.Close(); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-s.done:
++	default:
++		t.Error("listener close left the session running until idle expiry")
++	}
++	if late := h.getBreaker("late", true, &net.TCPAddr{}); late != nil {
++		h.closeBreaker("late", late)
++		t.Error("accepted a session after listener shutdown")
 +	}
 +}
 +
@@ -1211,10 +1256,10 @@ index 0000000..bbe05b2
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..93bc34f
+index 0000000..5249fd3
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,196 @@
 +package chimera
 +
 +import (
@@ -1225,6 +1270,7 @@ index 0000000..93bc34f
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
 +	"github.com/xtls/xray-core/transport/internet"
++	"golang.org/x/net/http/httpguts"
 +)
 +
 +const (
@@ -1353,13 +1399,24 @@ index 0000000..93bc34f
 +	if token := c.Token; token != "" && !validBearerToken(token) {
 +		return errors.New("chimera: invalid bearer token")
 +	}
++	seen := make(map[string]bool, len(c.Headers))
 +	for key, value := range c.Headers {
-+		if key == "" || strings.ContainsAny(key, "\r\n:") || strings.ContainsAny(value, "\r\n\x00") {
++		if !httpguts.ValidHeaderFieldName(key) || !httpguts.ValidHeaderFieldValue(value) ||
++			strings.Trim(value, " \t") != value {
 +			return errors.New("chimera: invalid header")
 +		}
-+		switch strings.ToLower(key) {
-+		case "host", "connection", "transfer-encoding", "upgrade", "content-length":
++		name := strings.ToLower(key)
++		if seen[name] {
++			return errors.New("chimera: duplicate header ", name)
++		}
++		seen[name] = true
++		switch name {
++		case "host", "connection", "proxy-connection", "keep-alive", "transfer-encoding", "upgrade", "content-length":
 +			return errors.New("chimera: header ", key, " is managed by the transport")
++		case "te":
++			if !strings.EqualFold(value, "trailers") {
++				return errors.New("chimera: HTTP/2 only permits TE: trailers")
++			}
 +		case "authorization":
 +			if c.Token != "" {
 +				return errors.New("chimera: configure either token or an Authorization header, not both")
@@ -1763,34 +1820,48 @@ index 0000000..210940b
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
-index 0000000..25ccf2c
+index 0000000..659a2e9
 --- /dev/null
 +++ b/transport/internet/chimera/connection.go
-@@ -0,0 +1,69 @@
+@@ -0,0 +1,110 @@
 +package chimera
 +
 +import (
 +	"context"
++	"errors"
 +	"io"
 +	"net"
++	"net/http"
++	"os"
 +	"sync"
 +	"time"
 +)
 +
 +// splitConn adapts one HTTP/2 request/response exchange to a bidirectional stream.
 +type splitConn struct {
-+	writer  io.WriteCloser
-+	reader  io.ReadCloser
-+	cancel  context.CancelFunc
-+	remote  net.Addr
-+	local   net.Addr
-+	onClose func()
-+	once    sync.Once
-+	err     error
++	writer io.WriteCloser
++	reader io.ReadCloser
++	cancel context.CancelFunc
++	remote net.Addr
++	local  net.Addr
++	readMu sync.Mutex
++	// Only the inbound stream has a ResponseWriter. Guard its lifetime:
++	// net/http recycles it as soon as ServeHTTP returns.
++	deadlineMu sync.Mutex
++	controller *http.ResponseController
++	once       sync.Once
++	err        error
 +}
 +
 +func (c *splitConn) Read(p []byte) (int, error) {
-+	return c.reader.Read(p)
++	// HTTP bodies, unlike net.Conn, need not support concurrent Reads.
++	c.readMu.Lock()
++	defer c.readMu.Unlock()
++	n, err := c.reader.Read(p)
++	if errors.Is(err, os.ErrDeadlineExceeded) {
++		err = os.ErrDeadlineExceeded
++	}
++	return n, err
 +}
 +
 +func (c *splitConn) Write(p []byte) (int, error) {
@@ -1812,9 +1883,9 @@ index 0000000..25ccf2c
 +				c.err = err
 +			}
 +		}
-+		if c.onClose != nil {
-+			c.onClose()
-+		}
++		c.deadlineMu.Lock()
++		c.controller = nil
++		c.deadlineMu.Unlock()
 +	})
 +	return c.err
 +}
@@ -1833,15 +1904,42 @@ index 0000000..25ccf2c
 +	return &net.TCPAddr{}
 +}
 +
-+func (c *splitConn) SetDeadline(time.Time) error      { return nil }
-+func (c *splitConn) SetReadDeadline(time.Time) error  { return nil }
-+func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
++func (c *splitConn) SetDeadline(t time.Time) error {
++	if err := c.SetReadDeadline(t); err != nil {
++		return err
++	}
++	return c.SetWriteDeadline(t)
++}
++
++func (c *splitConn) SetReadDeadline(t time.Time) error {
++	c.deadlineMu.Lock()
++	defer c.deadlineMu.Unlock()
++	if c.controller != nil {
++		return c.controller.SetReadDeadline(t)
++	}
++	if r, ok := c.reader.(interface{ SetReadDeadline(time.Time) error }); ok {
++		return r.SetReadDeadline(t)
++	}
++	return net.ErrClosed
++}
++
++func (c *splitConn) SetWriteDeadline(t time.Time) error {
++	c.deadlineMu.Lock()
++	defer c.deadlineMu.Unlock()
++	if c.controller != nil {
++		return c.controller.SetWriteDeadline(t)
++	}
++	if w, ok := c.writer.(interface{ SetWriteDeadline(time.Time) error }); ok {
++		return w.SetWriteDeadline(t)
++	}
++	return net.ErrClosed
++}
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..e6de7a2
+index 0000000..ce8afd3
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,344 @@
+@@ -0,0 +1,354 @@
 +package chimera
 +
 +import (
@@ -1868,17 +1966,11 @@ index 0000000..e6de7a2
 +)
 +
 +type clientKey struct {
-+	settings *internet.MemoryStreamConfig
-+	dest     string
++	profile weak.Pointer[internet.MemoryStreamConfig]
++	dest    string
 +}
 +
-+var (
-+	clientPool sync.Map
-+)
-+
-+type httpClient struct {
-+	client *http.Client
-+}
++var clientPool sync.Map // clientKey -> *http.Client
 +
 +func strictTLSConfig(streamSettings *internet.MemoryStreamConfig) (*tls.Config, error) {
 +	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
@@ -1965,7 +2057,8 @@ index 0000000..e6de7a2
 +		return nil, errors.New("chimera: unknown TLS fingerprint")
 +	}
 +	client := tls.UClient(raw, gotlsConfig.Clone(), fingerprint).(*tls.UConn)
-+	if cache != nil {
++	// Xray's UClient adapter does not copy SessionTicketsDisabled.
++	if cache != nil && !gotlsConfig.SessionTicketsDisabled {
 +		client.SetSessionCache(cache)
 +	}
 +	if err := client.HandshakeContext(ctx); err != nil {
@@ -1984,37 +2077,53 @@ index 0000000..e6de7a2
 +	return client, nil
 +}
 +
-+func newHTTPClient(dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
-+	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *httpClient {
-+	cache := utls.NewLRUClientSessionCache(8)
++func newHTTPClient(dest xnet.Destination, cfg *Config, profile weak.Pointer[internet.MemoryStreamConfig],
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *http.Client {
++	var cache utls.ClientSessionCache
++	if !gotlsConfig.SessionTicketsDisabled {
++		cache = utls.NewLRUClientSessionCache(8)
++	}
 +	transport := &chimerah2.Transport{
 +		DialTLSContext: func(ctx context.Context, network, addr string, cfgTLS *gotls.Config) (net.Conn, error) {
++			// Capturing the profile (even via FinalMask's dialer) would keep
++			// the pool entry alive across subscription reloads.
++			streamSettings := profile.Value()
++			if streamSettings == nil {
++				return nil, net.ErrClosed
++			}
 +			return dialStrictTLS(ctx, dest, cfg, streamSettings, tlsConfig, gotlsConfig, cache)
 +		},
-+		IdleConnTimeout: xnet.ConnIdleTimeout,
++		MaxHeaderListSize: uint32(cfg.MaxHeaderBytes),
++		IdleConnTimeout:   xnet.ConnIdleTimeout,
 +		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
 +		ReadIdleTimeout:    0,
 +		DisableCompression: true,
 +		Route12:            cfg.Route12 != nil,
 +	}
-+	client := &http.Client{
++	return &http.Client{
 +		Transport: transport,
 +		CheckRedirect: func(*http.Request, []*http.Request) error {
 +			return http.ErrUseLastResponse
 +		},
 +	}
-+	return &httpClient{client: client}
 +}
 +
 +func getHTTPClient(dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *http.Client {
-+	key := clientKey{settings: streamSettings, dest: dest.String()}
++	key := clientKey{weak.Make(streamSettings), dest.String()}
 +	if cached, ok := clientPool.Load(key); ok {
-+		return cached.(*httpClient).client
++		return cached.(*http.Client)
 +	}
-+	built := newHTTPClient(dest, cfg, streamSettings, tlsConfig, gotlsConfig)
-+	actual, _ := clientPool.LoadOrStore(key, built)
-+	return actual.(*httpClient).client
++	built := newHTTPClient(dest, cfg, key.profile, tlsConfig, gotlsConfig)
++	actual, loaded := clientPool.LoadOrStore(key, built)
++	if !loaded {
++		runtime.AddCleanup(streamSettings, func(k clientKey) {
++			if old, ok := clientPool.LoadAndDelete(k); ok {
++				old.(*http.Client).CloseIdleConnections()
++			}
++		}, key)
++	}
++	return actual.(*http.Client)
 +}
 +
 +func buildRequest(ctx context.Context, authority string, cfg *Config, body io.Reader) (*http.Request, error) {
@@ -2036,15 +2145,10 @@ index 0000000..e6de7a2
 +// Every breaker request still has its own TCP connection and byte budget.
 +// Only TLS session state can be reused between logical streams. A subscription
 +// reload creates a new MemoryStreamConfig, even for the same public SNI.
-+type breakerCacheKey struct {
-+	profile weak.Pointer[internet.MemoryStreamConfig]
-+	dest    string
-+}
-+
-+var breakerCaches sync.Map // breakerCacheKey -> utls.ClientSessionCache
++var breakerCaches sync.Map // clientKey -> utls.ClientSessionCache
 +
 +func route12BreakerCache(profile *internet.MemoryStreamConfig, dest string) utls.ClientSessionCache {
-+	key := breakerCacheKey{weak.Make(profile), dest}
++	key := clientKey{weak.Make(profile), dest}
 +	if cache, ok := breakerCaches.Load(key); ok {
 +		return cache.(utls.ClientSessionCache)
 +	}
@@ -2052,7 +2156,7 @@ index 0000000..e6de7a2
 +	if !loaded {
 +		// Neither the key nor the cleanup may keep the profile (and its
 +		// credentials) alive after the owning outbound is discarded.
-+		runtime.AddCleanup(profile, func(k breakerCacheKey) { breakerCaches.Delete(k) }, key)
++		runtime.AddCleanup(profile, func(k clientKey) { breakerCaches.Delete(k) }, key)
 +	}
 +	return cache.(utls.ClientSessionCache)
 +}
@@ -2062,7 +2166,7 @@ index 0000000..e6de7a2
 +	var cache utls.ClientSessionCache
 +	if cfg.Route12 != nil && tlsConfig.EnableSessionResumption {
 +		cache = route12BreakerCache(streamSettings, dest.String())
-+	} else {
++	} else if tlsConfig.EnableSessionResumption {
 +		cache = utls.NewLRUClientSessionCache(8)
 +	}
 +	dial := func(dialCtx context.Context) (net.Conn, error) {
@@ -2079,7 +2183,7 @@ index 0000000..e6de7a2
 +		url:       u,
 +		authority: authority,
 +		dial:      dial,
-+		h2:        &chimerah2.Transport{Route12: cfg.Route12 != nil},
++		h2:        &chimerah2.Transport{Route12: cfg.Route12 != nil, MaxHeaderListSize: uint32(cfg.MaxHeaderBytes)},
 +		maxWindow: breakerWindow,
 +	}
 +	errors.LogInfo(ctx, "Chimera 16KB-Breaker is dialing ", authority, cfg.GetBreakerPath())
@@ -2087,6 +2191,9 @@ index 0000000..e6de7a2
 +}
 +
 +func Dial(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
 +	cfg, ok := streamSettings.ProtocolSettings.(*Config)
 +	if !ok || cfg == nil {
 +		return nil, errors.New("chimera: missing protocol settings")
@@ -2106,15 +2213,20 @@ index 0000000..e6de7a2
 +	if cfg.GetNormalizedMode() == breakerMode {
 +		return dialBreaker(ctx, dest, cfg, authority, streamSettings, tlsConfig, gotlsConfig)
 +	}
++	// Keep the weakly keyed profile available through pooled dials and retries.
++	defer runtime.KeepAlive(streamSettings)
 +	client := getHTTPClient(dest, cfg, streamSettings, tlsConfig, gotlsConfig)
 +
 +	upReader, upWriter := newUploadPipe()
 +	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
-+	req, err := buildRequest(reqCtx, authority, cfg, upReader)
-+	if err != nil {
++	abort := func() {
 +		cancel()
 +		upReader.Close()
 +		upWriter.Close()
++	}
++	req, err := buildRequest(reqCtx, authority, cfg, upReader)
++	if err != nil {
++		abort()
 +		return nil, err
 +	}
 +	connCh := make(chan httptrace.GotConnInfo, 1)
@@ -2130,37 +2242,33 @@ index 0000000..e6de7a2
 +		resp *http.Response
 +		err  error
 +	}
-+	respCh := make(chan response, 1)
++	respCh := make(chan response)
 +	go func() {
 +		resp, err := client.Do(req)
-+		respCh <- response{resp: resp, err: err}
++		select {
++		case respCh <- response{resp: resp, err: err}:
++		case <-reqCtx.Done():
++			if resp != nil {
++				resp.Body.Close()
++			}
++		}
 +	}()
 +	var result response
 +	select {
 +	case <-ctx.Done():
-+		cancel()
-+		upReader.Close()
-+		upWriter.Close()
-+		go func() {
-+			if res := <-respCh; res.resp != nil {
-+				res.resp.Body.Close()
-+			}
-+		}()
++		abort()
 +		return nil, ctx.Err()
 +	case result = <-respCh:
 +	}
 +	if result.err != nil {
-+		cancel()
-+		upReader.Close()
-+		upWriter.Close()
++		abort()
 +		return nil, result.err
 +	}
 +	if result.resp.ProtoMajor != 2 || result.resp.StatusCode != http.StatusOK {
-+		io.Copy(io.Discard, io.LimitReader(result.resp.Body, 4096))
++		// HTTP/2 can reset just this stream. Draining even a byte can
++		// block forever if the peer left the response open.
++		abort()
 +		result.resp.Body.Close()
-+		cancel()
-+		upReader.Close()
-+		upWriter.Close()
 +		if result.resp.ProtoMajor != 2 {
 +			return nil, errors.New("chimera: server did not use HTTP/2")
 +		}
@@ -2188,10 +2296,10 @@ index 0000000..e6de7a2
 +}
 diff --git a/transport/internet/chimera/downlink_test.go b/transport/internet/chimera/downlink_test.go
 new file mode 100644
-index 0000000..ed77af0
+index 0000000..4551283
 --- /dev/null
 +++ b/transport/internet/chimera/downlink_test.go
-@@ -0,0 +1,149 @@
+@@ -0,0 +1,254 @@
 +package chimera
 +
 +import (
@@ -2288,6 +2396,28 @@ index 0000000..ed77af0
 +	synctest.Test(t, testPartialBatchOnTimer)
 +}
 +
++func TestHrayDownlinkMixedBlocks(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		w := new(recordingResponseWriter)
++		c := newResponseConn(w, w)
++		var want []byte
++		for i, size := range []int{2*downlinkBatchSize + 1, 4096, 3 * downlinkBatchSize, 31} {
++			p := bytes.Repeat([]byte{byte(i + 1)}, size)
++			want = append(want, p...)
++			if n, err := c.Write(p); n != len(p) || err != nil {
++				t.Fatalf("write %d: %d %v", i, n, err)
++			}
++			clear(p) // Write may not retain a borrowed tail.
++		}
++		if err := c.Close(); err != nil {
++			t.Fatal(err)
++		}
++		if !bytes.Equal(bytes.Join(w.writes, nil), want) || len(w.writes) != 6 || w.flushes != len(w.writes) {
++			t.Fatal("mixed direct and buffered writes lost data or changed boundaries")
++		}
++	})
++}
++
 +func testPartialBatchOnTimer(t *testing.T) {
 +	writer := &recordingResponseWriter{}
 +	conn := newResponseConn(writer, writer)
@@ -2341,12 +2471,95 @@ index 0000000..ed77af0
 +		t.Fatalf("Write after Close error = %v, want ErrClosedPipe", err)
 +	}
 +}
++
++type failingResponseWriter struct {
++	recordingResponseWriter
++	short bool
++}
++
++func (w *failingResponseWriter) Write(p []byte) (int, error) {
++	if w.short {
++		return len(p) - 7, nil
++	}
++	return len(p), nil
++}
++
++func (*failingResponseWriter) FlushError() error { return io.ErrUnexpectedEOF }
++
++func TestHrayDownlinkFailureWakesHandler(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		for _, size := range []int{1, 4096, downlinkBatchSize} {
++			w := new(failingResponseWriter)
++			c := newResponseConn(w, w)
++			n, err := c.Write(make([]byte, size))
++			if size == 4096 {
++				if err != nil {
++					t.Fatal(err)
++				}
++				time.Sleep(downlinkBatchDelay)
++				synctest.Wait()
++			} else if err != io.ErrUnexpectedEOF {
++				t.Errorf("size=%d: FlushError lost: %v", size, err)
++			}
++			select {
++			case <-c.done:
++			default:
++				t.Errorf("size=%d: handler still waiting", size)
++			}
++			if err := c.Close(); err != io.ErrUnexpectedEOF || n != size {
++				t.Errorf("size=%d: write=%d close=%v", size, n, err)
++			}
++		}
++		for _, pending := range []int{0, 4096} {
++			w := &failingResponseWriter{short: true}
++			c := newResponseConn(w, w)
++			if _, err := c.Write(make([]byte, pending)); err != nil {
++				t.Fatal(err)
++			}
++			n, err := c.Write(make([]byte, downlinkBatchSize-pending))
++			if n != downlinkBatchSize-pending-7 || err != io.ErrShortWrite {
++				t.Errorf("pending=%d: short write n=%d err=%v", pending, n, err)
++			}
++			c.Close()
++		}
++	})
++}
++
++type discardResponseWriter struct{ http.ResponseWriter }
++
++func (discardResponseWriter) Write(p []byte) (int, error) { return len(p), nil }
++func (discardResponseWriter) Flush()                      {}
++
++func BenchmarkHrayDownlink(b *testing.B) {
++	for _, tt := range []struct {
++		name string
++		size int
++	}{{"aligned", downlinkBatchSize}, {"half", 8192}} {
++		b.Run(tt.name, func(b *testing.B) {
++			data := make([]byte, tt.size)
++			w := discardResponseWriter{}
++			b.ReportAllocs()
++			b.SetBytes(int64(16 * len(data)))
++			for b.Loop() {
++				c := newResponseConn(w, w)
++				for range 16 {
++					if n, err := c.Write(data); err != nil || n != len(data) {
++						b.Fatalf("wrote %d: %v", n, err)
++					}
++				}
++				if err := c.Close(); err != nil {
++					b.Fatal(err)
++				}
++			}
++		})
++	}
++}
 diff --git a/transport/internet/chimera/headers.go b/transport/internet/chimera/headers.go
 new file mode 100644
-index 0000000..328d80e
+index 0000000..4248e89
 --- /dev/null
 +++ b/transport/internet/chimera/headers.go
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,84 @@
 +package chimera
 +
 +import (
@@ -2370,9 +2583,15 @@ index 0000000..328d80e
 +	customUserAgent := len(header.Values("User-Agent")) > 0
 +	if !customUserAgent {
 +		header.Set("User-Agent", yandexUserAgent)
-+		header.Set("Sec-CH-UA", yandexChUa)
-+		header.Set("Sec-CH-UA-Mobile", yandexChUaMobile)
-+		header.Set("Sec-CH-UA-Platform", yandexChPlatform)
++		if len(header.Values("Sec-CH-UA")) == 0 {
++			header.Set("Sec-CH-UA", yandexChUa)
++		}
++		if len(header.Values("Sec-CH-UA-Mobile")) == 0 {
++			header.Set("Sec-CH-UA-Mobile", yandexChUaMobile)
++		}
++		if len(header.Values("Sec-CH-UA-Platform")) == 0 {
++			header.Set("Sec-CH-UA-Platform", yandexChPlatform)
++		}
 +	}
 +	if header.Get("Accept") == "" {
 +		header.Set("Accept", "*/*")
@@ -2427,10 +2646,10 @@ index 0000000..328d80e
 +}
 diff --git a/transport/internet/chimera/headers_test.go b/transport/internet/chimera/headers_test.go
 new file mode 100644
-index 0000000..271df62
+index 0000000..1aaa8e2
 --- /dev/null
 +++ b/transport/internet/chimera/headers_test.go
-@@ -0,0 +1,54 @@
+@@ -0,0 +1,80 @@
 +package chimera
 +
 +import (
@@ -2485,12 +2704,38 @@ index 0000000..271df62
 +		t.Fatal("validHTTPHost mismatch")
 +	}
 +}
++
++func TestHrayHeaderProfile(t *testing.T) {
++	for _, h := range []map[string]string{
++		{"X Name": "v"}, {"X-Foo": "v\x7f"}, {"X-Foo": " a"}, {"X-Foo": "v\t"},
++		{"Proxy-Connection": "close"}, {"Keep-Alive": "timeout=3"}, {"Te": "gzip"},
++		{"Authorization": "a", "authorization": "b"}, {"Priority": "u=1", "priority": "u=5"},
++	} {
++		if err := (&Config{Headers: h}).Validate(); err == nil {
++			t.Errorf("accepted invalid or ambiguous fields: %v", h)
++		}
++	}
++	cfg := &Config{Headers: map[string]string{
++		"sec-ch-ua": "custom", "Sec-CH-UA-Mobile": "?0", "SEC-CH-UA-Platform": `"configured"`,
++		"TE": "trailers", "priority": "u=5",
++	}}
++	if err := cfg.Validate(); err != nil {
++		t.Fatal(err)
++	}
++	r := httptest.NewRequest(http.MethodPost, "https://entry.test/", nil)
++	applyRequestHeaders(r, cfg)
++	for k, want := range cfg.Headers {
++		if got := r.Header.Get(k); got != want {
++			t.Errorf("%s=%q want %q", k, got, want)
++		}
++	}
++}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..0f97c57
+index 0000000..0a07474
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,419 @@
 +package chimera
 +
 +import (
@@ -2522,6 +2767,7 @@ index 0000000..0f97c57
 +	addConn        internet.ConnHandler
 +	socketSettings *internet.SocketConfig
 +	sessionMu      sync.Mutex
++	closing        bool
 +	breakers       map[string]*breakerSession
 +}
 +
@@ -2647,10 +2893,11 @@ index 0000000..0f97c57
 +	writer.Header().Set("Content-Type", "application/octet-stream")
 +	writer.Header().Set("Cache-Control", "no-store")
 +	writer.WriteHeader(http.StatusOK)
-+	flusher, _ := writer.(http.Flusher)
-+	if flusher != nil {
-+		flusher.Flush()
++	controller := http.NewResponseController(writer)
++	if err := controller.Flush(); err != nil {
++		return
 +	}
++	flusher, _ := writer.(http.Flusher)
 +
 +	remoteAddr, err := net.ResolveTCPAddr("tcp", request.RemoteAddr)
 +	if err != nil {
@@ -2667,10 +2914,11 @@ index 0000000..0f97c57
 +
 +	response := newResponseConn(writer, flusher)
 +	conn := &splitConn{
-+		writer: response,
-+		reader: request.Body,
-+		remote: remote,
-+		local:  local,
++		controller: controller,
++		writer:     response,
++		reader:     request.Body,
++		remote:     remote,
++		local:      local,
 +	}
 +	h.addConn(stat.Connection(conn))
 +
@@ -2701,43 +2949,46 @@ index 0000000..0f97c57
 +	return &responseConn{writer: writer, flusher: flusher, done: make(chan struct{})}
 +}
 +
-+// flushLocked writes one response chunk and flushes it to the HTTP/2 layer.
-+// Called with c.mu held.
-+func (c *responseConn) flushLocked() error {
-+	if len(c.batch) == 0 || c.batchErr != nil {
-+		return c.batchErr
-+	}
-+	n, err := c.writer.Write(c.batch)
-+	if err == nil && n != len(c.batch) {
++// A failed timer flush must also wake ServeHTTP, even if the application
++// never writes again. Keep the error for the next Write and Close.
++func (c *responseConn) sendLocked(chunk []byte) (int, error) {
++	n, err := c.writer.Write(chunk)
++	if err == nil && n != len(chunk) {
 +		err = io.ErrShortWrite
 +	}
-+	if err == nil && c.flusher != nil {
-+		c.flusher.Flush()
++	if err == nil {
++		if f, ok := c.writer.(interface{ FlushError() error }); ok {
++			err = f.FlushError()
++		} else if c.flusher != nil {
++			c.flusher.Flush()
++		}
 +	}
-+	c.batch = c.batch[:0]
 +	if err != nil {
 +		c.batchErr = err
++		c.closed = true
++		close(c.done)
 +	}
-+	return err
++	return n, err
 +}
 +
-+// flushTimerLocked flushes a partially filled batch after a bounded delay so
-+// short final writes and interactive streams do not wait indefinitely.
-+func (c *responseConn) flushTimerLocked() {
-+	c.batchTimer = nil
-+	if !c.closed {
-+		_ = c.flushLocked()
++func (c *responseConn) flushLocked() (int, error) {
++	if c.batchTimer != nil {
++		c.batchTimer.Stop()
++		c.batchTimer = nil
 +	}
++	chunk := c.batch
++	c.batch = c.batch[:0]
++	return c.sendLocked(chunk)
 +}
 +
 +func (c *responseConn) Write(p []byte) (int, error) {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
-+	if c.closed {
-+		return 0, io.ErrClosedPipe
-+	}
 +	if c.batchErr != nil {
 +		return 0, c.batchErr
++	}
++	if c.closed {
++		return 0, io.ErrClosedPipe
 +	}
 +	if len(p) == 0 {
 +		return 0, nil
@@ -2746,36 +2997,33 @@ index 0000000..0f97c57
 +	// them immediately. Once a bulk write starts, keep batching until the
 +	// chunk fills or the short timer expires.
 +	if len(c.batch) == 0 && len(p) < 4096 {
-+		n, err := c.writer.Write(p)
-+		if err == nil && n != len(p) {
-+			err = io.ErrShortWrite
-+		}
-+		if err == nil && c.flusher != nil {
-+			c.flusher.Flush()
-+		}
-+		if err != nil {
-+			c.batchErr = err
-+		}
-+		return n, err
++		return c.sendLocked(p)
 +	}
 +	accepted := 0
 +	for len(p) > 0 {
-+		space := downlinkBatchSize - len(c.batch)
-+		if space > len(p) {
-+			space = len(p)
-+		}
-+		c.batch = append(c.batch, p[:space]...)
-+		p = p[space:]
-+		accepted += space
-+		if len(c.batch) == downlinkBatchSize {
-+			if c.batchTimer != nil {
-+				c.batchTimer.Stop()
-+				c.batchTimer = nil
-+			}
-+			if err := c.flushLocked(); err != nil {
++		pending := len(c.batch)
++		if pending == 0 && len(p) >= downlinkBatchSize {
++			// A synchronous Write can borrow whole blocks from the caller.
++			n, err := c.sendLocked(p[:downlinkBatchSize])
++			accepted += n
++			if err != nil {
 +				return accepted, err
 +			}
++			p = p[n:]
++			continue
 +		}
++		if c.batch == nil {
++			c.batch = make([]byte, 0, downlinkBatchSize)
++		}
++		space := min(downlinkBatchSize-pending, len(p))
++		c.batch = append(c.batch, p[:space]...)
++		p = p[space:]
++		if len(c.batch) == downlinkBatchSize {
++			if n, err := c.flushLocked(); err != nil {
++				return accepted + max(0, n-pending), err
++			}
++		}
++		accepted += space
 +	}
 +	if len(c.batch) != 0 && c.batchTimer == nil {
 +		var timer *time.Timer
@@ -2785,7 +3033,7 @@ index 0000000..0f97c57
 +			// Stop does not join a callback already waiting for c.mu.
 +			// Never flush a subsequent batch or drop its timer.
 +			if c.batchTimer == timer {
-+				c.flushTimerLocked()
++				_, _ = c.flushLocked()
 +			}
 +		})
 +		c.batchTimer = timer
@@ -2796,22 +3044,20 @@ index 0000000..0f97c57
 +func (c *responseConn) Close() error {
 +	c.mu.Lock()
 +	defer c.mu.Unlock()
++	if !c.closed && len(c.batch) > 0 {
++		_, _ = c.flushLocked()
++	}
 +	if !c.closed {
-+		if c.batchTimer != nil {
-+			c.batchTimer.Stop()
-+			c.batchTimer = nil
-+		}
-+		err := c.flushLocked()
 +		c.closed = true
 +		close(c.done)
-+		return err
 +	}
-+	return nil
++	return c.batchErr
 +}
 +
 +type Listener struct {
-+	server *http.Server
-+	ln     net.Listener
++	server  *http.Server
++	ln      net.Listener
++	handler *requestHandler
 +}
 +
 +func Listen(ctx context.Context, address xnet.Address, port xnet.Port,
@@ -2882,7 +3128,7 @@ index 0000000..0f97c57
 +		MaxHeaderBytes:    cfg.GetNormalizedMaxHeaderBytes(),
 +		Protocols:         protocols,
 +	}
-+	listener := &Listener{server: server, ln: ln}
++	listener := &Listener{server: server, ln: ln, handler: handler}
 +	go func() {
 +		if err := server.Serve(ln); err != nil && !stderrors.Is(err, http.ErrServerClosed) {
 +			errors.LogErrorInner(ctx, err, "failed to serve Chimera")
@@ -2896,6 +3142,9 @@ index 0000000..0f97c57
 +}
 +
 +func (l *Listener) Close() error {
++	// Breaker sessions outlive their individual HTTP requests. Stop the
++	// producers and pending downloads even if no client sends op=close.
++	l.handler.stopBreakers()
 +	err := l.server.Close()
 +	if err != nil && !stderrors.Is(err, http.ErrServerClosed) {
 +		return err
@@ -4035,6 +4284,223 @@ index 0000000..4b3b7ce
 +		conn.Close()
 +		if state.NegotiatedProtocol != tc.want {
 +			t.Fatalf("ALPN offered %v = %q, want %q", tc.offered, state.NegotiatedProtocol, tc.want)
++		}
++	}
++}
+diff --git a/transport/internet/chimera/stream_test.go b/transport/internet/chimera/stream_test.go
+new file mode 100644
+index 0000000..a9fa97d
+--- /dev/null
++++ b/transport/internet/chimera/stream_test.go
+@@ -0,0 +1,211 @@
++package chimera
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func testH2Relay(t *testing.T, handler http.HandlerFunc) (xnet.Destination, *internet.MemoryStreamConfig) {
++	t.Helper()
++	cert, key := testCertificate(t)
++	pair, err := tls.X509KeyPair(cert, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	s := httptest.NewUnstartedServer(handler)
++	s.EnableHTTP2 = true
++	s.TLS = &tls.Config{
++		MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12,
++		Certificates: []tls.Certificate{pair},
++	}
++	s.StartTLS()
++	t.Cleanup(s.Close)
++	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(s.Listener.Addr().(*net.TCPAddr).Port))
++	return dest, transportSettings(false, "", cert, key)
++}
++
++func TestHrayStreamRejectDoesNotDrain(t *testing.T) {
++	for _, status := range []int{http.StatusFound, http.StatusServiceUnavailable} {
++		t.Run(http.StatusText(status), func(t *testing.T) {
++			release := make(chan struct{})
++			dest, cfg := testH2Relay(t, func(w http.ResponseWriter, r *http.Request) {
++				w.Header().Set("Location", "/elsewhere")
++				w.WriteHeader(status)
++				_, _ = w.Write([]byte("x"))
++				w.(http.Flusher).Flush()
++				select {
++				case <-release:
++				case <-r.Context().Done():
++				}
++			})
++			defer close(release)
++			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
++			defer cancel()
++			start := time.Now()
++			done := make(chan error, 1)
++			go func() {
++				_, err := Dial(ctx, dest, cfg)
++				done <- err
++			}()
++			select {
++			case err := <-done:
++				if err == nil || !strings.Contains(err.Error(), "unexpected HTTP status") {
++					t.Fatalf("unexpected result: %v", err)
++				}
++				t.Logf("Dial including handshake: %v", time.Since(start))
++			case <-ctx.Done():
++				t.Fatal("Dial waited for the error body")
++			}
++		})
++	}
++}
++
++func TestHrayStreamResponseHeaderLimit(t *testing.T) {
++	for _, limit := range []int32{0, 1024, 4096} {
++		dest, cfg := testH2Relay(t, func(w http.ResponseWriter, r *http.Request) {
++			w.Header().Set("X-Test", strings.Repeat("x", 2048))
++			w.WriteHeader(http.StatusOK)
++			w.(http.Flusher).Flush()
++		})
++		cfg.ProtocolSettings.(*Config).MaxHeaderBytes = limit
++		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++		c, err := Dial(ctx, dest, cfg)
++		cancel()
++		if c != nil {
++			c.Close()
++		}
++		if (err != nil) != (limit == 1024) || errors.Is(err, context.DeadlineExceeded) {
++			t.Errorf("limit=%d, Dial returned %v", limit, err)
++		}
++	}
++}
++
++func TestHrayStreamDeadlinesAreLocal(t *testing.T) {
++	cert, key := testCertificate(t)
++	accepted := make(chan stat.Connection, 2)
++	port := xnet.Port(freeTCPPort(t))
++	l, err := Listen(t.Context(), xnet.LocalHostIP, port, transportSettings(true, "", cert, key),
++		func(c stat.Connection) { accepted <- c })
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	cfg := transportSettings(false, "", cert, key)
++	dial := func() (stat.Connection, stat.Connection) {
++		t.Helper()
++		ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
++		defer cancel() // Dial's context must not own an established stream.
++		c, err := Dial(ctx, xnet.TCPDestination(xnet.LocalHostIP, port), cfg)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { c.Close() })
++		select {
++		case s := <-accepted:
++			t.Cleanup(func() { s.Close() })
++			return c, s
++		case <-ctx.Done():
++			t.Fatal(ctx.Err())
++			return nil, nil
++		}
++	}
++	a, sa := dial()
++	b, sb := dial()
++	if a.LocalAddr().String() != b.LocalAddr().String() {
++		t.Fatal("expected multiplexed streams")
++	}
++	read := func(c stat.Connection, want string) {
++		t.Helper()
++		buf := make([]byte, 1)
++		done := make(chan error, 1)
++		go func() {
++			_, err := io.ReadFull(c, buf)
++			done <- err
++		}()
++		if want == "" {
++			if err := c.SetReadDeadline(time.Now().Add(10 * time.Millisecond)); err != nil {
++				t.Fatal(err)
++			}
++		}
++		select {
++		case err := <-done:
++			if want == "" {
++				if !errors.Is(err, os.ErrDeadlineExceeded) {
++					t.Fatalf("want stream timeout, got %v", err)
++				}
++			} else if err != nil || string(buf) != want {
++				t.Fatalf("want %q, got %q: %v", want, buf, err)
++			}
++		case <-time.After(2 * time.Second):
++			t.Fatal("blocked stream read")
++		}
++	}
++	read(a, "")
++	if err := a.SetReadDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := sa.Write([]byte("a")); err != nil {
++		t.Fatal(err)
++	}
++	read(a, "a")
++	if err := a.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
++		t.Fatal(err)
++	}
++	if n, err := a.Write([]byte("x")); n != 0 || !errors.Is(err, os.ErrDeadlineExceeded) {
++		t.Fatalf("expired upload: n=%d err=%v", n, err)
++	}
++	if err := a.SetWriteDeadline(time.Time{}); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := a.Write([]byte("y")); err != nil {
++		t.Fatal(err)
++	}
++	read(sa, "y")
++	read(sa, "") // inbound handshake timeout via net/http's stream controller
++	sa.Close()
++	if _, err := b.Write([]byte("b")); err != nil {
++		t.Fatal(err)
++	}
++	read(sb, "b")
++	if _, err := sb.Write([]byte("c")); err != nil {
++		t.Fatal(err)
++	}
++	read(b, "c")
++}
++
++func TestHrayStandaloneSessionPolicy(t *testing.T) {
++	dest, cfg := testH2Relay(t, http.NotFound)
++	tc := cfg.SecuritySettings.(*xraytls.Config)
++	for _, enabled := range []bool{false, true} {
++		tc.EnableSessionResumption = enabled
++		cache := utls.NewLRUClientSessionCache(1)
++		for i := range 2 {
++			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
++			c, err := dialStrictTLS(ctx, dest, cfg.ProtocolSettings.(*Config), cfg, tc, tc.GetTLSConfig(), cache)
++			cancel()
++			if err != nil {
++				t.Fatal(err)
++			}
++			state := c.(*xraytls.UConn).ConnectionState()
++			c.Close()
++			if state.Version != tls.VersionTLS12 || state.NegotiatedProtocol != "h2" || state.DidResume != (enabled && i == 1) {
++				t.Errorf("enabled=%t dial=%d TLS=%x ALPN=%q resumed=%t", enabled, i, state.Version, state.NegotiatedProtocol, state.DidResume)
++			}
 +		}
 +	}
 +}
