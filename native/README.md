@@ -31,7 +31,12 @@ On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the ou
 The route12 `resume-only` profile uses the same verified name on the ticket
 listener and the direct TLS 1.2 connection. It requires a paired server
 configuration; see [bootstrap and session policy](../docs/CHIMERA_ROUTE12.md#первый-билет-и-resume-only).
-Only terminal route12 resumption errors opt out of Xray's outer dial retries.
+Terminal route12 resumption errors and exhausted profile open budgets opt out of Xray's outer dial retries.
+
+The standalone client accepts per-profile `openTimeoutMs`, `reuseTimeoutMs`,
+`tcpNotSentLowat` and `breakerPipeline`. All default to disabled. The isolated
+HTTP/2 transport can retire a silent connection while opening a new POST,
+before any application payload is available. See the [limits and trade-offs](../docs/CHIMERA_ROUTE12.md#слабые-сети).
 
 | File | SHA-256 |
 | --- | --- |
@@ -55,6 +60,7 @@ Only terminal route12 resumption errors opt out of Xray's outer dial retries.
 | Hray patched `libXray.aar` with standalone `chimera` server-side 16 KiB downlink batching (Go 1.27.3, NDK 29.0.14206865) | `570f45bae226b627898b982439a9bfebfcdf2a9edca9c5bdb1ee7fdbd25ffe38` |
 | Hray patched `libXray.aar` with active-probe hardening and server-side `redirectUrl` fallback (Go 1.27.3, NDK 29.0.14206865) | `ea3b8cbd07f7f36a7a2276d4798e8b908eaace20c41064babfc963c2138e44a6` |
 | Hray patched `libXray.aar` with route12 single-name verification and TLS 1.2 ticket bootstrap (Go 1.27.3, NDK 29.0.14206865) | `8cbff6b89fca01d2ca67e1067a2a83dd825f57fdbfd9af6fcbffab318e6b3de4` |
+| Hray patched `libXray.aar` with Chimera open budgets, TCP queue control and breaker upload pipelining (Go 1.27.3, NDK 29.0.14206865) | `cc00e5ecb9558225e916e486acaf1fbce639b7103b2f1d656f3d0d3a9e861a40` |
 
 Restore the **unmodified** baseline with `bash native/fetch-libxray.sh`. A byte-for-byte reproducible build is not claimed. See the [upstream recipe](https://github.com/XTLS/libXray/blob/v26.11.9/README.md#build). libXray is MIT; Xray-core is MPL-2.0. See the corresponding licenses in this directory and the [exact Xray-core source](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0).
 

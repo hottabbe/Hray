@@ -298,20 +298,11 @@ internal object XrayConfig {
             val host = chimera.host.ifEmpty { profile.transportHost.ifEmpty { profile.serverName } }
             val path = chimera.path.ifEmpty { profile.transportPath.ifEmpty { "/" } }
             val breaker = chimera.mode == XhttpSettings.CHIMERA_BREAKER_MODE || chimeraAutoBreaker
-            stream.put("chimeraSettings", JSONObject().apply {
+            chimera.route12?.let { require(it.acceptsEndpoint(profile.port, profile.serverName, host)) }
+            stream.put("chimeraSettings", JSONObject(chimera.wireFields()).apply {
                 put("host", host)
                 put("path", path)
-                if (chimera.bearerToken.isNotEmpty()) put("token", chimera.bearerToken)
-                if (chimera.maxHeaderBytes > 0) put("maxHeaderBytes", chimera.maxHeaderBytes)
-                if (breaker) {
-                    put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
-                } else if (chimera.mode.isNotEmpty()) {
-                    put("mode", chimera.mode)
-                }
-                chimera.route12?.let { route ->
-                    require(route.acceptsEndpoint(profile.port, profile.serverName, host))
-                    put("route12", JSONObject(route.toJsonFields()))
-                }
+                if (breaker) put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
             })
         } else if (browserTls12) {
             val xhttp = stream.getJSONObject("xhttpSettings")

@@ -180,14 +180,19 @@ class XrayConfigInstrumentedTest {
         assertEquals("relay.example", chimera.getString("host"))
         assertEquals("/api/stream/", chimera.getString("path"))
         assertEquals("test-credential", chimera.getString("token"))
+        assertFalse(chimera.has("tcpNotSentLowat"))
+        assertFalse(chimera.has("reuseTimeoutMs"))
+        assertFalse(chimera.has("openTimeoutMs"))
+        assertFalse(chimera.has("breakerPipeline"))
         assertFalse(stream.has("xhttpSettings"))
         val breakerEndpoint = endpoint.copy(
-            chimeraSettings = endpoint.chimeraSettings?.copy(mode = "chimera-16kb"),
+            chimeraSettings = endpoint.chimeraSettings?.copy(mode = "chimera-16kb", breakerPipeline = true),
         )
         val breaker = JSONObject(XrayConfig.create(breakerEndpoint)).proxy()
             .getJSONObject("streamSettings").getJSONObject("chimeraSettings")
         assertEquals("chimera-16kb", breaker.getString("mode"))
         assertEquals("test-credential", breaker.getString("token"))
+        assertTrue(breaker.getBoolean("breakerPipeline"))
         val autoBreaker = JSONObject(XrayConfig.create(
             endpoint,
             chimeraAutoBreaker = true,
@@ -251,7 +256,8 @@ class XrayConfigInstrumentedTest {
                "streamSettings":{"network":"chimera","security":"tls",
                   "tlsSettings":{"serverName":"relay.example","fingerprint":"yandex","alpn":["h2"],
                     "enableSessionResumption":false},
-                  "chimeraSettings":{"path":"/api/stream/","token":"relay-token"}}}
+                   "chimeraSettings":{"path":"/api/stream/","token":"relay-token",
+                     "openTimeoutMs":15000,"reuseTimeoutMs":3000,"tcpNotSentLowat":16384}}}
             ]}
         """.trimIndent()
         val profile = SubscriptionParser.parse(body).single()
@@ -268,6 +274,10 @@ class XrayConfigInstrumentedTest {
         assertFalse(relay.getJSONObject("tlsSettings").getBoolean("enableSessionResumption"))
         assertEquals(8_000, relay.getJSONObject("sockopt").getInt("tcpUserTimeout"))
         assertEquals("relay-token", relay.getJSONObject("chimeraSettings").getString("token"))
+        assertEquals(15000, relay.getJSONObject("chimeraSettings").getInt("openTimeoutMs"))
+        assertEquals(3000, relay.getJSONObject("chimeraSettings").getInt("reuseTimeoutMs"))
+        assertEquals(16384, relay.getJSONObject("chimeraSettings").getInt("tcpNotSentLowat"))
+        assertFalse(edge.has("chimeraSettings"))
     }
 
     @Test

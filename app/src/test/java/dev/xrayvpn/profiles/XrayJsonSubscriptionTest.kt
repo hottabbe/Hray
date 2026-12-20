@@ -150,6 +150,35 @@ class XrayJsonSubscriptionTest {
     private val uuid = "123e4567-e89b-12d3-a456-426614174000"
     private val key = Base64.getUrlEncoder().withoutPadding().encodeToString(ByteArray(32) { (it + 1).toByte() })
     private val node = """{"address":"Edge.Example","port":443,"users":[{"id":"$uuid","encryption":"none"}]}"""
+    @Test
+    fun chimeraNetworkOptionsAreTypedPerProfileAndKeepLegacyIds() {
+        fun profiles(values: String) = SubscriptionParser.parse(
+            config(outbound(stream = """$tls,"network":"chimera","chimeraSettings":{$values}""")),
+        )
+        val legacy = profiles("").single()
+        val disabled = profiles(
+            """"openTimeoutMs":0,"reuseTimeoutMs":0,"tcpNotSentLowat":0,"breakerPipeline":false""",
+        ).single()
+        assertEquals(legacy.id, disabled.id)
+        assertFalse(requireNotNull(disabled.chimeraSettings).wireFields().containsKey("openTimeoutMs"))
+        val tuned = profiles(
+            """"openTimeoutMs":15000,"reuseTimeoutMs":3000,"tcpNotSentLowat":16384,"breakerPipeline":true""",
+        ).single()
+        assertNotEquals(legacy.id, tuned.id)
+        val opts = requireNotNull(tuned.chimeraSettings)
+        assertEquals(15000, opts.openTimeoutMs)
+        assertEquals(3000, opts.reuseTimeoutMs)
+        assertEquals(16384, opts.tcpNotSentLowat)
+        assertTrue(opts.breakerPipeline)
+        assertFalse(ChimeraSettings(tcpNotSentLowat = 4096).isEmpty)
+        for (invalid in listOf(
+            """"openTimeoutMs":999""", """"openTimeoutMs":120001""", """"openTimeoutMs":"15000"""",
+            """"reuseTimeoutMs":499""", """"reuseTimeoutMs":60001""", """"reuseTimeoutMs":null""",
+            """"openTimeoutMs":1000,"reuseTimeoutMs":1000""", """"tcpNotSentLowat":4095""",
+            """"tcpNotSentLowat":262145""", """"tcpNotSentLowat":4096.0""", """"breakerPipeline":1""",
+        )) assertTrue(invalid, profiles(invalid).isEmpty())
+    }
+
     private val tls = """"security":"tls","tlsSettings":{"serverName":"Cert.Example","alpn":["h2"]}"""
     private val reality = """"security":"reality","realitySettings":{"serverName":"Cover.Example","password":"$key","shortId":"Ab12","fingerprint":"chrome","spiderX":"/"}"""
 

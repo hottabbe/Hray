@@ -56,6 +56,7 @@ http {
             if ($request_method != POST) { return 302 ${CHIMERA_REDIRECT_URL}; }
             if ($relay_authorized = 0) { return 302 ${CHIMERA_REDIRECT_URL}; }
             client_max_body_size 0;
+            client_body_timeout 5m;
             client_body_buffer_size 1m;
             proxy_http_version 2;
             proxy_set_header Host $http_host;

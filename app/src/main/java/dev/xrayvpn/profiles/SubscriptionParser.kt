@@ -278,15 +278,9 @@ object SubscriptionParser {
         ) return null
         val effectiveChimera = if (transport == VlessTransport.CHIMERA) {
             if (chimeraSettings?.route12?.acceptsEndpoint(port, serverName, transportHost) == false) return null
-            ChimeraSettings(
+            (chimeraSettings ?: ChimeraSettings()).copy(
                 host = transportHost,
                 path = transportPath,
-                bearerToken = chimeraSettings?.bearerToken.orEmpty(),
-                maxHeaderBytes = chimeraSettings?.maxHeaderBytes ?: 0,
-                mode = chimeraSettings?.mode.orEmpty(),
-                allowTls13 = chimeraSettings?.allowTls13 == true,
-                route12 = chimeraSettings?.route12,
-                enableSessionResumption = chimeraSettings?.enableSessionResumption ?: true,
             )
         } else null
         val advanced = mutableListOf<String>()

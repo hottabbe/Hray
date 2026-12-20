@@ -153,6 +153,10 @@ data class ChimeraSettings(
     val allowTls13: Boolean = false,
     val route12: Route12Settings? = null,
     val enableSessionResumption: Boolean = true,
+    val openTimeoutMs: Int = 0,
+    val reuseTimeoutMs: Int = 0,
+    val tcpNotSentLowat: Int = 0,
+    val breakerPipeline: Boolean = false,
 ) {
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
@@ -163,11 +167,18 @@ data class ChimeraSettings(
         require(mode.isEmpty() || mode in MODES)
         require(route12 == null || !allowTls13)
         require(route12?.resumeOnly != true || enableSessionResumption)
+        require(openTimeoutMs == 0 || openTimeoutMs in 1_000..120_000)
+        require(reuseTimeoutMs == 0 || reuseTimeoutMs in 500..60_000)
+        require(openTimeoutMs == 0 || reuseTimeoutMs < openTimeoutMs)
+        require(tcpNotSentLowat == 0 || tcpNotSentLowat in 4096..262144)
     }
+
+    private val hasTuning: Boolean
+        get() = openTimeoutMs != 0 || reuseTimeoutMs != 0 || tcpNotSentLowat != 0 || breakerPipeline
 
     internal val isEmpty: Boolean
         get() = host.isEmpty() && path == "/" && bearerToken.isEmpty() && maxHeaderBytes == 0 &&
-            mode.isEmpty() && !allowTls13 && route12 == null && enableSessionResumption
+            mode.isEmpty() && !allowTls13 && route12 == null && enableSessionResumption && !hasTuning
 
     internal fun wireFields(): Map<String, Any> = buildMap {
         if (host.isNotEmpty()) put("host", host)
@@ -176,6 +187,10 @@ data class ChimeraSettings(
         if (maxHeaderBytes > 0) put("maxHeaderBytes", maxHeaderBytes)
         if (mode.isNotEmpty()) put("mode", mode)
         route12?.let { put("route12", it.toJsonFields()) }
+        if (openTimeoutMs != 0) put("openTimeoutMs", openTimeoutMs)
+        if (reuseTimeoutMs != 0) put("reuseTimeoutMs", reuseTimeoutMs)
+        if (tcpNotSentLowat != 0) put("tcpNotSentLowat", tcpNotSentLowat)
+        if (breakerPipeline) put("breakerPipeline", true)
     }
 
     internal fun signature(): String {
@@ -183,8 +198,10 @@ data class ChimeraSettings(
             host, path, bearerToken, maxHeaderBytes.toString(), mode, allowTls13.toString(),
             route12?.signature().orEmpty(),
         ).joinToString("\u0000")
-        // Keep IDs of existing subscriptions when the TLS default is used.
-        return if (enableSessionResumption) base else "$base\u0000no-resumption"
+        // Keep both old signatures, including profiles that disabled tickets.
+        val original = if (enableSessionResumption) base else "$base\u0000no-resumption"
+        if (!hasTuning) return original
+        return "$original\u0000tuning:$openTimeoutMs:$reuseTimeoutMs:$tcpNotSentLowat:$breakerPipeline"
     }
 
     override fun toString(): String = "ChimeraSettings([redacted])"
@@ -194,7 +211,10 @@ data class ChimeraSettings(
         internal val MODES = setOf("stream-one", "chimera-16kb")
 
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
-            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13", "route12")
+            val allowed = setOf(
+                "host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13", "route12",
+                "openTimeoutMs", "reuseTimeoutMs", "tcpNotSentLowat", "breakerPipeline",
+            )
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
@@ -213,11 +233,18 @@ data class ChimeraSettings(
                 is String -> raw.toIntOrNull() ?: throw UnsupportedXhttp
                 else -> throw UnsupportedXhttp
             }
+            fun limit(key: String): Int {
+                if (key !in obj.fields) return 0
+                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedXhttp
+            }
             val allowTls13 = when (val raw = obj.fields["tls13"]) {
                 null -> false
                 is Boolean -> raw
                 else -> throw UnsupportedXhttp
             }
+            val pipeline = if ("breakerPipeline" in obj.fields) {
+                obj.fields["breakerPipeline"] as? Boolean ?: throw UnsupportedXhttp
+            } else false
             val route12 = obj.fields["route12"]?.let { raw ->
                 (raw as? Object) ?: throw UnsupportedXhttp
             }?.let { Route12Settings.read(it) }
@@ -229,7 +256,9 @@ data class ChimeraSettings(
             try {
                 ChimeraSettings(host = text("host"), path = path,
                     bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes,
-                    mode = text("mode"), allowTls13 = allowTls13, route12 = route12)
+                    mode = text("mode"), allowTls13 = allowTls13, route12 = route12,
+                    openTimeoutMs = limit("openTimeoutMs"), reuseTimeoutMs = limit("reuseTimeoutMs"),
+                    tcpNotSentLowat = limit("tcpNotSentLowat"), breakerPipeline = pipeline)
             } catch (_: IllegalArgumentException) {
                 throw UnsupportedXhttp
             }

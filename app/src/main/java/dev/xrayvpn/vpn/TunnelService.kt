@@ -114,8 +114,8 @@ class TunnelService : VpnService() {
     private var lastNotificationDetails: String? = null // Main-thread only.
     private var underlayCallback: ConnectivityManager.NetworkCallback? = null // Main-thread only.
     private var underlayMonitor: UnderlayNetworkMonitor? = null // Main-thread only.
-    private var underlayNetwork: Network? = null // Main-thread only.
-    private var lastUnderlayRecoveryAt = 0L // Main-thread only.
+    private val recovery = UnderlayRecovery<Network>(MIN_UNDERLAY_RECOVERY_INTERVAL_MS)
+    private val resumeRecovery = Runnable { scheduleUnderlayRecovery() }
     private var started = false // Main-thread only.
     private var tun: ParcelFileDescriptor? = null // Worker-thread only.
     private var coreManager: CoreManager? = null // Worker-thread only.
@@ -294,6 +294,7 @@ class TunnelService : VpnService() {
                         SwitchResult.Blocked -> TunnelSession.update(TunnelStatus.Blocked)
                         SwitchResult.Cancelled -> Unit
                     }
+                    scheduleUnderlayRecovery()
                     if (switching != null) TunnelJournal.finish(switching) { TunnelJournalEvent.SwitchFinished(result, it) }
                     onResult(result)
                 }
@@ -342,35 +343,51 @@ class TunnelService : VpnService() {
 
     // Main thread. A settled Wi-Fi/cellular change is applied to the VPN route and
     // triggers one serialized core restart on the worker that owns the tunnel.
-    private fun onUnderlayChanged(network: Network) {
+    private fun onUnderlayChanged(network: Network?) {
         if (closing.get()) return
-        runCatching { setUnderlyingNetworks(arrayOf(network)) }
-        val previous = underlayNetwork
-        underlayNetwork = network
-        if (previous == null || previous == network) return
-        if (TunnelSession.status.value != TunnelStatus.Active) return
-        val now = SystemClock.elapsedRealtime()
-        if (now - lastUnderlayRecoveryAt < MIN_UNDERLAY_RECOVERY_INTERVAL_MS) return
-        lastUnderlayRecoveryAt = now
-        TraceLogger.event(TraceLayer.VPN_SVC, "underlay_handoff")
-        worker.execute { recoverOnUnderlay(network) }
+        if (network != null) runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        recovery.select(network)
+        scheduleUnderlayRecovery()
     }
 
-    private fun recoverOnUnderlay(network: Network) {
+    private fun scheduleUnderlayRecovery() {
+        main.removeCallbacks(resumeRecovery)
         if (closing.get() || TunnelSession.status.value != TunnelStatus.Active) return
-        val manager = coreManager ?: return
+        val now = SystemClock.elapsedRealtime()
+        val delay = recovery.delayMs(now) ?: return
+        if (delay > 0) {
+            main.postDelayed(resumeRecovery, delay)
+            return
+        }
+        val network = recovery.start(now)
+        worker.execute {
+            val skipped = closing.get() || recovery.current != network || TunnelSession.status.value != TunnelStatus.Active
+            val result = if (skipped) null else recoverOnUnderlay(network)
+            main.post {
+                recovery.finish(network, skipped, result)
+                if (!closing.get() && result == SwitchResult.Blocked && TunnelSession.status.value == TunnelStatus.Active) {
+                    TunnelSession.update(TunnelStatus.Blocked)
+                }
+                scheduleUnderlayRecovery()
+            }
+        }
+    }
+
+    private fun recoverOnUnderlay(network: Network): SwitchResult? {
+        TraceLogger.event(TraceLayer.VPN_SVC, "underlay_handoff")
+        val manager = coreManager ?: return null
         val dns = runCatching { dnsFor(getSystemService(ConnectivityManager::class.java), network) }
-            .getOrNull() ?: return
+            .getOrNull() ?: return null
         // Refresh the process resolver first: the restarted core reuses the same
         // engine and must not dial the proxy through the previous network's DNS.
         try {
             manager.updateBootstrapDns(dns.address)
         } catch (_: Exception) {
-            return
+            return null
         } catch (_: LinkageError) {
-            return
+            return null
         }
-        TraceLogger.measure(TraceLayer.ADAPTER, "underlay_core_restart") {
+        return TraceLogger.measure(TraceLayer.ADAPTER, "underlay_core_restart") {
             manager.restartCurrent(closing::get)
         }
     }
@@ -467,7 +484,8 @@ class TunnelService : VpnService() {
         stopUnderlayObservation()
         underlayMonitor?.stop()
         underlayMonitor = null
-        underlayNetwork = null
+        main.removeCallbacks(resumeRecovery)
+        recovery.select(null)
         if (TunnelSession.status.value == TunnelStatus.Starting) {
             val outcome = if (finalStatus == TunnelStatus.Failed) TunnelStartOutcome.Failed else TunnelStartOutcome.Cancelled
             finishStartupJournal(outcome)
