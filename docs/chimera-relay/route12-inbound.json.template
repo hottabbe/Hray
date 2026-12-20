@@ -1,0 +1,15 @@
+{
+  "listen": "127.0.0.1",
+  "port": ${CHIMERA_BACKEND_PORT},
+  "protocol": "vless",
+  "settings": {"decryption": "none", "clients": [{"id": "${CHIMERA_RELAY_UUID}"}]},
+  "streamSettings": {
+    "network": "chimera",
+    "security": "none",
+    "chimeraSettings": {
+      "host": "${CHIMERA_HOST}",
+      "path": "${CHIMERA_PATH}",
+      "token": "${CHIMERA_HTTP_TOKEN}"
+    }
+  }
+}

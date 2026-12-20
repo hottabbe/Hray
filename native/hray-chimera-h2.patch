@@ -51,7 +51,15 @@
  	closing          bool
  	closed           bool
  	closedOnIdle     bool                     // true if conn was closed for idleness
-@@ -465,6 +464,9 @@
+@@ -227,6 +226,7 @@
+ 	maxConcurrentStreams        uint32
+ 	peerMaxHeaderListSize       uint64
+ 	peerMaxHeaderTableSize      uint32
++	peerNoRFC7540Priorities     bool
+ 	initialStreamRecvWindowSize int32
+ 	readIdleTimeout             time.Duration
+ 	pingTimeout                 time.Duration
+@@ -465,6 +465,9 @@
  
  func (t *Transport) newClientConn(c net.Conn, singleUse bool, internalStateHook func()) (*ClientConn, error) {
  	conf := configFromTransport(t)
@@ -61,7 +69,7 @@
  	cc := &ClientConn{
  		t:                           t,
  		tconn:                       c,
-@@ -506,13 +508,13 @@
+@@ -506,13 +509,13 @@
  	})
  	cc.br = bufio.NewReader(c)
  	cc.fr = NewFramer(cc.bw, cc.br)
@@ -77,7 +85,7 @@
  
  	cc.henc = hpack.NewEncoder(&cc.hbuf)
  	cc.henc.SetMaxDynamicTableSizeLimit(conf.MaxEncoderHeaderTableSize)
-@@ -524,21 +526,17 @@
+@@ -524,21 +527,20 @@
  	}
  
  	initialSettings := []Setting{
@@ -99,10 +107,13 @@
  	cc.fr.WriteWindowUpdate(0, uint32(conf.MaxUploadBufferPerConnection))
  	cc.inflow.init(conf.MaxUploadBufferPerConnection + initialWindowSize)
 +	cc.inflow.minRefresh = 2 << 20
++	if t.Route12 {
++		cc.inflow.minRefresh = cc.inflow.avail / 2
++	}
  	cc.bw.Flush()
  	if cc.werr != nil {
  		cc.Close()
-@@ -1265,12 +1263,31 @@
+@@ -1265,18 +1267,37 @@
  	// sent by writeRequestBody below, along with any Trailers,
  	// again in form HEADERS{1}, CONTINUATION{0,})
  	cc.hbuf.Reset()
@@ -134,7 +145,45 @@
  	hdrs := cc.hbuf.Bytes()
  
  	// Write the request.
-@@ -1531,8 +1548,11 @@
+ 	endStream := !res.HasBody && !res.HasTrailers
+ 	cs.sentHeaders = true
+-	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs)
++	err = cc.writeHeaders(cs.ID, endStream, int(cc.maxFrameSize), hdrs, req.Header.Get("Priority"))
+ 	traceWroteHeaders(cs.trace)
+ 	return err
+ }
+@@ -1436,18 +1457,26 @@
+ }
+ 
+ // requires cc.wmu be held
+-func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte) error {
++func (cc *ClientConn) writeHeaders(streamID uint32, endStream bool, maxFrameSize int, hdrs []byte, priority string) error {
++	// Map only the default fetch priority. Respect custom headers and
++	// SETTINGS_NO_RFC7540_PRIORITIES. Trailers never carry a dependency.
++	var dep PriorityParam
++	if cc.t.Route12 && !cc.peerNoRFC7540Priorities && priority == "u=1, i" {
++		dep = PriorityParam{Exclusive: true, Weight: 219} // effective weight 220
++	}
+ 	first := true // first frame written (HEADERS is first, then CONTINUATION)
+ 	for len(hdrs) > 0 && cc.werr == nil {
+-		chunk := hdrs
+-		if len(chunk) > maxFrameSize {
+-			chunk = chunk[:maxFrameSize]
++		limit := maxFrameSize
++		if first && !dep.IsZero() {
++			limit -= 5 // dependency and weight are part of the HEADERS payload
+ 		}
++		chunk := hdrs[:min(len(hdrs), limit)]
+ 		hdrs = hdrs[len(chunk):]
+ 		endHeaders := len(hdrs) == 0
+ 		if first {
+ 			cc.fr.WriteHeaders(HeadersFrameParam{
+ 				StreamID:      streamID,
++				Priority:      dep,
+ 				BlockFragment: chunk,
+ 				EndStream:     endStream,
+ 				EndHeaders:    endHeaders,
+@@ -1531,8 +1560,11 @@
  	maxFrameSize := int(cc.maxFrameSize)
  	cc.mu.Unlock()
  
@@ -147,7 +196,7 @@
  	var buf []byte
  	index := bufPoolIndex(scratchLen)
  	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
-@@ -1584,7 +1604,7 @@
+@@ -1584,7 +1616,7 @@
  		remain := buf[:n]
  		for len(remain) > 0 && err == nil {
  			var allowed int32
@@ -156,20 +205,71 @@
  			if err != nil {
  				return err
  			}
-@@ -1743,6 +1763,7 @@
+@@ -1640,7 +1672,7 @@
+ 	// Two ways to send END_STREAM: either with trailers, or
+ 	// with an empty DATA frame.
+ 	if len(trls) > 0 {
+-		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls)
++		err = cc.writeHeaders(cs.ID, true, maxFrameSize, trls, "")
+ 	} else {
+ 		err = cc.fr.WriteData(cs.ID, true, nil)
+ 	}
+@@ -1727,10 +1759,13 @@
+ }
+ 
+ func (cc *ClientConn) writeHeader(name, value string) {
+-	if VerboseLogs {
++	// Do not retain credentials in the connection's dynamic table or log
++	// their values. RFC 7541 section 6.2.3 also signals this to intermediaries.
++	sensitive := name == "authorization" || name == "proxy-authorization" || name == "cookie"
++	if VerboseLogs && !sensitive {
+ 		log.Printf("http2: Transport encoding header %q = %q", name, value)
+ 	}
+-	cc.henc.WriteField(hpack.HeaderField{Name: name, Value: value})
++	cc.henc.WriteField(hpack.HeaderField{Name: name, Value: value, Sensitive: sensitive})
+ }
+ 
+ type resAndError struct {
+@@ -1743,6 +1778,10 @@
  func (cc *ClientConn) addStreamLocked(cs *clientStream) {
  	cs.flow.conn = &cc.flow
  	cs.inflow.init(cc.initialStreamRecvWindowSize)
 +	cs.inflow.minRefresh = 2 << 20
++	if cc.t.Route12 {
++		cs.inflow.minRefresh = cs.inflow.avail / 2
++	}
  	cs.ID = cc.nextStreamID
  	cc.nextStreamID += 2
  	cc.streams[cs.ID] = cs
+@@ -2556,6 +2595,8 @@
+ 			seenMaxConcurrentStreams = true
+ 		case SettingMaxHeaderListSize:
+ 			cc.peerMaxHeaderListSize = uint64(s.Val)
++		case SettingNoRFC7540Priorities:
++			cc.peerNoRFC7540Priorities = s.Val == 1
+ 		case SettingInitialWindowSize:
+ 			if !cc.flow.changeInitialWindowSize(int64(s.Val)) {
+ 				return ConnectionError(ErrCodeFlowControl)
+--- a/http2/chimera/transport_common.go
++++ b/http2/chimera/transport_common.go
+@@ -46,6 +46,10 @@
+ //
+ // Deprecated: Use [http.Transport] instead.
+ type Transport struct {
++	// Route12 uses the browser profile's request priorities and returns
++	// credit at half of each receive window (or earlier, see inflow.add).
++	Route12 bool
++
+ 	// DialTLSContext specifies an optional dial function with context for
+ 	// creating TLS connections for requests.
+ 	//
 --- a/http2/chimera/hray_test.go
 +++ b/http2/chimera/hray_test.go
-@@ -0,0 +1,134 @@
+@@ -0,0 +1,262 @@
 +package http2
 +
 +import (
++	"bufio"
 +	"bytes"
 +	"context"
 +	"crypto/sha256"
@@ -178,10 +278,12 @@
 +	"net/http"
 +	"net/http/httptest"
 +	"slices"
++	"sync"
 +	"testing"
 +	"time"
 +
 +	standardh2 "golang.org/x/net/http2"
++	"golang.org/x/net/http2/hpack"
 +)
 +
 +func TestHrayChimeraH2LargeDownload(t *testing.T) {
@@ -300,4 +402,129 @@
 +		t.Fatal(err)
 +	}
 +	return actual, update.Increment
++}
++
++type capturedH2 struct {
++	net.Conn
++	mu   sync.Mutex
++	data bytes.Buffer
++}
++
++func (c *capturedH2) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	c.data.Write(p)
++	c.mu.Unlock()
++	return c.Conn.Write(p)
++}
++
++func TestHrayBatchedCreditAndNeverIndexed(t *testing.T) {
++	for _, batch := range []bool{false, true} {
++		c, peer := net.Pipe()
++		wire := &capturedH2{Conn: c}
++		defer peer.Close()
++		defer c.Close()
++		c.SetDeadline(time.Now().Add(8 * time.Second))
++		body := bytes.Repeat([]byte{5}, 2<<20)
++		go (&standardh2.Server{}).ServeConn(peer, &standardh2.ServeConnOpts{
++			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) }),
++		})
++		cc, err := (&Transport{Route12: batch}).NewClientConn(wire)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for range 3 {
++			r, _ := http.NewRequestWithContext(t.Context(), "GET", "https://entry.test/data", nil)
++			r.Header.Set("Authorization", "Bearer private")
++			res, err := cc.RoundTrip(r)
++			if err != nil {
++				t.Fatal(err)
++			}
++			n, err := io.Copy(io.Discard, res.Body)
++			res.Body.Close()
++			if err != nil || n != int64(len(body)) {
++				t.Fatalf("read=%d err=%v", n, err)
++			}
++		}
++		cc.Close()
++		wire.mu.Lock()
++		fr := NewFramer(nil, bytes.NewReader(bytes.Clone(wire.data.Bytes()[len(clientPreface):])))
++		wire.mu.Unlock()
++		fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
++		var wu, headers int
++		for {
++			frame, err := fr.ReadFrame()
++			if err == io.EOF {
++				break
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			switch f := frame.(type) {
++			case *WindowUpdateFrame:
++				wu++
++			case *MetaHeadersFrame:
++				for _, field := range f.Fields {
++					if field.Name == "authorization" {
++						if !field.Sensitive || field.Value != "Bearer private" {
++							t.Fatal("credential was indexed or lost")
++						}
++						headers++
++					}
++				}
++			}
++		}
++		// 3 x 2 MiB fits in the initial 15 MiB connection window and
++		// each request is below half of its own 6 MiB stream window.
++		if headers != 3 || (batch && wu != 1) || (!batch && wu <= 1) {
++			t.Fatalf("batch=%t WU (including initial)=%d auth fields=%d", batch, wu, headers)
++		}
++	}
++}
++
++func TestHrayRoute12PriorityAndContinuation(t *testing.T) {
++	const maxFrame = 16384
++	block := bytes.Repeat([]byte{0x82}, maxFrame)
++	for _, tt := range []struct {
++		route, optOut bool
++		priority      string
++		want          bool
++	}{
++		{true, false, "u=1, i", true},
++		{true, true, "u=1, i", false},
++		{true, false, "u=4", false},
++		{true, false, "", false},
++		{false, false, "u=1, i", false},
++	} {
++		var wire bytes.Buffer
++		bw := bufio.NewWriter(&wire)
++		cc := ClientConn{t: &Transport{Route12: tt.route}, bw: bw, fr: NewFramer(bw, nil), peerNoRFC7540Priorities: tt.optOut}
++		if err := cc.writeHeaders(1, false, maxFrame, block, tt.priority); err != nil {
++			t.Fatal(err)
++		}
++		fr := NewFramer(nil, &wire)
++		fr.SetMaxReadFrameSize(maxFrame)
++		frame, err := fr.ReadFrame()
++		if err != nil {
++			t.Fatal(err)
++		}
++		h := frame.(*HeadersFrame)
++		if h.HasPriority() != tt.want || h.HeadersEnded() == tt.want {
++			t.Fatalf("unexpected HEADERS flags %x for %+v", h.Flags, tt)
++		}
++		got := bytes.Clone(h.HeaderBlockFragment())
++		if !h.HeadersEnded() {
++			frame, err := fr.ReadFrame()
++			if err != nil {
++				t.Fatal(err)
++			}
++			c := frame.(*ContinuationFrame)
++			if !c.HeadersEnded() {
++				t.Fatal("missing END_HEADERS")
++			}
++			got = append(got, c.HeaderBlockFragment()...)
++		}
++		if wire.Len() != 0 || !bytes.Equal(got, block) {
++			t.Fatal("header block changed")
++		}
++	}
 +}

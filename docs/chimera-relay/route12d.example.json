@@ -1,5 +1,6 @@
 {
   "listen": "0.0.0.0:443",
+  "fallbackSni": "",
   "handshakeTimeout": "2s",
   "dialTimeout": "2s",
   "serverHelloTimeout": "5s",

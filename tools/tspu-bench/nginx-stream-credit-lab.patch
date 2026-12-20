@@ -1,11 +1,21 @@
 --- a/src/http/v2/ngx_http_v2.c
 +++ b/src/http/v2/ngx_http_v2.c
-@@ -4444,6 +4444,14 @@
+@@ -4378,6 +4378,7 @@
+     ngx_int_t                  rc;
+     ngx_connection_t          *fc;
+     ngx_http_v2_stream_t      *stream;
++    ngx_http_v2_loc_conf_t    *h2lcf;
+     ngx_http_v2_connection_t  *h2c;
+ 
+     stream = r->stream;
+@@ -4444,6 +4445,16 @@
          return NGX_AGAIN;
      }
  
-+    /* Coalesce credit replenishment while the peer can still send DATA. */
-+    if (stream->recv_window != 0
++    /* Return credit in batches only on opted-in streaming locations.
++     * Never defer when the peer has exhausted the stream window. */
++    h2lcf = ngx_http_get_module_loc_conf(r, ngx_http_v2_module);
++    if (h2lcf->batch_window_update && stream->recv_window != 0
 +        && window - stream->recv_window
 +           < (size_t) (buf->end - buf->start) / 2)
 +    {
@@ -15,3 +25,46 @@
      if (ngx_http_v2_send_window_update(h2c, stream->node->id,
                                         window - stream->recv_window)
          == NGX_ERROR)
+--- a/src/http/v2/ngx_http_v2_module.c
++++ b/src/http/v2/ngx_http_v2_module.c
+@@ -164,6 +164,13 @@
+       offsetof(ngx_http_v2_loc_conf_t, chunk_size),
+       &ngx_http_v2_chunk_size_post },
+ 
++    { ngx_string("http2_batch_window_update"),
++      NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
++      ngx_conf_set_flag_slot,
++      NGX_HTTP_LOC_CONF_OFFSET,
++      offsetof(ngx_http_v2_loc_conf_t, batch_window_update),
++      NULL },
++
+     { ngx_string("http2_push_preload"),
+       NGX_HTTP_MAIN_CONF|NGX_HTTP_SRV_CONF|NGX_HTTP_LOC_CONF|NGX_CONF_FLAG,
+       ngx_http_v2_obsolete,
+@@ -366,6 +373,7 @@
+     }
+ 
+     h2lcf->chunk_size = NGX_CONF_UNSET_SIZE;
++    h2lcf->batch_window_update = NGX_CONF_UNSET;
+ 
+     return h2lcf;
+ }
+@@ -378,6 +386,7 @@
+     ngx_http_v2_loc_conf_t *conf = child;
+ 
+     ngx_conf_merge_size_value(conf->chunk_size, prev->chunk_size, 8 * 1024);
++    ngx_conf_merge_value(conf->batch_window_update, prev->batch_window_update, 0);
+ 
+     return NGX_CONF_OK;
+ }
+--- a/src/http/v2/ngx_http_v2_module.h
++++ b/src/http/v2/ngx_http_v2_module.h
+@@ -22,7 +22,8 @@
+ 
+ typedef struct {
+     size_t                          chunk_size;
++    ngx_flag_t                      batch_window_update;
+ } ngx_http_v2_loc_conf_t;
+ 
+ 
+ #endif /* _NGX_HTTP_V2_MODULE_H_INCLUDED_ */

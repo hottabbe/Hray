@@ -226,9 +226,8 @@ func parseClientHello(raw []byte) (*clientHello, error) {
 			}
 		}
 	}
-	if hello.SNI == "" {
-		return nil, errBadClientHello
-	}
+	// server_name is optional. A present but malformed extension was
+	// rejected above; absence may use the configured public fallback.
 	return hello, nil
 }
 

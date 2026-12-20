@@ -38,7 +38,10 @@ http {
         ssl_session_cache shared:route12_tls12:10m;
         ssl_session_timeout 10m;
         ssl_session_tickets on;
-        http2_chunk_size 16375;
+        # A 32k upstream read can contain two 16375-byte DATA payloads.
+        # Six DATA headers restore the same 36-byte excess over 32k as
+        # four ordinary 8k Nginx file chunks. Partial reads can differ.
+        http2_chunk_size 6k;
         http2_body_preread_size 1m;
 
         location / {
@@ -54,6 +57,8 @@ http {
             proxy_buffers 4 32k;
             proxy_buffering off;
             proxy_request_buffering off;
+            # Optional, only with tools/tspu-bench/nginx-stream-credit-lab.patch:
+            # http2_batch_window_update on;
             proxy_next_upstream off;
             proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
         }

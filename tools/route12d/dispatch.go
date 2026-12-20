@@ -24,7 +24,7 @@ type Dispatcher struct {
 	cfg   *runtimeConfig
 	now   func() time.Time
 	mu    sync.Mutex
-	seen  map[[32]byte]time.Time
+	seen  map[int64]map[[32]byte]struct{} // MAC bucket -> hashes of accepted ClientHellos
 	slots chan struct{}
 }
 
@@ -32,21 +32,22 @@ func newDispatcher(cfg *runtimeConfig) *Dispatcher {
 	return &Dispatcher{
 		cfg:   cfg,
 		now:   time.Now,
-		seen:  make(map[[32]byte]time.Time),
+		seen:  make(map[int64]map[[32]byte]struct{}),
 		slots: make(chan struct{}, cfg.maxPending),
 	}
 }
 
 func route12MAC(route *route, bucket int64, rawHello []byte, sidOffset, sidLen int) ([]byte, error) {
-	if sidLen != 32 || sidOffset < 0 || sidOffset+32 > len(rawHello) {
+	if sidLen != 32 || sidOffset < 0 || sidOffset > len(rawHello)-32 {
 		return nil, errors.New("route12d: ClientHello has no 32-byte SessionID")
 	}
-	cleared := bytes.Clone(rawHello)
-	clear(cleared[sidOffset : sidOffset+32])
+	var zeroSID [32]byte
 	h := hmac.New(sha256.New, route.key)
 	h.Write([]byte(route12Label))
 	h.Write(binary.BigEndian.AppendUint64(nil, uint64(bucket)))
-	h.Write(cleared)
+	h.Write(rawHello[:sidOffset])
+	h.Write(zeroSID[:])
+	h.Write(rawHello[sidOffset+32:])
 	return h.Sum(nil), nil
 }
 
@@ -54,8 +55,7 @@ func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
 	if len(hello.SessionID) != 32 {
 		return false
 	}
-	now := d.now()
-	current := now.Unix() / route12BucketWindow
+	current := d.now().Unix() / route12BucketWindow
 	var matched int64
 	found := false
 	for b := current - 1; b <= current+1; b++ {
@@ -70,21 +70,29 @@ func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
 		return false
 	}
 	sum := sha256.Sum256(hello.Raw)
-	expires := time.Unix((matched+2)*route12BucketWindow, 0)
-	if limit := now.Add(90 * time.Second); expires.After(limit) {
-		expires = limit
-	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if existing, ok := d.seen[sum]; ok && now.Before(existing) {
+	// A tag is accepted only through bucket matched+1. Retire a whole
+	// bucket at once instead of scanning every live hash on every dial.
+	// Check the time again in case verification straddled a boundary.
+	current = d.now().Unix() / route12BucketWindow
+	if matched < current-1 || matched > current+1 {
 		return false
 	}
-	for hash, until := range d.seen {
-		if !now.Before(until) {
-			delete(d.seen, hash)
+	for bucket := range d.seen {
+		if bucket < current-1 {
+			delete(d.seen, bucket)
 		}
 	}
-	d.seen[sum] = expires
+	replays := d.seen[matched]
+	if replays == nil {
+		replays = make(map[[32]byte]struct{})
+		d.seen[matched] = replays
+	}
+	if _, ok := replays[sum]; ok {
+		return false
+	}
+	replays[sum] = struct{}{}
 	return true
 }
 
@@ -110,19 +118,19 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	rt := d.cfg.routes[normalizeSNI(hello.SNI)]
-	if rt == nil {
+	backend := d.cfg.fallbackTarget
+	if rt != nil {
+		backend = rt.target
+	} else if backend == "" {
 		return
 	}
-	admitted := d.admit(rt, hello)
-	if admitted && rt.resumeOnly && (len(hello.Ticket) == 0 || len(hello.SessionID) != 32) {
-		return
-	}
-	backend := rt.target
 	var gate *responseGate
-	if admitted {
+	if rt != nil && d.admit(rt, hello) {
+		if rt.resumeOnly && len(hello.Ticket) == 0 {
+			return
+		}
 		backend = rt.local
 		gate = &responseGate{
-			conn:       nil, // set after dial
 			hello:      hello,
 			resumeOnly: rt.resumeOnly,
 		}
@@ -132,9 +140,8 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	defer upstream.Close()
-	if admitted {
+	if gate != nil {
 		_ = upstream.SetReadDeadline(time.Now().Add(d.cfg.serverHelloTimeout))
-		gate.conn = upstream
 	}
 	splice(client, upstream, prefix, gate, d.cfg.dialTimeout)
 }
@@ -149,8 +156,9 @@ func splice(client, upstream net.Conn, prefix []byte, gate *responseGate, writeT
 		}
 		_ = upstream.SetWriteDeadline(time.Time{})
 	}
-	done := make(chan struct{}, 2)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		_, err := io.Copy(upstream, client)
 		if err == nil {
 			closeWrite(upstream)
@@ -158,23 +166,21 @@ func splice(client, upstream net.Conn, prefix []byte, gate *responseGate, writeT
 			_ = upstream.Close()
 			_ = client.Close()
 		}
-		done <- struct{}{}
 	}()
-	go func() {
-		var src io.Reader = upstream
-		if gate != nil {
-			src = gate
-		}
-		_, err := io.Copy(client, src)
-		if err == nil {
-			closeWrite(client)
-		} else {
-			_ = client.Close()
-			_ = upstream.Close()
-		}
-		done <- struct{}{}
-	}()
-	<-done
+	var err error
+	if gate != nil {
+		err = gate.forwardHello(client, upstream)
+	}
+	if err == nil {
+		// Preserve the TCP fast path in both directions after the gate.
+		_, err = io.Copy(client, upstream)
+	}
+	if err == nil {
+		closeWrite(client)
+	} else {
+		_ = client.Close()
+		_ = upstream.Close()
+	}
 	<-done
 }
 
@@ -206,53 +212,37 @@ func closeWrite(conn net.Conn) {
 // confirmed to be a TLS 1.2/h2 ServerHello with EMS (and, in resume-only
 // mode, an abbreviated handshake echoing the fresh SessionID).
 type responseGate struct {
-	conn       net.Conn
 	hello      *clientHello
 	resumeOnly bool
-	buf        []byte
-	ready      bool
-	err        error
 }
 
-func (g *responseGate) Read(p []byte) (int, error) {
-	for !g.ready {
-		if g.err != nil {
-			return 0, g.err
-		}
-		tmp := make([]byte, 16<<10)
-		n, err := g.conn.Read(tmp)
+func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
+	var flight []byte
+	tmp := make([]byte, 16<<10)
+	for {
+		n, err := upstream.Read(tmp)
 		if n > 0 {
-			g.buf = append(g.buf, tmp[:n]...)
-			if len(g.buf) > 128<<10 {
-				g.err = errors.New("route12d: local TLS flight exceeds limit")
-				return 0, g.err
+			if len(flight)+n > 128<<10 {
+				return errors.New("route12d: local TLS flight exceeds limit")
 			}
-			ready, checkErr := inspectLocalServerFlight(g.buf, g.hello, g.resumeOnly)
+			flight = append(flight, tmp[:n]...)
+			ready, checkErr := inspectLocalServerFlight(flight, g.hello, g.resumeOnly)
 			if checkErr != nil {
-				g.err = checkErr
-				return 0, checkErr
+				return checkErr
 			}
 			if ready {
-				g.ready = true
-				_ = g.conn.SetReadDeadline(time.Time{})
-				break
+				_ = upstream.SetReadDeadline(time.Time{})
+				// Include any bytes read ahead in the same TCP read.
+				return writeAll(client, flight)
 			}
 		}
 		if err != nil {
-			if err == io.EOF && !g.ready {
-				g.err = io.ErrUnexpectedEOF
-				return 0, g.err
+			if err == io.EOF {
+				return io.ErrUnexpectedEOF
 			}
-			g.err = err
-			return 0, err
+			return err
 		}
 	}
-	if len(g.buf) > 0 {
-		n := copy(p, g.buf)
-		g.buf = g.buf[n:]
-		return n, nil
-	}
-	return g.conn.Read(p)
 }
 
 func inspectLocalServerFlight(wire []byte, hello *clientHello, resumeOnly bool) (bool, error) {

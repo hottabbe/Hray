@@ -114,12 +114,13 @@ def nginx_config(args, lane, identity, folder):
             config, count = re.subn(r"ssl_protocols TLSv1\.2;", "ssl_protocols TLSv1.3;", config)
             if count != 1:
                 raise ValueError("expected exactly one ssl_protocols directive in relay template")
-        if args.relay_body_buffer_kib != 256:
-            for directive in ("http2_body_preread_size", "client_body_buffer_size"):
-                config, count = re.subn(rf"({directive}) \d+k;",
-                                        rf"\g<1> {args.relay_body_buffer_kib}k;", config)
-                if count != 1:
-                    raise ValueError(f"expected exactly one {directive} in the relay template")
+        for directive in ("http2_body_preread_size", "client_body_buffer_size"):
+            replacement = rf"\g<1> {args.relay_body_buffer_kib}k;"
+            if directive == "client_body_buffer_size" and args.nginx_batch_window_update:
+                replacement += "\n            http2_batch_window_update on;"
+            config, count = re.subn(rf"({directive}) \d+[km];", replacement, config)
+            if count != 1:
+                raise ValueError(f"expected exactly one {directive} in the relay template")
         return config.replace("http {", "http {" + content, 1)
     return "events {}\nhttp {\nserver_tokens off;\n" + content + "\n}\n"
 
@@ -247,6 +248,7 @@ def run(args, lane, trial, folder):
         request_streams = {(identifier, int(stream)) for identifier, stream in re.findall(
             r"\*(\d+) http2 HEADERS frame sid:(\d+)", log) if identifier in connections}
         capture["nginx_flow_audit"] = {"body_buffer_kib": args.relay_body_buffer_kib,
+                                       "batch_window_update": args.nginx_batch_window_update,
                                        "large_backend_window": args.backend_receive_window,
                                        "padding": args.relay_padding,
                                        "request_streams": len(request_streams),
@@ -273,7 +275,9 @@ def main():
     parser.add_argument("--check-http", action="store_true", help="run separate fresh HTTPS conformance checks")
     parser.add_argument("--nginx-flow-audit", action="store_true",
                         help="count outer HTTP/2 credit updates from a local --with-debug Nginx")
-    parser.add_argument("--relay-body-buffer-kib", type=int, choices=(256, 512, 1024), default=256)
+    parser.add_argument("--nginx-batch-window-update", action="store_true",
+                        help="enable batched HTTP/2 stream credit on the relay (requires patched Nginx)")
+    parser.add_argument("--relay-body-buffer-kib", type=int, choices=(256, 512, 1024), default=1024)
     parser.add_argument("--backend-receive-window", action="store_true",
                         help="use 15 MiB connection and 6 MiB stream receive windows on the lab Xray inbound")
     parser.add_argument("--relay-padding", choices=("16-64",),

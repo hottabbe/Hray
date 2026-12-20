@@ -14,7 +14,7 @@
       "tlsSettings": {"serverName": "${CHIMERA_HOST}", "fingerprint": "yandex", "alpn": ["h2"]},
       "chimeraSettings": {
         "host": "${CHIMERA_HOST}",
-        "path": "/api/stream/",
+        "path": "${CHIMERA_PATH}",
         "token": "${CHIMERA_HTTP_TOKEN}",
         "route12": {
           "version": 1,

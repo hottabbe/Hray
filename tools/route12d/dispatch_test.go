@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 )
@@ -30,7 +31,9 @@ func testHello(t *testing.T, sni string, sid []byte, includeTLS13 bool, ticket [
 	copy(sniData[5:], serverName)
 	alpnData := []byte{0, 3, 2, 'h', '2'}
 	var extensions []byte
-	extensions = append(extensions, ext(0, sniData)...)
+	if sni != "" {
+		extensions = append(extensions, ext(0, sniData)...)
+	}
 	extensions = append(extensions, ext(16, alpnData)...)
 	extensions = append(extensions, ext(23, nil)...)
 	if ticket != nil {
@@ -187,6 +190,138 @@ func TestInspectLocalServerFlight(t *testing.T) {
 	}
 }
 
+func TestReplayBucketBoundaries(t *testing.T) {
+	rt := &route{key: bytes.Repeat([]byte{7}, 32)}
+	d := newDispatcher(&runtimeConfig{maxPending: 2})
+	now := time.Unix(6000, 0)
+	d.now = func() time.Time { return now }
+	signed := func(bucket int64) *clientHello {
+		raw := testHello(t, "site.test", make([]byte, 32), true, nil)[5:]
+		h, err := parseClientHello(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tag, err := route12MAC(rt, bucket, raw, h.SessionIDOffset, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err = parseClientHello(testHello(t, "site.test", tag, true, nil)[5:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	future := signed(201)
+	var wg sync.WaitGroup
+	accepted := make(chan bool, 16)
+	for range cap(accepted) {
+		wg.Go(func() { accepted <- d.admit(rt, future) })
+	}
+	wg.Wait()
+	close(accepted)
+	n := 0
+	for ok := range accepted {
+		if ok {
+			n++
+		}
+	}
+	if n != 1 || !d.admit(rt, signed(199)) || !d.admit(rt, signed(200)) {
+		t.Fatal("expected one admission per valid signed hello")
+	}
+	now = time.Unix(202*route12BucketWindow+29, 0)
+	if !d.admit(rt, signed(202)) || d.admit(rt, future) || d.admit(rt, signed(200)) || len(d.seen) != 2 {
+		t.Fatal("wrong replay lifetime at the end of the acceptance window")
+	}
+	now = now.Add(time.Second)
+	if !d.admit(rt, signed(203)) || d.admit(rt, future) || d.seen[201] != nil {
+		t.Fatal("expired bucket still active")
+	}
+}
+
+func TestOptionalPublicFallback(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			c, err := target.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(c, c)
+			c.Close()
+		}
+	}()
+	cfg := Config{Listen: "127.0.0.1:443", Routes: []RouteConfig{{
+		SNI: "site.test", Key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		Local: "127.0.0.1:0", Target: target.Addr().String(),
+	}}}
+	cfg.FallbackSNI = "missing.test"
+	if _, err := buildRuntimeConfig(cfg); err == nil {
+		t.Fatal("unconfigured fallback accepted")
+	}
+	for _, fallback := range []string{"", "SITE.test"} {
+		cfg.FallbackSNI = fallback
+		rc, err := buildRuntimeConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := newDispatcher(rc)
+		for _, sni := range []string{"", "other.test", "bad..test"} {
+			// Even a tag computed with the fallback key cannot authorize
+			// a name that has no exact route.
+			wire := testHello(t, sni, make([]byte, 32), true, nil)
+			tag, err := route12MAC(rc.routes["site.test"], time.Now().Unix()/route12BucketWindow, wire[5:], 39, 32)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wire = testHello(t, sni, tag, true, nil)
+			c := runDispatcherClient(t, d, wire)
+			got := make([]byte, len(wire))
+			n, err := io.ReadFull(c, got)
+			c.Close()
+			if fallback == "" || sni == "bad..test" {
+				if n != 0 || err != io.EOF {
+					t.Fatalf("expected close for fallback=%q sni=%q: %d %v", fallback, sni, n, err)
+				}
+			} else if err != nil || !bytes.Equal(got, wire) {
+				t.Fatalf("public fallback failed for %q: %v", sni, err)
+			}
+		}
+	}
+}
+
+func TestLocalGateWithholdsInvalidFlightAndPreservesReadAhead(t *testing.T) {
+	h := &clientHello{SessionID: bytes.Repeat([]byte{1}, 32)}
+	gate := responseGate{hello: h, resumeOnly: true}
+	full := serverHelloRecord(t, h.SessionID, true)
+	for _, valid := range []bool{false, true} {
+		r, w := net.Pipe()
+		r.SetReadDeadline(time.Now().Add(time.Second))
+		last := recordOf(22, []byte{11, 0, 0, 0})
+		if valid {
+			last = append(recordOf(20, []byte{1}), recordOf(22, []byte("tail"))...)
+		}
+		go func() {
+			defer w.Close()
+			_, _ = w.Write(full[:3])
+			_, _ = w.Write(full[3:])
+			_, _ = w.Write(last)
+		}()
+		var got bytes.Buffer
+		err := gate.forwardHello(&got, r)
+		r.Close()
+		if valid && (err != nil || !bytes.Equal(got.Bytes(), append(bytes.Clone(full), last...))) {
+			t.Fatalf("valid flight was changed: %v", err)
+		}
+		if !valid && (err == nil || got.Len() != 0) {
+			t.Fatalf("released %d bytes of a full handshake in resume-only mode", got.Len())
+		}
+	}
+}
+
 func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	key := bytes.Repeat([]byte{4}, 32)
 	targetLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -200,12 +335,14 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	}
 	defer localLn.Close()
 	go func() {
-		conn, err := targetLn.Accept()
-		if err != nil {
-			return
+		for range 2 {
+			conn, err := targetLn.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = io.Copy(conn, conn)
+			conn.Close()
 		}
-		defer conn.Close()
-		_, _ = io.Copy(conn, conn)
 	}()
 	go func() {
 		conn, err := localLn.Accept()
@@ -213,12 +350,10 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 			return
 		}
 		defer conn.Close()
-		buf := make([]byte, 4096)
-		n, _ := conn.Read(buf)
-		if n == 0 {
+		_, helloRaw, err := readClientHello(conn, 16, 84<<10, 65536)
+		if err != nil {
 			return
 		}
-		helloRaw := buf[5:n]
 		hello, _ := parseClientHello(helloRaw)
 		if hello == nil {
 			return
@@ -245,11 +380,11 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	// Ordinary branch: no valid SID-MAC goes to the raw TCP target echo.
 	ordinary := testHello(t, "max.ru", bytes.Repeat([]byte{7}, 32), true, nil)
 	ordinaryConn := runDispatcherClient(t, d, ordinary)
-	defer ordinaryConn.Close()
 	echo := make([]byte, len(ordinary))
 	if _, err := io.ReadFull(ordinaryConn, echo); err != nil || !bytes.Equal(echo, ordinary) {
 		t.Fatalf("ordinary branch echo failed: %v", err)
 	}
+	ordinaryConn.Close()
 	// Authenticated branch: valid SID-MAC goes to the local TLS 1.2 endpoint.
 	base := testHello(t, "max.ru", bytes.Repeat([]byte{0}, 32), true, nil)[5:]
 	hello, _ := parseClientHello(base)
@@ -270,6 +405,11 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	if !bytes.HasPrefix(got, []byte{22, 3, 3}) {
 		t.Fatalf("local branch response = %q", got)
 	}
+	replayed := runDispatcherClient(t, d, authenticated)
+	defer replayed.Close()
+	if _, err := io.ReadFull(replayed, echo); err != nil || !bytes.Equal(echo, authenticated) {
+		t.Fatalf("replayed ClientHello did not reach the public target intact: %v", err)
+	}
 }
 
 func runDispatcherClient(t *testing.T, d *Dispatcher, hello []byte) net.Conn {
@@ -279,17 +419,18 @@ func runDispatcherClient(t *testing.T, d *Dispatcher, hello []byte) net.Conn {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	go func() {
-		conn, err := ln.Accept()
-		if err != nil {
-			return
-		}
-		d.handleConn(context.Background(), conn)
-	}()
 	conn, err := net.Dial("tcp", ln.Addr().String())
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { conn.Close() })
+	// Accept before closing the listener, even if the client's first
+	// write fits entirely in the local TCP send buffer.
+	server, err := ln.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go d.handleConn(context.Background(), server)
 	_ = conn.SetDeadline(time.Now().Add(4 * time.Second))
 	if _, err := conn.Write(hello); err != nil {
 		t.Fatal(err)

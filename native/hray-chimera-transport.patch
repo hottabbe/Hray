@@ -1001,10 +1001,10 @@ index 0000000..d65e3e3
 +}
 diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
 new file mode 100644
-index 0000000..e12b58d
+index 0000000..bbe05b2
 --- /dev/null
 +++ b/transport/internet/chimera/chimera_test.go
-@@ -0,0 +1,203 @@
+@@ -0,0 +1,204 @@
 +package chimera
 +
 +import (
@@ -1078,7 +1078,8 @@ index 0000000..e12b58d
 +	if server {
 +		tlsConfig.MinVersion = "1.2"
 +		tlsConfig.MaxVersion = "1.2"
-+		tlsConfig.Certificate = []*xraytls.Certificate{{Certificate: certPEM, Key: keyPEM}}
++		// In-memory fixture: do not start Xray's certificate reload goroutine.
++		tlsConfig.Certificate = []*xraytls.Certificate{{Certificate: certPEM, Key: keyPEM, OneTimeLoading: true}}
 +	} else {
 +		tlsConfig.Fingerprint = "yandex"
 +		tlsConfig.MinVersion = "1.2"
@@ -1837,10 +1838,10 @@ index 0000000..25ccf2c
 +func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..7b010fe
+index 0000000..e6de7a2
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,312 @@
+@@ -0,0 +1,344 @@
 +package chimera
 +
 +import (
@@ -1851,8 +1852,10 @@ index 0000000..7b010fe
 +	"net/http"
 +	"net/http/httptrace"
 +	"net/url"
++	"runtime"
 +	"strings"
 +	"sync"
++	"weak"
 +
 +	utls "github.com/refraction-networking/utls"
 +	"github.com/xtls/xray-core/common"
@@ -1992,6 +1995,7 @@ index 0000000..7b010fe
 +		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
 +		ReadIdleTimeout:    0,
 +		DisableCompression: true,
++		Route12:            cfg.Route12 != nil,
 +	}
 +	client := &http.Client{
 +		Transport: transport,
@@ -2029,9 +2033,38 @@ index 0000000..7b010fe
 +	return req, nil
 +}
 +
++// Every breaker request still has its own TCP connection and byte budget.
++// Only TLS session state can be reused between logical streams. A subscription
++// reload creates a new MemoryStreamConfig, even for the same public SNI.
++type breakerCacheKey struct {
++	profile weak.Pointer[internet.MemoryStreamConfig]
++	dest    string
++}
++
++var breakerCaches sync.Map // breakerCacheKey -> utls.ClientSessionCache
++
++func route12BreakerCache(profile *internet.MemoryStreamConfig, dest string) utls.ClientSessionCache {
++	key := breakerCacheKey{weak.Make(profile), dest}
++	if cache, ok := breakerCaches.Load(key); ok {
++		return cache.(utls.ClientSessionCache)
++	}
++	cache, loaded := breakerCaches.LoadOrStore(key, utls.NewLRUClientSessionCache(1))
++	if !loaded {
++		// Neither the key nor the cleanup may keep the profile (and its
++		// credentials) alive after the owning outbound is discarded.
++		runtime.AddCleanup(profile, func(k breakerCacheKey) { breakerCaches.Delete(k) }, key)
++	}
++	return cache.(utls.ClientSessionCache)
++}
++
 +func dialBreaker(ctx context.Context, dest xnet.Destination, cfg *Config, authority string,
 +	streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config, gotlsConfig *gotls.Config) (stat.Connection, error) {
-+	cache := utls.NewLRUClientSessionCache(8)
++	var cache utls.ClientSessionCache
++	if cfg.Route12 != nil && tlsConfig.EnableSessionResumption {
++		cache = route12BreakerCache(streamSettings, dest.String())
++	} else {
++		cache = utls.NewLRUClientSessionCache(8)
++	}
 +	dial := func(dialCtx context.Context) (net.Conn, error) {
 +		return dialStrictTLS(dialCtx, dest, cfg, streamSettings, tlsConfig, gotlsConfig, cache)
 +	}
@@ -2046,7 +2079,7 @@ index 0000000..7b010fe
 +		url:       u,
 +		authority: authority,
 +		dial:      dial,
-+		h2:        &chimerah2.Transport{},
++		h2:        &chimerah2.Transport{Route12: cfg.Route12 != nil},
 +		maxWindow: breakerWindow,
 +	}
 +	errors.LogInfo(ctx, "Chimera 16KB-Breaker is dialing ", authority, cfg.GetBreakerPath())
@@ -2155,10 +2188,10 @@ index 0000000..7b010fe
 +}
 diff --git a/transport/internet/chimera/downlink_test.go b/transport/internet/chimera/downlink_test.go
 new file mode 100644
-index 0000000..9129064
+index 0000000..ed77af0
 --- /dev/null
 +++ b/transport/internet/chimera/downlink_test.go
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,149 @@
 +package chimera
 +
 +import (
@@ -2166,6 +2199,7 @@ index 0000000..9129064
 +	"io"
 +	"net/http"
 +	"testing"
++	"testing/synctest"
 +	"time"
 +)
 +
@@ -2251,6 +2285,10 @@ index 0000000..9129064
 +}
 +
 +func TestHrayChimeraDownlinkFlushesPartialBatchOnTimer(t *testing.T) {
++	synctest.Test(t, testPartialBatchOnTimer)
++}
++
++func testPartialBatchOnTimer(t *testing.T) {
 +	writer := &recordingResponseWriter{}
 +	conn := newResponseConn(writer, writer)
 +	defer conn.Close()
@@ -2258,16 +2296,39 @@ index 0000000..9129064
 +	if _, err := conn.Write(chunk); err != nil {
 +		t.Fatal(err)
 +	}
-+	if len(writer.writes) != 0 {
-+		t.Fatalf("bulk write flushed eagerly: %d", len(writer.writes))
++	conn.mu.Lock()
++	eager := len(writer.writes)
++	conn.mu.Unlock()
++	if eager != 0 {
++		t.Fatalf("bulk write flushed eagerly: %d", eager)
 +	}
-+	deadline := time.Now().Add(time.Second)
-+	for len(writer.writes) == 0 && time.Now().Before(deadline) {
-+		time.Sleep(5 * time.Millisecond)
-+	}
++	time.Sleep(downlinkBatchDelay)
++	synctest.Wait()
 +	if len(writer.writes) != 1 || !bytes.Equal(writer.writes[0], chunk) {
 +		t.Fatalf("partial batch was not flushed by timer: %#v", writer.writes)
 +	}
++}
++
++func TestHrayUploadCoalescesTailAfterFullFirstFrame(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		r, w := newUploadPipe()
++		defer r.Close()
++		large := bytes.Repeat([]byte{1}, downlinkBatchSize+9)
++		next := bytes.Repeat([]byte{2}, 4096)
++		go func() {
++			defer w.Close()
++			_, _ = w.Write(large)
++			_, _ = w.Write(next)
++		}()
++		p := make([]byte, downlinkBatchSize)
++		if n, err := r.Read(p); n != len(p) || err != nil || !bytes.Equal(p, large[:n]) {
++			t.Fatalf("first frame: n=%d err=%v", n, err)
++		}
++		want := bytes.Join([][]byte{large[len(p):], next}, nil)
++		if n, err := r.Read(p); n != len(want) || err != nil || !bytes.Equal(p[:n], want) {
++			t.Fatalf("tail + next: n=%d err=%v", n, err)
++		}
++	})
 +}
 +
 +func TestHrayChimeraDownlinkRejectsWritesAfterClose(t *testing.T) {
@@ -2426,10 +2487,10 @@ index 0000000..271df62
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..c70e6ed
+index 0000000..0f97c57
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,415 @@
 +package chimera
 +
 +import (
@@ -2717,11 +2778,17 @@ index 0000000..c70e6ed
 +		}
 +	}
 +	if len(c.batch) != 0 && c.batchTimer == nil {
-+		c.batchTimer = time.AfterFunc(downlinkBatchDelay, func() {
++		var timer *time.Timer
++		timer = time.AfterFunc(downlinkBatchDelay, func() {
 +			c.mu.Lock()
 +			defer c.mu.Unlock()
-+			c.flushTimerLocked()
++			// Stop does not join a callback already waiting for c.mu.
++			// Never flush a subsequent batch or drop its timer.
++			if c.batchTimer == timer {
++				c.flushTimerLocked()
++			}
 +		})
++		c.batchTimer = timer
 +	}
 +	return accepted, nil
 +}
@@ -2841,10 +2908,10 @@ index 0000000..c70e6ed
 +}
 diff --git a/transport/internet/chimera/route12.go b/transport/internet/chimera/route12.go
 new file mode 100644
-index 0000000..0f98599
+index 0000000..d36ceff
 --- /dev/null
 +++ b/transport/internet/chimera/route12.go
-@@ -0,0 +1,351 @@
+@@ -0,0 +1,356 @@
 +package chimera
 +
 +import (
@@ -3125,11 +3192,16 @@ index 0000000..0f98599
 +		SessionTicketsDisabled:     gotlsConfig.SessionTicketsDisabled,
 +		VerifyPeerCertificate:      gotlsConfig.VerifyPeerCertificate,
 +		ClientSessionCache:         cache,
-+	}
-+	if cache != nil {
-+		config.SessionTicketsDisabled = false
++		// The H2 writer already bounds DATA + its header to one 16 KiB
++		// plaintext. Avoid splitting initial bulk writes a second time in
++		// uTLS. Small writes are still sent immediately.
++		DynamicRecordSizingDisabled: true,
 +	}
 +	config.VerifyConnection = func(state utls.ConnectionState) error {
++		// Check before uTLS can save a session on the wrong protocol.
++		if state.Version != utls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
++			return errors.New("chimera: route12 requires TLS 1.2 and h2")
++		}
 +		return verifyRoute12Pins(state, plan.pins)
 +	}
 +	var client *utls.UConn
@@ -3198,10 +3270,10 @@ index 0000000..0f98599
 +}
 diff --git a/transport/internet/chimera/route12_test.go b/transport/internet/chimera/route12_test.go
 new file mode 100644
-index 0000000..ee39991
+index 0000000..764abfc
 --- /dev/null
 +++ b/transport/internet/chimera/route12_test.go
-@@ -0,0 +1,242 @@
+@@ -0,0 +1,368 @@
 +package chimera
 +
 +import (
@@ -3221,10 +3293,12 @@ index 0000000..ee39991
 +	"math/big"
 +	"net"
 +	"slices"
++	"strings"
 +	"testing"
 +	"time"
 +
 +	utls "github.com/refraction-networking/utls"
++	"github.com/xtls/xray-core/transport/internet"
 +)
 +
 +func route12TestCertificate(t *testing.T) (gotls.Certificate, *x509.CertPool, string) {
@@ -3434,6 +3508,130 @@ index 0000000..ee39991
 +type route12ReplayConn struct {
 +	net.Conn
 +	prefix []byte
++}
++
++// Capture the real client flight, including record boundaries, rather than
++// inspecting only the preset before HandshakeContext rebuilds it.
++type route12WireConn struct {
++	net.Conn
++	wire bytes.Buffer
++}
++
++func (c *route12WireConn) Write(p []byte) (int, error) {
++	n, err := c.Conn.Write(p)
++	c.wire.Write(p[:n])
++	return n, err
++}
++
++func TestHrayRoute12BreakerSessionScopeAndRecords(t *testing.T) {
++	cert, roots, pin := route12TestCertificate(t)
++	serverTLS := &gotls.Config{
++		MinVersion: gotls.VersionTLS12, MaxVersion: gotls.VersionTLS12,
++		Certificates: []gotls.Certificate{cert}, NextProtos: []string{"h2"},
++	}
++	clientTLS := &gotls.Config{ServerName: "entry.test", RootCAs: roots}
++	payload := bytes.Repeat([]byte{9}, 16<<10)
++	for _, offer := range []string{route12OfferBrowser, route12OfferNoTLS13} {
++		t.Run(offer, func(t *testing.T) {
++			cfg := &Route12{Version: 1, Sni: "site.test", Offer: offer, SpkiSha256: []string{pin},
++				Key: hex.EncodeToString(bytes.Repeat([]byte{6}, 32))}
++			profile := &internet.MemoryStreamConfig{}
++			var lastSID []byte
++			dial := func(profile *internet.MemoryStreamConfig, dest string, resume, reject bool) {
++				t.Helper()
++				c, s := net.Pipe()
++				defer c.Close()
++				defer s.Close()
++				_ = s.SetDeadline(time.Now().Add(4 * time.Second))
++				done := make(chan error, 1)
++				go func() {
++					defer s.Close()
++					server := gotls.Server(s, serverTLS)
++					b := make([]byte, len(payload))
++					_, err := io.ReadFull(server, b)
++					if err == nil && !bytes.Equal(b, payload) {
++						err = io.ErrUnexpectedEOF
++					}
++					done <- err
++				}()
++				wire := &route12WireConn{Conn: c}
++				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++				defer cancel()
++				conn, err := dialRoute12(ctx, wire, clientTLS, cfg, route12BreakerCache(profile, dest))
++				if reject {
++					if err == nil || !strings.Contains(err.Error(), "SPKI pin mismatch") || <-done == nil {
++						t.Fatalf("want SPKI rejection on resumption, got %v", err)
++					}
++					return
++				}
++				if err != nil {
++					t.Fatal(err)
++				}
++				state := conn.(*utls.UConn).ConnectionState()
++				if state.DidResume != resume || state.Version != gotls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
++					t.Fatalf("resume=%t version=%x alpn=%q", state.DidResume, state.Version, state.NegotiatedProtocol)
++				}
++				first := wire.wire.Bytes()
++				if len(first) < 5 || 5+int(binary.BigEndian.Uint16(first[3:])) > len(first) {
++					t.Fatal("incomplete client flight")
++				}
++				ch := utls.UnmarshalClientHello(first[5 : 5+int(binary.BigEndian.Uint16(first[3:]))])
++				if ch == nil || len(ch.SessionId) != 32 || bytes.Equal(lastSID, ch.SessionId) || (len(ch.SessionTicket) > 0) != resume {
++					t.Fatal("expected fresh SID and a ticket only for resumption")
++				}
++				lastSID = bytes.Clone(ch.SessionId)
++				wire.wire.Reset()
++				if _, err := conn.Write(payload); err != nil {
++					t.Fatal(err)
++				}
++				if err := <-done; err != nil {
++					t.Fatal(err)
++				}
++				data := wire.wire.Bytes()
++				if len(data) < 5 || data[0] != 23 || int(binary.BigEndian.Uint16(data[3:]))+5 != len(data) {
++					t.Fatal("uTLS split a single full-size DATA write")
++				}
++			}
++			dial(profile, "a", false, false)
++			dial(profile, "a", true, false)
++			dial(profile, "b", false, false)
++			dial(&internet.MemoryStreamConfig{}, "a", false, false)
++			clientTLS.SessionTicketsDisabled = true
++			dial(profile, "a", false, false)
++			clientTLS.SessionTicketsDisabled = false
++			cfg.SpkiSha256 = []string{hex.EncodeToString(make([]byte, 32))}
++			dial(profile, "a", true, true)
++		})
++	}
++}
++
++func TestHrayRoute12RejectsOtherProtocols(t *testing.T) {
++	cert, roots, _ := route12TestCertificate(t)
++	for _, tt := range []struct {
++		version uint16
++		alpn    string
++	}{{gotls.VersionTLS13, "h2"}, {gotls.VersionTLS12, "http/1.1"}} {
++		c, s := net.Pipe()
++		_ = s.SetDeadline(time.Now().Add(3 * time.Second))
++		server := gotls.Server(s, &gotls.Config{
++			MinVersion: tt.version, MaxVersion: tt.version, NextProtos: []string{tt.alpn},
++			Certificates: []gotls.Certificate{cert},
++		})
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			defer s.Close()
++			_ = server.Handshake()
++		}()
++		cache := utls.NewLRUClientSessionCache(1)
++		_, err := dialRoute12(t.Context(), c, &gotls.Config{ServerName: "entry.test", RootCAs: roots},
++			&Route12{Version: 1, Sni: "site.test", Key: hex.EncodeToString(make([]byte, 32))}, cache)
++		c.Close()
++		<-done
++		if _, cached := cache.Get("site.test"); cached || err == nil || !strings.Contains(err.Error(), "requires TLS 1.2 and h2") {
++			t.Fatalf("TLS %x %s: err=%v cached=%t", tt.version, tt.alpn, err, cached)
++		}
++	}
 +}
 +
 +func (c *route12ReplayConn) Read(p []byte) (int, error) {
@@ -3842,10 +4040,10 @@ index 0000000..4b3b7ce
 +}
 diff --git a/transport/internet/chimera/tls13_test.go b/transport/internet/chimera/tls13_test.go
 new file mode 100644
-index 0000000..4d035bb
+index 0000000..8beb205
 --- /dev/null
 +++ b/transport/internet/chimera/tls13_test.go
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,87 @@
 +package chimera
 +
 +import (
@@ -3864,8 +4062,9 @@ index 0000000..4d035bb
 +	port := freeTCPPort(t)
 +	certPEM, keyPEM := testCertificate(t)
 +	certificateConfig := &xraytls.Certificate{
-+		Certificate: certPEM,
-+		Key:         keyPEM,
++		Certificate:    certPEM,
++		Key:            keyPEM,
++		OneTimeLoading: true,
 +	}
 +	accepted := make(chan stat.Connection, 1)
 +	serverSettings := &internet.MemoryStreamConfig{
@@ -3934,10 +4133,10 @@ index 0000000..4d035bb
 +}
 diff --git a/transport/internet/chimera/upload_pipe.go b/transport/internet/chimera/upload_pipe.go
 new file mode 100644
-index 0000000..d35efe7
+index 0000000..43216eb
 --- /dev/null
 +++ b/transport/internet/chimera/upload_pipe.go
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,52 @@
 +package chimera
 +
 +import (
@@ -3970,12 +4169,13 @@ index 0000000..d35efe7
 +		return r.Conn.Read(p)
 +	}
 +	n, err := r.Conn.Read(p)
++	// A full read may leave a short tail of the same write in net.Pipe.
++	r.bulk = r.bulk || n >= 4096
 +	if err != nil || n == len(p) {
 +		return n, err
 +	}
 +	// Pass startup and interactive writes through until the first large write.
 +	// Keep batching thereafter: a read may start with the tail of a prior write.
-+	r.bulk = r.bulk || n >= 4096
 +	if !r.bulk {
 +		return n, nil
 +	}

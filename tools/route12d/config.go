@@ -19,6 +19,7 @@ const (
 
 type Config struct {
 	Listen              string        `json:"listen"`
+	FallbackSNI         string        `json:"fallbackSni"`
 	HandshakeTimeout    string        `json:"handshakeTimeout"`
 	DialTimeout         string        `json:"dialTimeout"`
 	ServerHelloTimeout  string        `json:"serverHelloTimeout"`
@@ -39,6 +40,7 @@ type RouteConfig struct {
 
 type runtimeConfig struct {
 	listen              string
+	fallbackTarget      string
 	handshakeTimeout    time.Duration
 	dialTimeout         time.Duration
 	serverHelloTimeout  time.Duration
@@ -203,6 +205,15 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 			local:      entry.Local,
 			resumeOnly: resumeOnly,
 		}
+	}
+	if c.FallbackSNI != "" {
+		fallback := rc.routes[normalizeSNI(c.FallbackSNI)]
+		if fallback == nil {
+			return nil, errors.New("fallbackSni must name a configured route")
+		}
+		// Only the public target is eligible. A missing or unknown name
+		// must never select a route key or a private listener.
+		rc.fallbackTarget = fallback.target
 	}
 	return rc, nil
 }
