@@ -22,7 +22,7 @@
 
 </div>
 
-> **Chimera** — встроенный экспериментальный транспорт Hray для ретранслятора TLS 1.2/HTTP/2 (A1 и A2): отдельный `network: "chimera"` и совместимый строгий режим XHTTP. Версии TLS, HTTP/2 и обход 16 КБ задаются профилем подписки, а не глобальными переключателями; в приложении остаётся диагностика **«Проверка 16 КБ»**. В [эталонной конфигурации](docs/CHIMERA_SERVER_SETUP.md#эталонная-маскировка-под-сайты-из-белого-списка-maxru-vkru-vkvideoru) неавторизованный трафик проксируется на реальные сайты из белого списка (`max.ru`), а REALITY edge использует `max.ru`/`vk.ru`/`vkvideo.ru` по их IPv4. Проверено локально с Nginx и на эмуляторе Android; физический ARM64 и сети операторов пока не проверены. [Документация Chimera](docs/CHIMERA.md) · [Установка сервера](docs/CHIMERA_SERVER_SETUP.md) · [Сравнение с HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Активное зондирование](docs/CHIMERA_ACTIVE_PROBE.md).
+> **Chimera** — встроенный транспорт Hray для ретранслятора TLS 1.2/HTTP/2 (A1 и A2): отдельный `network: "chimera"`, совместимый строгий режим XHTTP и L4-развилка `route12` с проверкой SID-MAC до `ServerHello`. Версии TLS, HTTP/2, `16KB-Breaker`, `resume-only`/bootstrap и параметры для слабых сетей (`openTimeoutMs`, `reuseTimeoutMs`, `tcpNotSentLowat`, `breakerPipeline`) задаются профилем подписки, а не глобальными переключателями; в приложении остаётся диагностика **«Проверка 16 КБ»**. В [эталонной конфигурации](docs/CHIMERA_SERVER_SETUP.md#эталонная-маскировка-под-сайты-из-белого-списка-maxru-vkru-vkvideoru) неавторизованный трафик проксируется на реальные сайты из белого списка (`max.ru`), а REALITY edge использует `max.ru`/`vk.ru`/`vkvideo.ru` по их IPv4. Проверено локально с Nginx и на эмуляторе Android; физический ARM64 и сети операторов пока не проверены. [Документация Chimera](docs/CHIMERA.md) · [Route12 и resume-only](docs/CHIMERA_ROUTE12.md) · [Установка сервера](docs/CHIMERA_SERVER_SETUP.md) · [Сравнение с HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Активное зондирование](docs/CHIMERA_ACTIVE_PROBE.md).
 
 > [!IMPORTANT]
 > Нужен Android 8.0+ и ARM64. Hray использует системный `VpnService`, поэтому при первом подключении Android покажет запрос на создание VPN-профиля. APK из **Releases** подписан релизным ключом Hray: тестовые сборки с отладочной подписью устанавливаются только после удаления.
@@ -32,6 +32,7 @@ Hray импортирует подписку или отдельный узел 
 ## Возможности
 
 - **Все возможности Xray.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, фрагментация TLS и DNS настраиваются типизированными контролами — без редактора сырого JSON.
+- **Chimera и route12.** TLS 1.2/HTTP/2-ретранслятор с профильной настройкой, `16KB-Breaker`, SID-MAC-развилкой до `ServerHello` (`tools/route12d`), `resume-only`/bootstrap и параметрами ускорения для слабых мобильных сетей.
 - **Подписки и узлы.** Автообновление, срок и остаток трафика, HWID, поиск, избранное, QR-код, сортировка по задержке внутри разделов.
 - **Правила маршрутизации.** IP и домены, режимы «прокси / напрямую / блок», готовые списки РФ-доменов, рекламы, ВК, Яндекса, Госуслуг и банков.
 - **Приложения.** Режимы «только эти / кроме этих», поиск, отдельный сервер и параметры TCP для каждого приложения. При необходимости список показывает все установленные пакеты, включая системные.
@@ -80,10 +81,11 @@ Hray импортирует подписку или отдельный узел 
 [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
 [XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
-`v1.260327.1-0.20261109052709-676eaf66f8f0` и патчем
-[`native/hray-core.patch`](native/hray-core.patch).
+`v1.260327.1-0.20261109052709-676eaf66f8f0` и патчами Hray
+([`native/`](native/README.md), включая [`hray-core.patch`](native/hray-core.patch),
+строгий TLS 1.2, Chimera/HTTP/2 и `route12`).
 
-Патч добавляет пул прогретых транспортов для Telegram, агрегированные метрики
+Патч ядра добавляет пул прогретых транспортов для Telegram, агрегированные метрики
 потоков, ленивый TCP-dial, раннее отсечение Vision UDP/443, опциональный
 ICMP port-unreachable и настраиваемый бюджет dial. Подробности сборки и
 контрольные суммы AAR — в [`native/README.md`](native/README.md).

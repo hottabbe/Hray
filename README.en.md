@@ -23,7 +23,7 @@ One subscription, typed Xray controls, no extra noise.
 
 </div>
 
-> **Chimera** is a built-in experimental Hray transport for TLS 1.2/HTTP/2 relays (A1 and A2): a standalone `network: "chimera"` plus a compatible strict XHTTP mode. TLS versions, HTTP/2 and 16 KB fallback are driven by the subscription profile instead of global toggles; Hray still includes a **16 KB diagnostic**. The [reference setup](docs/CHIMERA_SERVER_SETUP.md#эталонная-маскировка-под-сайты-из-белого-списка-maxru-vkru-vkvideoru) reverse-proxies unauthenticated traffic to a real whitelist site (`max.ru`) and points REALITY edges at `max.ru`/`vk.ru`/`vkvideo.ru` by their IPv4. Tested locally with Nginx and on the Android emulator; physical ARM64 devices and carrier networks remain untested. [Documentation](docs/CHIMERA.md) · [Server setup](docs/CHIMERA_SERVER_SETUP.md) · [Comparison with HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Active probing](docs/CHIMERA_ACTIVE_PROBE.md) (Russian).
+> **Chimera** is Hray's built-in transport for TLS 1.2/HTTP/2 relays (A1 and A2): a standalone `network: "chimera"`, a compatible strict XHTTP mode and the `route12` L4 fork with SID-MAC verification before `ServerHello`. TLS versions, HTTP/2, `16KB-Breaker`, `resume-only`/bootstrap and weak-network options (`openTimeoutMs`, `reuseTimeoutMs`, `tcpNotSentLowat`, `breakerPipeline`) are driven by the subscription profile instead of global toggles; Hray still includes a **16 KB diagnostic**. The [reference setup](docs/CHIMERA_SERVER_SETUP.md#эталонная-маскировка-под-сайты-из-белого-списка-maxru-vkru-vkvideoru) reverse-proxies unauthenticated traffic to a real whitelist site (`max.ru`) and points REALITY edges at `max.ru`/`vk.ru`/`vkvideo.ru` by their IPv4. Tested locally with Nginx and on the Android emulator; physical ARM64 devices and carrier networks remain untested. [Documentation](docs/CHIMERA.md) · [Route12 and resume-only](docs/CHIMERA_ROUTE12.md) · [Server setup](docs/CHIMERA_SERVER_SETUP.md) · [Comparison with HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Active probing](docs/CHIMERA_ACTIVE_PROBE.md) (Russian).
 
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Hray uses Android's `VpnService`, so the system asks for VPN permission on the first connection. APKs from **Releases** are signed with the Hray release key; debug builds must be uninstalled before installing a release build.
@@ -33,6 +33,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 ## Highlights
 
 - **Xray without dumbing it down.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS are exposed as typed controls — no raw JSON editor.
+- **Chimera and route12.** A profile-driven TLS 1.2/HTTP/2 relay transport with `16KB-Breaker`, the SID-MAC `ServerHello` fork (`tools/route12d`), `resume-only`/bootstrap and weak-mobile-network tuning.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
@@ -85,10 +86,11 @@ them the APK is left unsigned.
 Hray is a standalone application. The engine is built from [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (commit `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) with embedded
 [XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
-`v1.260327.1-0.20261109052709-676eaf66f8f0` and the
-[`native/hray-core.patch`](native/hray-core.patch) patch.
+`v1.260327.1-0.20261109052709-676eaf66f8f0` and the Hray patches
+([`native/`](native/README.md), including [`hray-core.patch`](native/hray-core.patch),
+strict TLS 1.2, Chimera/HTTP/2 and `route12`).
 
-The patch adds a warm transport pool for Telegram, aggregated per-flow metrics,
+The core patch adds a warm transport pool for Telegram, aggregated per-flow metrics,
 lazy TCP dialing, early rejection of Vision UDP/443, optional ICMP
 port-unreachable and a configurable dial budget. Build details and AAR
 checksums are in [`native/README.md`](native/README.md).
