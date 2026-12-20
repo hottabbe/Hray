@@ -111,6 +111,7 @@ data class ChimeraSettings(
     val mode: String = "",
     val allowTls13: Boolean = false,
     val route12: Route12Settings? = null,
+    val enableSessionResumption: Boolean = true,
 ) {
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
@@ -124,7 +125,7 @@ data class ChimeraSettings(
 
     internal val isEmpty: Boolean
         get() = host.isEmpty() && path == "/" && bearerToken.isEmpty() && maxHeaderBytes == 0 &&
-            mode.isEmpty() && !allowTls13 && route12 == null
+            mode.isEmpty() && !allowTls13 && route12 == null && enableSessionResumption
 
     internal fun wireFields(): Map<String, Any> = buildMap {
         if (host.isNotEmpty()) put("host", host)
@@ -140,7 +141,8 @@ data class ChimeraSettings(
             host, path, bearerToken, maxHeaderBytes.toString(), mode, allowTls13.toString(),
             route12?.signature().orEmpty(),
         ).joinToString("\u0000")
-        return base
+        // Keep IDs of existing subscriptions when the TLS default is used.
+        return if (enableSessionResumption) base else "$base\u0000no-resumption"
     }
 
     override fun toString(): String = "ChimeraSettings([redacted])"

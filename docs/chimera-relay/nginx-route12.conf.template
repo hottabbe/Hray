@@ -37,6 +37,8 @@ http {
         ssl_buffer_size 16k;
         ssl_session_cache shared:route12_tls12:10m;
         ssl_session_timeout 10m;
+        # If every client disables resumption, "off" also stops issuing
+        # session tickets. Keep tickets enabled for resume-only routes.
         ssl_session_tickets on;
         # A 32k upstream read can contain two 16375-byte DATA payloads.
         # Six DATA headers restore the same 36-byte excess over 32k as

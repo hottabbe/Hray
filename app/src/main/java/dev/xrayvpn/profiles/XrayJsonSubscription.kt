@@ -446,7 +446,10 @@ internal object XrayJsonSubscription {
                 } ?: ChimeraSettings()
                 options["host"] = settings.host
                 options["path"] = settings.path
-                readChimeraSettings(settings)
+                val tls = obj("tlsSettings")
+                val resume = tls == null || "enableSessionResumption" !in tls.fields ||
+                    tls.bool("enableSessionResumption")
+                readChimeraSettings(settings.copy(enableSessionResumption = resume))
             }
             "grpc" -> {
                 only("network", "method", "security", securityField, "grpcSettings")
@@ -477,7 +480,8 @@ internal object XrayJsonSubscription {
         }
         if (security == "tls") {
             params?.apply {
-                only("serverName", "fingerprint", "alpn", "allowInsecure")
+                only("serverName", "fingerprint", "alpn", "allowInsecure", "enableSessionResumption")
+                checkSupported(network == "chimera" || "enableSessionResumption" !in fields)
                 if (bool("allowInsecure")) throw RejectedSection(Rejection.SECURITY)
                 options["sni"] = ipLiteral(string("serverName"))
                 options["fp"] = string("fingerprint").lowercase(Locale.ROOT)

@@ -356,7 +356,9 @@ internal object XrayConfig {
                     settings.put("minVersion", "1.2")
                     settings.put("maxVersion", if (allowTls13) "1.3" else "1.2")
                 }
-                if (profile.transport == VlessTransport.CHIMERA) settings.put("enableSessionResumption", true)
+                if (profile.transport == VlessTransport.CHIMERA) {
+                    settings.put("enableSessionResumption", profile.chimeraSettings?.enableSessionResumption ?: true)
+                }
                 stream.put("tlsSettings", settings)
             }
             "none" -> Unit

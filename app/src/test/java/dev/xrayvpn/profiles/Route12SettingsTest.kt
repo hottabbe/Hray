@@ -89,6 +89,16 @@ class Route12SettingsTest {
         val profile = SubscriptionParser.parse(body()).single()
         assertEquals("max.ru", profile.chimeraSettings?.route12?.sni)
         assertFalse(profile.canShareLink)
+        fun withResumption(value: String) = SubscriptionParser.parse(
+            body().replace("\"tlsSettings\":{", "\"tlsSettings\":{\"enableSessionResumption\":$value,"),
+        )
+        assertTrue(requireNotNull(profile.chimeraSettings).enableSessionResumption)
+        assertEquals(profile.id, withResumption("true").single().id)
+        val noTickets = withResumption("false").single()
+        assertFalse(requireNotNull(noTickets.chimeraSettings).enableSessionResumption)
+        assertNotEquals(profile.id, noTickets.id)
+        assertTrue(withResumption("\"false\"").isEmpty())
+        assertTrue(withResumption("null").isEmpty())
         val changed = SubscriptionParser.parse(
             body("").replace("\"sni\":\"max.ru\"", "\"sni\":\"vk.ru\""),
         ).single()

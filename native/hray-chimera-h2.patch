@@ -8,7 +8,15 @@
  // Transport code's client connection pooling.
  
  package http2
-@@ -62,6 +61,9 @@
+@@ -38,6 +37,7 @@
+ 	dialing      map[string]*dialCall     // currently in-flight dials
+ 	keys         map[*ClientConn][]string
+ 	addConnCalls map[string]*addConnCall // in-flight addConnIfNeeded calls
++	retired      bool                    // profile has been discarded
+ }
+ 
+ func (p *clientConnPool) GetClientConn(req *http.Request, addr string) (*ClientConn, error) {
+@@ -62,7 +62,14 @@
  		return cc, nil
  	}
  	for {
@@ -16,9 +24,14 @@
 +			return nil, err
 +		}
  		p.mu.Lock()
++		if p.retired {
++			p.mu.Unlock()
++			return nil, net.ErrClosed
++		}
  		for _, cc := range p.conns[addr] {
  			if cc.ReserveNewRequest() {
-@@ -83,7 +85,12 @@
+ 				// When a connection is presented to us by the net/http package,
+@@ -83,7 +90,12 @@
  		traceGetConn(req, addr)
  		call := p.getStartDialLocked(req.Context(), addr)
  		p.mu.Unlock()
@@ -32,6 +45,114 @@
  		if shouldRetryDial(call, req) {
  			continue
  		}
+@@ -131,11 +143,16 @@
+ 
+ 	c.p.mu.Lock()
+ 	delete(c.p.dialing, addr)
+-	if c.err == nil {
++	if c.err == nil && c.p.retired {
++		c.err = net.ErrClosed
++	} else if c.err == nil {
+ 		c.p.addConnLocked(addr, c.res)
+ 	}
+ 	c.p.mu.Unlock()
+-
++	if c.err != nil && c.res != nil {
++		c.res.Close()
++		c.res = nil
++	}
+ 	close(c.done)
+ }
+ 
+@@ -234,6 +251,26 @@
+ 	delete(p.keys, cc)
+ }
+ 
++// Retire releases the default connection pool of a discarded profile.
++// Unlike CloseIdleConnections, it also drains busy connections and
++// prevents late dials from repopulating the pool.
++func (t *Transport) Retire() {
++	p, ok := t.connPool().(*clientConnPool)
++	if !ok {
++		return // custom pools belong to their caller
++	}
++	p.mu.Lock()
++	p.retired = true
++	conns := p.keys
++	p.keys, p.conns = nil, nil
++	p.mu.Unlock()
++	// A TLS close may block. Do not hold the pool lock across it.
++	for cc := range conns {
++		cc.SetDoNotReuse()
++		cc.closeIfIdle()
++	}
++}
++
+ func (p *clientConnPool) closeIdleConnections() {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+--- a/http2/chimera/databuffer.go
++++ b/http2/chimera/databuffer.go
+@@ -67,7 +67,8 @@
+ // request body size on any single stream.
+ type dataBuffer struct {
+ 	chunks   [][]byte
+-	r        int   // next byte to read is chunks[0][r]
++	head     int   // consumed entries before head are nil
++	r        int   // next byte to read is chunks[head][r]
+ 	w        int   // next byte to write is chunks[len(chunks)-1][w]
+ 	size     int   // total buffered bytes
+ 	expected int64 // we expect at least this many bytes in future Write calls (ignored if <= 0)
+@@ -90,12 +91,14 @@
+ 		b.r += n
+ 		b.size -= n
+ 		// If the first chunk has been consumed, advance to the next chunk.
+-		if b.r == len(b.chunks[0]) {
+-			putDataBufferChunk(b.chunks[0])
+-			end := len(b.chunks) - 1
+-			copy(b.chunks[:end], b.chunks[1:])
+-			b.chunks[end] = nil
+-			b.chunks = b.chunks[:end]
++		if b.r == len(b.chunks[b.head]) {
++			putDataBufferChunk(b.chunks[b.head])
++			b.chunks[b.head] = nil
++			b.head++
++			if b.head == len(b.chunks) {
++				b.chunks = b.chunks[:0]
++				b.head = 0
++			}
+ 			b.r = 0
+ 		}
+ 	}
+@@ -103,10 +106,10 @@
+ }
+ 
+ func (b *dataBuffer) bytesFromFirstChunk() []byte {
+-	if len(b.chunks) == 1 {
+-		return b.chunks[0][b.r:b.w]
++	if len(b.chunks)-b.head == 1 {
++		return b.chunks[b.head][b.r:b.w]
+ 	}
+-	return b.chunks[0][b.r:]
++	return b.chunks[b.head][b.r:]
+ }
+ 
+ // Len returns the number of bytes of the unread portion of the buffer.
+@@ -138,6 +141,14 @@
+ 		if b.w < len(last) {
+ 			return last
+ 		}
++		// Avoid shifting the entire backlog on every read. Compact only
++		// when we need a slot and at least half the array can be reused.
++		if len(b.chunks) == cap(b.chunks) && b.head*2 >= len(b.chunks) {
++			n := copy(b.chunks, b.chunks[b.head:])
++			clear(b.chunks[n:])
++			b.chunks = b.chunks[:n]
++			b.head = 0
++		}
+ 	}
+ 	chunk := getDataBufferChunk(want)
+ 	b.chunks = append(b.chunks, chunk)
 --- a/http2/chimera/flow.go
 +++ b/http2/chimera/flow.go
 @@ -17,8 +17,9 @@
@@ -237,7 +358,51 @@
  	cc.bw.Flush()
  	if cc.werr != nil {
  		cc.Close()
-@@ -1265,18 +1269,37 @@
+@@ -575,6 +579,7 @@
+ 	cc.mu.Lock()
+ 	defer cc.mu.Unlock()
+ 	cc.doNotReuse = true
++	cc.cond.Broadcast()
+ }
+ 
+ func (cc *ClientConn) setGoAway(f *GoAwayFrame) {
+@@ -583,6 +588,7 @@
+ 
+ 	old := cc.goAway
+ 	cc.goAway = f
++	cc.cond.Broadcast() // wake requests waiting for a concurrency slot
+ 
+ 	// Merge the previous and current GoAway error frames.
+ 	if cc.goAwayDebug == "" {
+@@ -772,7 +778,7 @@
+ // A tls.Conn.Close can hang for a long time if the peer is unresponsive.
+ // Try to shut it down more aggressively.
+ func (cc *ClientConn) forceCloseConn() {
+-	tc, ok := cc.tconn.(*tls.Conn)
++	tc, ok := cc.tconn.(interface{ NetConn() net.Conn }) // crypto/tls and uTLS
+ 	if !ok {
+ 		return
+ 	}
+@@ -783,7 +789,8 @@
+ 
+ func (cc *ClientConn) closeIfIdle() {
+ 	cc.mu.Lock()
+-	if len(cc.streams) > 0 || cc.streamsReserved > 0 {
++	// Reservations cannot turn into streams on a draining connection.
++	if cc.closed || len(cc.streams) > 0 || (cc.streamsReserved > 0 && !cc.doNotReuse && cc.goAway == nil) {
+ 		cc.mu.Unlock()
+ 		return
+ 	}
+@@ -898,7 +905,7 @@
+ 	case <-done:
+ 	case <-time.After(250 * time.Millisecond):
+ 	}
+-	cc.closeForError(fmt.Errorf("http2: closing connection with %v", code))
++	cc.closeForError(ConnectionError(code))
+ }
+ 
+ // closes the client connection immediately. In-flight requests are interrupted.
+@@ -1265,18 +1272,37 @@
  	// sent by writeRequestBody below, along with any Trailers,
  	// again in form HEADERS{1}, CONTINUATION{0,})
  	cc.hbuf.Reset()
@@ -276,7 +441,7 @@
  	traceWroteHeaders(cs.trace)
  	return err
  }
-@@ -1436,18 +1459,26 @@
+@@ -1436,18 +1462,26 @@
  }
  
  // requires cc.wmu be held
@@ -307,7 +472,7 @@
  				BlockFragment: chunk,
  				EndStream:     endStream,
  				EndHeaders:    endHeaders,
-@@ -1531,8 +1562,11 @@
+@@ -1531,8 +1565,11 @@
  	maxFrameSize := int(cc.maxFrameSize)
  	cc.mu.Unlock()
  
@@ -320,7 +485,7 @@
  	var buf []byte
  	index := bufPoolIndex(scratchLen)
  	if bp, ok := bufPools[index].Get().(*[]byte); ok && len(*bp) >= scratchLen {
-@@ -1584,7 +1618,7 @@
+@@ -1584,7 +1621,7 @@
  		remain := buf[:n]
  		for len(remain) > 0 && err == nil {
  			var allowed int32
@@ -329,7 +494,7 @@
  			if err != nil {
  				return err
  			}
-@@ -1640,7 +1674,7 @@
+@@ -1640,7 +1677,7 @@
  	// Two ways to send END_STREAM: either with trailers, or
  	// with an empty DATA frame.
  	if len(trls) > 0 {
@@ -338,7 +503,7 @@
  	} else {
  		err = cc.fr.WriteData(cs.ID, true, nil)
  	}
-@@ -1727,10 +1761,13 @@
+@@ -1727,10 +1764,13 @@
  }
  
  func (cc *ClientConn) writeHeader(name, value string) {
@@ -354,7 +519,7 @@
  }
  
  type resAndError struct {
-@@ -1743,6 +1780,10 @@
+@@ -1743,6 +1783,10 @@
  func (cc *ClientConn) addStreamLocked(cs *clientStream) {
  	cs.flow.conn = &cc.flow
  	cs.inflow.init(cc.initialStreamRecvWindowSize)
@@ -365,7 +530,65 @@
  	cs.ID = cc.nextStreamID
  	cc.nextStreamID += 2
  	cc.streams[cs.ID] = cs
-@@ -1950,6 +1991,9 @@
+@@ -1759,7 +1803,8 @@
+ 		panic("forgetting unknown stream id")
+ 	}
+ 	cc.lastActive = time.Now()
+-	if len(cc.streams) == 0 && cc.idleTimer != nil {
++	closeOnIdle := cc.singleUse || cc.doNotReuse || cc.t.disableKeepAlives() || cc.goAway != nil
++	if !closeOnIdle && !cc.closed && len(cc.streams) == 0 && cc.idleTimer != nil {
+ 		cc.idleTimer.Reset(cc.idleTimeout)
+ 		cc.lastIdle = time.Now()
+ 	}
+@@ -1767,8 +1812,7 @@
+ 	// wake up RoundTrip if there is a pending request.
+ 	cc.cond.Broadcast()
+ 
+-	closeOnIdle := cc.singleUse || cc.doNotReuse || cc.t.disableKeepAlives() || cc.goAway != nil
+-	if closeOnIdle && cc.streamsReserved == 0 && len(cc.streams) == 0 {
++	if closeOnIdle && !cc.closed && len(cc.streams) == 0 {
+ 		if VerboseLogs {
+ 			cc.vlogf("http2: Transport closing idle conn %p (forSingleUse=%v, maxStream=%v)", cc, cc.singleUse, cc.nextStreamID-2)
+ 		}
+@@ -1791,9 +1835,8 @@
+ 	defer rl.cleanup()
+ 	cc.readerErr = rl.run()
+ 	if ce, ok := cc.readerErr.(ConnectionError); ok {
+-		cc.wmu.Lock()
+-		cc.fr.WriteGoAway(0, ErrCode(ce), nil)
+-		cc.wmu.Unlock()
++		// Flush before closing, but bound the wait for a blocked writer.
++		cc.goAwayAndClose(ErrCode(ce))
+ 	}
+ }
+ 
+@@ -1810,15 +1853,12 @@
+ 	defer cc.closeConn()
+ 	defer close(cc.readerDone)
+ 
+-	if cc.idleTimer != nil {
+-		cc.idleTimer.Stop()
+-	}
+-
+ 	// Close any response bodies if the server closes prematurely.
+ 	// TODO: also do this if we've written the headers but not
+ 	// gotten a response yet.
+ 	err := cc.readerErr
+ 	cc.mu.Lock()
++	cc.stopIdleTimer()
+ 	if cc.goAway != nil && isEOFOrNetReadError(err) {
+ 		err = GoAwayError{
+ 			LastStreamID: cc.goAway.LastStreamID,
+@@ -1920,6 +1960,8 @@
+ 					se.Cause = cc.fr.errDetail
+ 				}
+ 				rl.endStreamError(cs, se)
++			} else if !gotSettings || rl.idleStream(se.StreamID) {
++				return ConnectionError(ErrCodeProtocol)
+ 			}
+ 			continue
+ 		} else if err != nil {
+@@ -1950,6 +1992,9 @@
  			err = rl.processSettings(f)
  		case *PushPromiseFrame:
  			err = rl.processPushPromise(f)
@@ -375,23 +598,76 @@
  		case *WindowUpdateFrame:
  			err = rl.processWindowUpdate(f)
  		case *PingFrame:
-@@ -2208,6 +2252,15 @@
- 		// TODO: ConnectionError might be overly harsh? Check.
- 		return ConnectionError(ErrCodeProtocol)
+@@ -1969,6 +2014,9 @@
+ func (rl *clientConnReadLoop) processHeaders(f *MetaHeadersFrame) error {
+ 	cs := rl.streamByID(f.StreamID, headerOrDataFrame)
+ 	if cs == nil {
++		if rl.idleStream(f.StreamID) {
++			return ConnectionError(ErrCodeProtocol)
++		}
+ 		// We'd get here if we canceled a request while the
+ 		// server had its response still in flight. So if this
+ 		// was just something we canceled, ignore it.
+@@ -1977,7 +2025,7 @@
+ 	if cs.readClosed {
+ 		rl.endStreamError(cs, StreamError{
+ 			StreamID: f.StreamID,
+-			Code:     ErrCodeProtocol,
++			Code:     ErrCodeStreamClosed,
+ 			Cause:    errors.New("protocol error: headers after END_STREAM"),
+ 		})
+ 		return nil
+@@ -2040,8 +2088,8 @@
+ 		return nil, errors.New("malformed response from server: missing status pseudo header")
  	}
-+	// Match net/http: never publish a partial trailer block as a clean EOF.
-+	if f.Truncated {
-+		rl.endStreamError(cs, StreamError{
-+			StreamID: f.StreamID,
-+			Code:     ErrCodeProtocol,
-+			Cause:    errResponseHeaderListSize,
-+		})
+ 	statusCode, err := strconv.Atoi(status)
+-	if err != nil {
+-		return nil, errors.New("malformed response from server: malformed non-numeric status pseudo header")
++	if err != nil || len(status) != 3 || statusCode < 100 || statusCode > 599 || statusCode == 101 {
++		return nil, errors.New("malformed response from server: invalid HTTP/2 status")
+ 	}
+ 
+ 	regularFields := f.RegularFields()
+@@ -2193,25 +2241,26 @@
+ }
+ 
+ func (rl *clientConnReadLoop) processTrailers(cs *clientStream, f *MetaHeadersFrame) error {
+-	if cs.pastTrailers {
+-		// Too many HEADERS frames for this stream.
+-		return ConnectionError(ErrCodeProtocol)
++	// HPACK has already consumed this block. A malformed message is a
++	// stream error, not a reason to interrupt neighbors (RFC 9113 §8.1.1).
++	reject := func(err error) error {
++		rl.endStreamError(cs, StreamError{StreamID: f.StreamID, Code: ErrCodeProtocol, Cause: err})
 +		return nil
-+	}
+ 	}
+-	cs.pastTrailers = true
+-	if !f.StreamEnded() {
+-		// We expect that any headers for trailers also
+-		// has END_STREAM.
+-		return ConnectionError(ErrCodeProtocol)
++	if f.Truncated {
++		return reject(errResponseHeaderListSize)
+ 	}
+-	if len(f.PseudoFields()) > 0 {
+-		// No pseudo header fields are defined for trailers.
+-		// TODO: ConnectionError might be overly harsh? Check.
+-		return ConnectionError(ErrCodeProtocol)
++	if cs.pastTrailers || !f.StreamEnded() || len(f.PseudoFields()) != 0 {
++		return reject(errors.New("http2: invalid response trailers"))
+ 	}
++	cs.pastTrailers = true
  
  	trailer := make(http.Header)
  	for _, hf := range f.RegularFields() {
-@@ -2226,6 +2279,10 @@
+ 		key := httpcommon.CanonicalHeader(hf.Name)
++		if slices.Contains(connHeaders, key) || key == "Te" {
++			return reject(errors.New("http2: connection field in trailers"))
++		}
+ 		trailer[key] = append(trailer[key], hf.Value)
+ 	}
+ 	cs.trailer = trailer
+@@ -2226,6 +2275,10 @@
  	cs *clientStream
  }
  
@@ -402,7 +678,7 @@
  func (b transportResponseBody) Read(p []byte) (n int, err error) {
  	cs := b.cs
  	cc := cs.cc
-@@ -2234,6 +2291,7 @@
+@@ -2234,6 +2287,7 @@
  		return 0, cs.readErr
  	}
  	n, err = b.cs.bufPipe.Read(p)
@@ -410,7 +686,7 @@
  	if cs.bytesRemain != -1 {
  		if int64(n) > cs.bytesRemain {
  			n = int(cs.bytesRemain)
-@@ -2242,7 +2300,6 @@
+@@ -2242,7 +2296,6 @@
  				cs.abortStream(err)
  			}
  			cs.readErr = err
@@ -418,7 +694,7 @@
  		}
  		cs.bytesRemain -= int64(n)
  		if err == io.EOF && cs.bytesRemain > 0 {
-@@ -2251,16 +2308,23 @@
+@@ -2251,16 +2304,23 @@
  			return n, err
  		}
  	}
@@ -446,7 +722,7 @@
  	}
  	cc.mu.Unlock()
  
-@@ -2287,22 +2351,19 @@
+@@ -2287,22 +2347,19 @@
  	cs.bufPipe.BreakWithError(errClosedResponseBody)
  	cs.abortStream(errClosedResponseBody)
  
@@ -473,8 +749,145 @@
  	}
  
  	select {
-@@ -2556,6 +2617,12 @@
+@@ -2318,67 +2375,55 @@
+ 	return nil
+ }
+ 
++// Push is disabled, so even IDs and not-yet-issued odd IDs are idle.
++func (rl *clientConnReadLoop) idleStream(id uint32) bool {
++	rl.cc.mu.Lock()
++	defer rl.cc.mu.Unlock()
++	return id%2 == 0 || id >= rl.cc.nextStreamID
++}
++
++// Even discarded DATA consumes connection credit, including its padding.
++// Never increase a window for a frame that failed the debit.
++func (rl *clientConnReadLoop) discardData(size uint32) error {
++	if size == 0 {
++		return nil
++	}
++	cc := rl.cc
++	cc.mu.Lock()
++	if !cc.inflow.take(size) {
++		cc.mu.Unlock()
++		return ConnectionError(ErrCodeFlowControl)
++	}
++	refund := cc.inflow.add(int(size))
++	cc.mu.Unlock()
++	if refund != 0 {
++		cc.wmu.Lock()
++		defer cc.wmu.Unlock()
++		cc.fr.WriteWindowUpdate(0, uint32(refund))
++		return cc.bw.Flush()
++	}
++	return nil
++}
++
+ func (rl *clientConnReadLoop) processData(f *DataFrame) error {
+ 	cc := rl.cc
+ 	cs := rl.streamByID(f.StreamID, headerOrDataFrame)
+ 	data := f.Data()
+ 	if cs == nil {
+-		cc.mu.Lock()
+-		neverSent := cc.nextStreamID
+-		cc.mu.Unlock()
+-		if f.StreamID >= neverSent {
+-			// We never asked for this.
+-			cc.logf("http2: Transport received unsolicited DATA frame; closing connection")
++		if rl.idleStream(f.StreamID) {
+ 			return ConnectionError(ErrCodeProtocol)
+ 		}
+-		// We probably did ask for this, but canceled. Just ignore it.
+-		// TODO: be stricter here? only silently ignore things which
+-		// we canceled, but not things which were closed normally
+-		// by the peer? Tough without accumulating too much state.
+-
+-		// But at least return their flow control:
+-		if f.Length > 0 {
+-			cc.mu.Lock()
+-			ok := cc.inflow.take(f.Length)
+-			connAdd := cc.inflow.add(int(f.Length))
+-			cc.mu.Unlock()
+-			if !ok {
+-				return ConnectionError(ErrCodeFlowControl)
+-			}
+-			if connAdd > 0 {
+-				cc.wmu.Lock()
+-				cc.fr.WriteWindowUpdate(0, uint32(connAdd))
+-				cc.bw.Flush()
+-				cc.wmu.Unlock()
+-			}
+-		}
+-		return nil
+-	}
+-	if cs.readClosed {
+-		cc.logf("protocol error: received DATA after END_STREAM")
+-		rl.endStreamError(cs, StreamError{
+-			StreamID: f.StreamID,
+-			Code:     ErrCodeProtocol,
+-		})
+-		return nil
++		return rl.discardData(f.Length) // in flight when we canceled
+ 	}
+-	if !cs.pastHeaders {
+-		cc.logf("protocol error: received DATA before a HEADERS frame")
+-		rl.endStreamError(cs, StreamError{
+-			StreamID: f.StreamID,
+-			Code:     ErrCodeProtocol,
+-		})
+-		return nil
++	if cs.readClosed || !cs.pastHeaders || (cs.isHead && len(data) > 0) {
++		code := ErrCodeProtocol
++		if cs.readClosed {
++			code = ErrCodeStreamClosed
++		}
++		rl.endStreamError(cs, streamError(f.StreamID, code))
++		return rl.discardData(f.Length)
+ 	}
+ 	if f.Length > 0 {
+-		if cs.isHead && len(data) > 0 {
+-			cc.logf("protocol error: received DATA on a HEAD request")
+-			rl.endStreamError(cs, StreamError{
+-				StreamID: f.StreamID,
+-				Code:     ErrCodeProtocol,
+-			})
+-			return nil
+-		}
+ 		// Check connection-level flow control.
+ 		cc.mu.Lock()
+ 		if !takeInflows(&cc.inflow, &cs.inflow, f.Length) {
+@@ -2405,7 +2450,7 @@
+ 
+ 		sendConn := cc.inflow.add(refund)
+ 		var sendStream int32
+-		if !didReset {
++		if !didReset && !f.StreamEnded() {
+ 			sendStream = cs.inflow.add(refund)
+ 		}
+ 		cc.mu.Unlock()
+@@ -2500,6 +2545,7 @@
+ 
+ func (rl *clientConnReadLoop) processGoAway(f *GoAwayFrame) error {
+ 	cc := rl.cc
++	cc.setGoAway(f)
+ 	cc.t.connPool().MarkDead(cc)
+ 	if f.ErrCode != 0 {
+ 		// TODO: deal with GOAWAY more. particularly the error code
+@@ -2508,7 +2554,8 @@
+ 			fn("recv_goaway_" + f.ErrCode.stringToken())
+ 		}
+ 	}
+-	cc.setGoAway(f)
++	// If there are no streams there will be no forgetStreamID to close it.
++	cc.closeIfIdle()
+ 	return nil
+ }
+ 
+@@ -2554,8 +2601,15 @@
+ 		case SettingMaxConcurrentStreams:
+ 			cc.maxConcurrentStreams = s.Val
  			seenMaxConcurrentStreams = true
++			cc.cond.Broadcast()
  		case SettingMaxHeaderListSize:
  			cc.peerMaxHeaderListSize = uint64(s.Val)
 +		case SettingNoRFC7540Priorities:
@@ -486,6 +899,27 @@
  		case SettingInitialWindowSize:
  			if !cc.flow.changeInitialWindowSize(int64(s.Val)) {
  				return ConnectionError(ErrCodeFlowControl)
+@@ -2611,6 +2665,9 @@
+ 	} else {
+ 		cs := rl.streamByIDLocked(f.StreamID, notHeaderOrDataFrame)
+ 		if cs == nil {
++			if f.StreamID%2 == 0 || f.StreamID >= cc.nextStreamID {
++				return ConnectionError(ErrCodeProtocol)
++			}
+ 			return nil
+ 		}
+ 		if !cs.flow.add(int32(f.Increment)) {
+@@ -2634,7 +2691,9 @@
+ func (rl *clientConnReadLoop) processResetStream(f *RSTStreamFrame) error {
+ 	cs := rl.streamByID(f.StreamID, notHeaderOrDataFrame)
+ 	if cs == nil {
+-		// TODO: return error if server tries to RST_STREAM an idle stream
++		if rl.idleStream(f.StreamID) {
++			return ConnectionError(ErrCodeProtocol)
++		}
+ 		return nil
+ 	}
+ 	serr := streamError(cs.ID, f.ErrCode)
 --- a/http2/chimera/transport_common.go
 +++ b/http2/chimera/transport_common.go
 @@ -46,6 +46,10 @@
@@ -938,4 +1372,281 @@
 +			t.Fatal("header block changed")
 +		}
 +	}
++}
+--- a/http2/chimera/lifecycle_test.go
++++ b/http2/chimera/lifecycle_test.go
+@@ -0,0 +1,274 @@
++package http2
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"errors"
++	"io"
++	"net"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"golang.org/x/net/http2/hpack"
++)
++
++func TestHraySlowConsumer(t *testing.T) {
++	var b dataBuffer
++	var want bytes.Buffer
++	tmp := make([]byte, 1379)
++	drain := func() {
++		t.Helper()
++		n, err := b.Read(tmp)
++		if err != nil || n == 0 || !bytes.Equal(tmp[:n], want.Next(n)) || b.Len() != want.Len() {
++			t.Fatalf("fragmented read: n=%d err=%v buffered=%d want=%d", n, err, b.Len(), want.Len())
++		}
++	}
++	for round := range 3 {
++		for i := range 2000 {
++			p := bytes.Repeat([]byte{byte(i + round)}, (i*37)%1999+1)
++			b.Write(p)
++			want.Write(p)
++			if i%4 != 0 {
++				drain()
++			}
++		}
++		for want.Len() != 0 {
++			drain()
++		}
++	}
++}
++
++func BenchmarkHrayQueuedData(b *testing.B) {
++	for _, tt := range []struct {
++		name string
++		size int
++	}{{"fragmented", 1024}, {"full", 16384}} {
++		b.Run(tt.name, func(b *testing.B) {
++			const size = 6 << 20
++			block := make([]byte, tt.size)
++			dst := make([]byte, 32<<10)
++			var q dataBuffer
++			b.SetBytes(size)
++			b.ReportAllocs()
++			for b.Loop() {
++				for range size / len(block) {
++					q.Write(block)
++				}
++				for q.Len() > 0 {
++					q.Read(dst)
++				}
++			}
++		})
++	}
++}
++
++func TestHrayDiscardedDataCredit(t *testing.T) {
++	const size = 8192
++	for _, mode := range []string{"before-headers", "after-end", "head", "canceled", "over-window", "final-padding"} {
++		t.Run(mode, func(t *testing.T) {
++			var wire bytes.Buffer
++			bw := bufio.NewWriter(&wire)
++			cc := &ClientConn{t: &Transport{}, nextStreamID: 3, bw: bw, fr: NewFramer(bw, nil)}
++			cs := &clientStream{cc: cc, ID: 1, pastHeaders: true, abort: make(chan struct{}), peerClosed: make(chan struct{})}
++			cc.streams = map[uint32]*clientStream{1: cs}
++			cc.inflow.init(size)
++			cs.inflow.init(size)
++			want := ErrCodeProtocol
++			switch mode {
++			case "before-headers":
++				cs.pastHeaders = false
++			case "after-end":
++				cs.readClosed = true
++				want = ErrCodeStreamClosed
++			case "head":
++				cs.isHead = true
++			case "canceled":
++				cs.readAborted = true
++			case "over-window":
++				cs.readAborted = true
++				cc.inflow.init(size - 1)
++			case "final-padding":
++				cs.bufPipe.setBuffer(new(bytes.Buffer))
++			}
++			var src bytes.Buffer
++			if err := NewFramer(&src, nil).WriteDataPadded(1, true, make([]byte, size-8), make([]byte, 7)); err != nil {
++				t.Fatal(err)
++			}
++			f, err := NewFramer(nil, &src).ReadFrame()
++			if err != nil {
++				t.Fatal(err)
++			}
++			err = (&clientConnReadLoop{cc: cc}).processData(f.(*DataFrame))
++			if mode == "over-window" {
++				if err != ConnectionError(ErrCodeFlowControl) || cc.inflow.avail != size-1 || cc.inflow.unsent != 0 {
++					t.Fatalf("invalid frame changed credit: %v, %+v", err, cc.inflow)
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			if mode == "final-padding" {
++				if cs.inflow.avail != 0 || wire.Len() != 13 {
++					t.Fatalf("stream credit after END_STREAM: %x", wire.Bytes())
++				}
++				return
++			}
++			if mode != "canceled" {
++				var se StreamError
++				if !errors.As(cs.abortErr, &se) || se.Code != want {
++					t.Errorf("stream error=%v want %v", cs.abortErr, want)
++				}
++			}
++			f, err = NewFramer(nil, &wire).ReadFrame()
++			wu, ok := f.(*WindowUpdateFrame)
++			if err != nil || !ok || wu.StreamID != 0 || wu.Increment != size || wire.Len() != 0 {
++				t.Fatalf("connection refund: %v %v, extra bytes=%d", f, err, wire.Len())
++			}
++		})
++	}
++}
++
++func TestHrayMalformedTrailersAreLocal(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		end   bool
++		field hpack.HeaderField
++	}{
++		{"missing-end", false, hpack.HeaderField{Name: "x-result", Value: "ok"}},
++		{"pseudo", true, hpack.HeaderField{Name: ":status", Value: "200"}},
++		{"connection", true, hpack.HeaderField{Name: "connection", Value: "close"}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			var in, block bytes.Buffer
++			fr := NewFramer(&in, nil)
++			enc := hpack.NewEncoder(&block)
++			for i, field := range []hpack.HeaderField{tc.field, {Name: "x-result", Value: "ok"}} {
++				block.Reset()
++				if err := enc.WriteField(field); err != nil {
++					t.Fatal(err)
++				}
++				if err := fr.WriteHeaders(HeadersFrameParam{StreamID: uint32(1 + 2*i), EndHeaders: true, EndStream: i == 1 || tc.end, BlockFragment: block.Bytes()}); err != nil {
++					t.Fatal(err)
++				}
++			}
++			cc := &ClientConn{streams: make(map[uint32]*clientStream), nextStreamID: 5}
++			rl := clientConnReadLoop{cc: cc}
++			fr = NewFramer(nil, &in)
++			fr.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
++			for _, id := range []uint32{1, 3} {
++				cs := &clientStream{cc: cc, ID: id, pastHeaders: true, abort: make(chan struct{}), peerClosed: make(chan struct{})}
++				cc.streams[id] = cs
++				f, err := fr.ReadFrame()
++				if err != nil {
++					t.Fatal(err)
++				}
++				if err := rl.processHeaders(f.(*MetaHeadersFrame)); err != nil {
++					t.Fatalf("connection error: %v", err)
++				}
++				if id == 1 {
++					var se StreamError
++					if !errors.As(cs.abortErr, &se) || se.Code != ErrCodeProtocol || cs.trailer != nil {
++						t.Fatalf("accepted malformed trailers: %v, %v", cs.abortErr, cs.trailer)
++					}
++				} else if !cs.readClosed || cs.trailer.Get("X-Result") != "ok" {
++					t.Fatalf("neighbor: %v", cs.trailer)
++				}
++			}
++		})
++	}
++}
++
++func TestHrayConnectionTermination(t *testing.T) {
++	for _, mode := range []string{"idle-goaway", "bad-setting", "idle-reset", "idle-window", "unsolicited-headers"} {
++		t.Run(mode, func(t *testing.T) {
++			c, peer := net.Pipe()
++			defer peer.Close()
++			defer c.Close()
++			peer.SetDeadline(time.Now().Add(2 * time.Second))
++			ready := make(chan *ClientConn, 1)
++			go func() { cc, _ := (&Transport{}).NewClientConn(c); ready <- cc }()
++			if _, err := io.CopyN(io.Discard, peer, int64(len(clientPreface))); err != nil {
++				t.Fatal(err)
++			}
++			fr := NewFramer(peer, peer)
++			for range 2 {
++				if _, err := fr.ReadFrame(); err != nil {
++					t.Fatal(err)
++				}
++			}
++			cc := <-ready
++			if cc == nil {
++				t.Fatal("failed to create client")
++			}
++			defer cc.Close()
++			if err := fr.WriteSettings(); err != nil {
++				t.Fatal(err)
++			}
++			if f, err := fr.ReadFrame(); err != nil || !f.(*SettingsFrame).IsAck() {
++				t.Fatalf("SETTINGS ack: %v %v", f, err)
++			}
++			var err error
++			switch mode {
++			case "idle-goaway":
++				err = fr.WriteGoAway(0, ErrCodeNo, nil)
++			case "bad-setting":
++				err = fr.WriteSettings(Setting{SettingNoRFC7540Priorities, 2})
++			case "idle-reset":
++				err = fr.WriteRSTStream(1, ErrCodeCancel)
++			case "idle-window":
++				err = fr.WriteWindowUpdate(3, 1)
++			case "unsolicited-headers":
++				err = fr.WriteHeaders(HeadersFrameParam{StreamID: 2, EndHeaders: true, BlockFragment: []byte{0x88}})
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			f, err := fr.ReadFrame()
++			if mode == "idle-goaway" {
++				if err != io.EOF {
++					t.Fatalf("idle socket: %v, %v", f, err)
++				}
++			} else if g, ok := f.(*GoAwayFrame); !ok || g.ErrCode != ErrCodeProtocol || g.LastStreamID != 0 {
++				t.Fatalf("missing GOAWAY: %v %v", f, err)
++			}
++		})
++	}
++}
++
++func TestHrayConcurrencyWakeup(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		cc := &ClientConn{t: &Transport{}, nextStreamID: 1, strictMaxConcurrentStreams: true, seenSettings: true}
++		cc.cond = sync.NewCond(&cc.mu)
++		cs := &clientStream{cc: cc, ctx: context.Background(), abort: make(chan struct{})}
++		result := make(chan error, 1)
++		go func() {
++			cc.mu.Lock()
++			defer cc.mu.Unlock()
++			result <- cc.awaitOpenSlotForStreamLocked(cs)
++		}()
++		synctest.Wait()
++		var wire bytes.Buffer
++		NewFramer(&wire, nil).WriteSettings(Setting{SettingMaxConcurrentStreams, 1})
++		f, err := NewFramer(nil, &wire).ReadFrame()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := (&clientConnReadLoop{cc: cc}).processSettingsNoWrite(f.(*SettingsFrame)); err != nil {
++			t.Fatal(err)
++		}
++		synctest.Wait()
++		select {
++		case err := <-result:
++			if err != nil {
++				t.Fatal(err)
++			}
++		default:
++			cc.cond.Broadcast()
++			t.Fatal("request remained asleep after peer raised concurrency limit")
++		}
++	})
 +}

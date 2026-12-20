@@ -285,6 +285,7 @@ object SubscriptionParser {
                 mode = chimeraSettings?.mode.orEmpty(),
                 allowTls13 = chimeraSettings?.allowTls13 == true,
                 route12 = chimeraSettings?.route12,
+                enableSessionResumption = chimeraSettings?.enableSessionResumption ?: true,
             )
         } else null
         val advanced = mutableListOf<String>()
