@@ -290,7 +290,8 @@ internal object XrayConfig {
         val clampTls = strictChimera
         val browserTls12 = strictChimera
         val allowTls13 = browserTls12 && profile.transport == VlessTransport.CHIMERA &&
-            profile.chimeraSettings?.allowTls13 == true
+            profile.chimeraSettings?.allowTls13 == true &&
+            profile.chimeraSettings?.route12 == null
         val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
         if (browserTls12 && profile.transport == VlessTransport.CHIMERA) {
             val chimera = profile.chimeraSettings ?: ChimeraSettings()
@@ -306,6 +307,16 @@ internal object XrayConfig {
                     put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
                 } else if (chimera.mode.isNotEmpty()) {
                     put("mode", chimera.mode)
+                }
+                chimera.route12?.let { route ->
+                    put("route12", JSONObject().apply {
+                        put("version", route.version)
+                        put("sni", route.sni)
+                        put("key", route.key)
+                        if (route.spkiSha256.isNotEmpty()) put("spkiSha256", JSONArray(route.spkiSha256))
+                        if (route.direct.isNotEmpty()) put("direct", route.direct)
+                        if (route.offer.isNotEmpty()) put("offer", route.offer)
+                    })
                 }
             })
         } else if (browserTls12) {

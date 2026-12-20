@@ -1,0 +1,30 @@
+{
+  "remarks": "Основной",
+  "outbounds": [{
+    "tag": "proxy",
+    "protocol": "vless",
+    "settings": {"vnext": [{
+      "address": "${CHIMERA_HOST}",
+      "port": 443,
+      "users": [{"id": "${CHIMERA_RELAY_UUID}", "encryption": "none"}]
+    }]},
+    "streamSettings": {
+      "network": "chimera",
+      "security": "tls",
+      "tlsSettings": {"serverName": "${CHIMERA_HOST}", "fingerprint": "yandex", "alpn": ["h2"]},
+      "chimeraSettings": {
+        "host": "${CHIMERA_HOST}",
+        "path": "/api/stream/",
+        "token": "${CHIMERA_HTTP_TOKEN}",
+        "route12": {
+          "version": 1,
+          "sni": "${CHIMERA_ROUTE_SNI}",
+          "key": "${CHIMERA_ROUTE_KEY}",
+          "spkiSha256": [${CHIMERA_ROUTE_PINS}],
+          "direct": "full-or-resume",
+          "offer": "browser"
+        }
+      }
+    }
+  }]
+}

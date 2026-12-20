@@ -224,6 +224,9 @@ internal fun autoProbeTarget(profile: VlessProfile): AutoProbeTarget? {
     if (profile.chimeraMode == null) return null
     val outer = profile.chimeraOuterProfile
     if (outer.transport != VlessTransport.CHIMERA) return null
+    // route12 SNI routing requires SID-MAC on the native TLS dialer; a plain probe would be
+    // forwarded to the cover site instead of the local Chimera listener.
+    if (outer.chimeraSettings?.route12 != null) return null
     val host = outer.serverName.ifEmpty { outer.transportHost.ifEmpty { outer.host } }
     if (host.isEmpty()) return null
     val authority = if (':' in host && !host.startsWith('[')) "[$host]" else host

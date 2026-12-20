@@ -1,0 +1,61 @@
+events {}
+
+http {
+    server_tokens off;
+    access_log off;
+    types {
+        text/html html htm;
+        text/css css;
+        text/javascript js mjs;
+        application/json json;
+        image/svg+xml svg svgz;
+        image/x-icon ico;
+        image/png png;
+        image/jpeg jpg jpeg;
+        image/webp webp;
+        image/gif gif;
+        font/woff2 woff2;
+        text/plain txt;
+    }
+    default_type application/octet-stream;
+    proxy_connect_timeout 10s;
+    proxy_read_timeout 86400s;
+    proxy_send_timeout 86400s;
+    send_timeout 86400s;
+
+    # Private TLS 1.2 entry. Only route12d (on loopback) forwards valid SID-MAC
+    # connections here; the Bearer token is checked by the Xray backend.
+    server {
+        listen ${CHIMERA_LOCAL_LISTEN} ssl default_server;
+        server_name ${CHIMERA_ROUTE_SNI};
+        http2 on;
+        ssl_certificate ${CHIMERA_CERT};
+        ssl_certificate_key ${CHIMERA_KEY};
+        ssl_protocols TLSv1.2;
+        ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
+        ssl_prefer_server_ciphers on;
+        ssl_buffer_size 16k;
+        ssl_session_cache shared:route12_tls12:10m;
+        ssl_session_timeout 10m;
+        ssl_session_tickets on;
+        http2_chunk_size 16375;
+        http2_body_preread_size 1m;
+
+        location / {
+            if ($server_protocol != "HTTP/2.0") { return 404; }
+            if ($ssl_server_name != "${CHIMERA_ROUTE_SNI}") { return 404; }
+            client_max_body_size 0;
+            client_body_buffer_size 1m;
+            proxy_http_version 2;
+            proxy_set_header Host $http_host;
+            proxy_set_header Authorization $http_authorization;
+            proxy_pass_header Server;
+            proxy_buffer_size 32k;
+            proxy_buffers 4 32k;
+            proxy_buffering off;
+            proxy_request_buffering off;
+            proxy_next_upstream off;
+            proxy_pass http://127.0.0.1:${CHIMERA_BACKEND_PORT};
+        }
+    }
+}

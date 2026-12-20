@@ -1,9 +1,9 @@
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
-index 0000000..d6422a4
+index 0000000..dbdfed2
 --- /dev/null
 +++ b/infra/conf/hray_chimera_transport_test.go
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,153 @@
 +package conf
 +
 +import (
@@ -96,12 +96,73 @@ index 0000000..d6422a4
 +		t.Fatal("chimeraSettings unexpectedly accepted with xhttp network")
 +	}
 +}
++
++func TestHrayChimeraRoute12AndModeBuild(t *testing.T) {
++	network := TransportProtocol("chimera")
++	alpn := StringList{"h2"}
++	key := "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
++	pin := "0000000000000000000000000000000000000000000000000000000000000000"
++	built, err := (&StreamConfig{
++		Network:  &network,
++		Security: "tls",
++		TLSSettings: &TLSConfig{
++			ServerName:  "entry.example",
++			Fingerprint: "yandex",
++			MinVersion:  "1.2",
++			MaxVersion:  "1.2",
++			ALPN:        &alpn,
++		},
++		ChimeraSettings: &ChimeraConfig{
++			Host:    "entry.example",
++			Path:    "/api/stream/",
++			Mode:    "chimera-16kb",
++			Token:   "secret-token",
++			Route12: &Route12Config{Version: 1, Sni: "max.ru", Key: key, SpkiSha256: []string{pin}, Direct: "full-or-resume", Offer: "browser"},
++		},
++	}).Build()
++	if err != nil {
++		t.Fatal(err)
++	}
++	settings, err := built.GetEffectiveTransportSettings()
++	if err != nil {
++		t.Fatal(err)
++	}
++	config := settings.(*chimera.Config)
++	if config.Mode != "chimera-16kb" {
++		t.Fatalf("mode lost in protobuf: %q", config.Mode)
++	}
++	if config.Route12 == nil || config.Route12.Version != 1 || config.Route12.Sni != "max.ru" ||
++		config.Route12.Key != key || len(config.Route12.SpkiSha256) != 1 || config.Route12.SpkiSha256[0] != pin ||
++		config.Route12.Direct != "full-or-resume" || config.Route12.Offer != "browser" {
++		t.Fatalf("unexpected route12 settings: %+v", config.Route12)
++	}
++	for _, route := range []*Route12Config{
++		{Version: 2, Sni: "max.ru", Key: key},
++		{Version: 1, Sni: "155.212.204.5", Key: key},
++		{Version: 1, Sni: "max.ru", Key: "short"},
++		{Version: 1, Sni: "max.ru", Key: key, Direct: "resume-only"},
++		{Version: 1, Sni: "max.ru", Key: key, Offer: "tls13"},
++		{Version: 1, Sni: "max.ru", Key: key, SpkiSha256: []string{"bad"}},
++	} {
++		_, err := (&StreamConfig{
++			Network:  &network,
++			Security: "tls",
++			TLSSettings: &TLSConfig{
++				ServerName: "entry.example", Fingerprint: "yandex", MinVersion: "1.2", MaxVersion: "1.2", ALPN: &alpn,
++			},
++			ChimeraSettings: &ChimeraConfig{Host: "entry.example", Path: "/api/stream/", Route12: route},
++		}).Build()
++		if err == nil {
++			t.Fatalf("invalid route12 accepted: %+v", route)
++		}
++	}
++}
 diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
 new file mode 100644
-index 0000000..f9f3a1c
+index 0000000..61f33d3
 --- /dev/null
 +++ b/infra/conf/transport_chimera.go
-@@ -0,0 +1,41 @@
+@@ -0,0 +1,65 @@
 +package conf
 +
 +import (
@@ -110,6 +171,17 @@ index 0000000..f9f3a1c
 +	"google.golang.org/protobuf/proto"
 +)
 +
++// Route12Config is the client-side SID-MAC route selection for Chimera.
++// The key is delivered only through an authenticated subscription profile.
++type Route12Config struct {
++	Version    int      `json:"version"`
++	Sni        string   `json:"sni"`
++	Key        string   `json:"key"`
++	SpkiSha256 []string `json:"spkiSha256"`
++	Direct     string   `json:"direct"`
++	Offer      string   `json:"offer"`
++}
++
 +// ChimeraConfig is the user-facing JSON for the standalone Chimera transport.
 +type ChimeraConfig struct {
 +	Host           string            `json:"host"`
@@ -117,11 +189,13 @@ index 0000000..f9f3a1c
 +	Headers        map[string]string `json:"headers"`
 +	Token          string            `json:"token"`
 +	MaxHeaderBytes int32             `json:"maxHeaderBytes"`
++	Mode           string            `json:"mode"`
 +	WebRoot        string            `json:"webRoot"`
 +	IndexFile      string            `json:"indexFile"`
 +	NotFoundFile   string            `json:"notFoundFile"`
 +	ServerHeader   string            `json:"serverHeader"`
 +	RedirectUrl    string            `json:"redirectUrl"`
++	Route12        *Route12Config    `json:"route12"`
 +}
 +
 +// Build implements Buildable.
@@ -132,11 +206,22 @@ index 0000000..f9f3a1c
 +		Headers:        c.Headers,
 +		Token:          c.Token,
 +		MaxHeaderBytes: c.MaxHeaderBytes,
++		Mode:           c.Mode,
 +		WebRoot:        c.WebRoot,
 +		IndexFile:      c.IndexFile,
 +		NotFoundFile:   c.NotFoundFile,
 +		ServerHeader:   c.ServerHeader,
 +		RedirectUrl:    c.RedirectUrl,
++	}
++	if c.Route12 != nil {
++		config.Route12 = &chimera.Route12{
++			Version:    int32(c.Route12.Version),
++			Sni:        c.Route12.Sni,
++			Key:        c.Route12.Key,
++			SpkiSha256: c.Route12.SpkiSha256,
++			Direct:     c.Route12.Direct,
++			Offer:      c.Route12.Offer,
++		}
 +	}
 +	if err := config.Validate(); err != nil {
 +		return nil, errors.New("Failed to build Chimera config.").Base(err)
@@ -1125,10 +1210,10 @@ index 0000000..e12b58d
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..5956de5
+index 0000000..93bc34f
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,181 @@
+@@ -0,0 +1,184 @@
 +package chimera
 +
 +import (
@@ -1280,6 +1365,9 @@ index 0000000..5956de5
 +			}
 +		}
 +	}
++	if err := validateRoute12(c.Route12); err != nil {
++		return err
++	}
 +	return nil
 +}
 +
@@ -1312,10 +1400,10 @@ index 0000000..5956de5
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..460269a
+index 0000000..722c261
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,219 @@
+@@ -0,0 +1,322 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
@@ -1339,6 +1427,90 @@ index 0000000..460269a
 +	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 +)
 +
++type Route12 struct {
++	state         protoimpl.MessageState `protogen:"open.v1"`
++	Version       int32                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
++	Sni           string                 `protobuf:"bytes,2,opt,name=sni,proto3" json:"sni,omitempty"`
++	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
++	SpkiSha256    []string               `protobuf:"bytes,4,rep,name=spki_sha256,json=spkiSha256,proto3" json:"spki_sha256,omitempty"`
++	Direct        string                 `protobuf:"bytes,5,opt,name=direct,proto3" json:"direct,omitempty"`
++	Offer         string                 `protobuf:"bytes,6,opt,name=offer,proto3" json:"offer,omitempty"`
++	unknownFields protoimpl.UnknownFields
++	sizeCache     protoimpl.SizeCache
++}
++
++func (x *Route12) Reset() {
++	*x = Route12{}
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++	ms.StoreMessageInfo(mi)
++}
++
++func (x *Route12) String() string {
++	return protoimpl.X.MessageStringOf(x)
++}
++
++func (*Route12) ProtoMessage() {}
++
++func (x *Route12) ProtoReflect() protoreflect.Message {
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	if x != nil {
++		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
++		if ms.LoadMessageInfo() == nil {
++			ms.StoreMessageInfo(mi)
++		}
++		return ms
++	}
++	return mi.MessageOf(x)
++}
++
++// Deprecated: Use Route12.ProtoReflect.Descriptor instead.
++func (*Route12) Descriptor() ([]byte, []int) {
++	return file_transport_internet_chimera_config_proto_rawDescGZIP(), []int{0}
++}
++
++func (x *Route12) GetVersion() int32 {
++	if x != nil {
++		return x.Version
++	}
++	return 0
++}
++
++func (x *Route12) GetSni() string {
++	if x != nil {
++		return x.Sni
++	}
++	return ""
++}
++
++func (x *Route12) GetKey() string {
++	if x != nil {
++		return x.Key
++	}
++	return ""
++}
++
++func (x *Route12) GetSpkiSha256() []string {
++	if x != nil {
++		return x.SpkiSha256
++	}
++	return nil
++}
++
++func (x *Route12) GetDirect() string {
++	if x != nil {
++		return x.Direct
++	}
++	return ""
++}
++
++func (x *Route12) GetOffer() string {
++	if x != nil {
++		return x.Offer
++	}
++	return ""
++}
++
 +type Config struct {
 +	state          protoimpl.MessageState `protogen:"open.v1"`
 +	Host           string                 `protobuf:"bytes,1,opt,name=host,proto3" json:"host,omitempty"`
@@ -1352,13 +1524,14 @@ index 0000000..460269a
 +	NotFoundFile   string                 `protobuf:"bytes,9,opt,name=not_found_file,json=notFoundFile,proto3" json:"not_found_file,omitempty"`
 +	ServerHeader   string                 `protobuf:"bytes,10,opt,name=server_header,json=serverHeader,proto3" json:"server_header,omitempty"`
 +	RedirectUrl    string                 `protobuf:"bytes,11,opt,name=redirect_url,json=redirectUrl,proto3" json:"redirect_url,omitempty"`
++	Route12        *Route12               `protobuf:"bytes,12,opt,name=route12,proto3" json:"route12,omitempty"`
 +	unknownFields  protoimpl.UnknownFields
 +	sizeCache      protoimpl.SizeCache
 +}
 +
 +func (x *Config) Reset() {
 +	*x = Config{}
-+	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[1]
 +	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 +	ms.StoreMessageInfo(mi)
 +}
@@ -1370,7 +1543,7 @@ index 0000000..460269a
 +func (*Config) ProtoMessage() {}
 +
 +func (x *Config) ProtoReflect() protoreflect.Message {
-+	mi := &file_transport_internet_chimera_config_proto_msgTypes[0]
++	mi := &file_transport_internet_chimera_config_proto_msgTypes[1]
 +	if x != nil {
 +		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 +		if ms.LoadMessageInfo() == nil {
@@ -1383,7 +1556,7 @@ index 0000000..460269a
 +
 +// Deprecated: Use Config.ProtoReflect.Descriptor instead.
 +func (*Config) Descriptor() ([]byte, []int) {
-+	return file_transport_internet_chimera_config_proto_rawDescGZIP(), []int{0}
++	return file_transport_internet_chimera_config_proto_rawDescGZIP(), []int{1}
 +}
 +
 +func (x *Config) GetHost() string {
@@ -1463,11 +1636,26 @@ index 0000000..460269a
 +	return ""
 +}
 +
++func (x *Config) GetRoute12() *Route12 {
++	if x != nil {
++		return x.Route12
++	}
++	return nil
++}
++
 +var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
 +	"\n" +
-+	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\xb8\x03\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x96\x01\n" +
++	"\aRoute12\x12\x18\n" +
++	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x10\n" +
++	"\x03sni\x18\x02 \x01(\tR\x03sni\x12\x10\n" +
++	"\x03key\x18\x03 \x01(\tR\x03key\x12\x1f\n" +
++	"\vspki_sha256\x18\x04 \x03(\tR\n" +
++	"spkiSha256\x12\x16\n" +
++	"\x06direct\x18\x05 \x01(\tR\x06direct\x12\x14\n" +
++	"\x05offer\x18\x06 \x01(\tR\x05offer\"\xfc\x03\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
@@ -1481,7 +1669,8 @@ index 0000000..460269a
 +	"\x0enot_found_file\x18\t \x01(\tR\fnotFoundFile\x12#\n" +
 +	"\rserver_header\x18\n" +
 +	" \x01(\tR\fserverHeader\x12!\n" +
-+	"\fredirect_url\x18\v \x01(\tR\vredirectUrl\x1a:\n" +
++	"\fredirect_url\x18\v \x01(\tR\vredirectUrl\x12B\n" +
++	"\aroute12\x18\f \x01(\v2(.xray.transport.internet.chimera.Route12R\aroute12\x1a:\n" +
 +	"\fHeadersEntry\x12\x10\n" +
 +	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 +	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
@@ -1498,18 +1687,20 @@ index 0000000..460269a
 +	return file_transport_internet_chimera_config_proto_rawDescData
 +}
 +
-+var file_transport_internet_chimera_config_proto_msgTypes = make([]protoimpl.MessageInfo, 2)
++var file_transport_internet_chimera_config_proto_msgTypes = make([]protoimpl.MessageInfo, 3)
 +var file_transport_internet_chimera_config_proto_goTypes = []any{
-+	(*Config)(nil), // 0: xray.transport.internet.chimera.Config
-+	nil,            // 1: xray.transport.internet.chimera.Config.HeadersEntry
++	(*Route12)(nil), // 0: xray.transport.internet.chimera.Route12
++	(*Config)(nil),  // 1: xray.transport.internet.chimera.Config
++	nil,             // 2: xray.transport.internet.chimera.Config.HeadersEntry
 +}
 +var file_transport_internet_chimera_config_proto_depIdxs = []int32{
-+	1, // 0: xray.transport.internet.chimera.Config.headers:type_name -> xray.transport.internet.chimera.Config.HeadersEntry
-+	1, // [1:1] is the sub-list for method output_type
-+	1, // [1:1] is the sub-list for method input_type
-+	1, // [1:1] is the sub-list for extension type_name
-+	1, // [1:1] is the sub-list for extension extendee
-+	0, // [0:1] is the sub-list for field type_name
++	2, // 0: xray.transport.internet.chimera.Config.headers:type_name -> xray.transport.internet.chimera.Config.HeadersEntry
++	0, // 1: xray.transport.internet.chimera.Config.route12:type_name -> xray.transport.internet.chimera.Route12
++	2, // [2:2] is the sub-list for method output_type
++	2, // [2:2] is the sub-list for method input_type
++	2, // [2:2] is the sub-list for extension type_name
++	2, // [2:2] is the sub-list for extension extendee
++	0, // [0:2] is the sub-list for field type_name
 +}
 +
 +func init() { file_transport_internet_chimera_config_proto_init() }
@@ -1523,7 +1714,7 @@ index 0000000..460269a
 +			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 +			RawDescriptor: unsafe.Slice(unsafe.StringData(file_transport_internet_chimera_config_proto_rawDesc), len(file_transport_internet_chimera_config_proto_rawDesc)),
 +			NumEnums:      0,
-+			NumMessages:   2,
++			NumMessages:   3,
 +			NumExtensions: 0,
 +			NumServices:   0,
 +		},
@@ -1537,14 +1728,23 @@ index 0000000..460269a
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..d8b2404
+index 0000000..210940b
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,28 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
 +option go_package = "github.com/xtls/xray-core/transport/internet/chimera";
++
++message Route12 {
++  int32 version = 1;
++  string sni = 2;
++  string key = 3;
++  repeated string spki_sha256 = 4;
++  string direct = 5;
++  string offer = 6;
++}
 +
 +message Config {
 +  string host = 1;
@@ -1558,6 +1758,7 @@ index 0000000..d8b2404
 +  string not_found_file = 9;
 +  string server_header = 10;
 +  string redirect_url = 11;
++  Route12 route12 = 12;
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
@@ -1636,10 +1837,10 @@ index 0000000..25ccf2c
 +func (c *splitConn) SetWriteDeadline(time.Time) error { return nil }
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..70fab79
+index 0000000..7b010fe
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,304 @@
+@@ -0,0 +1,312 @@
 +package chimera
 +
 +import (
@@ -1694,6 +1895,11 @@ index 0000000..70fab79
 +	if tls.GetFingerprint(tlsConfig.Fingerprint) == nil {
 +		return nil, errors.New("chimera: unknown TLS fingerprint")
 +	}
++	if cfg, ok := streamSettings.ProtocolSettings.(*Config); ok && cfg != nil && cfg.Route12 != nil {
++		if tlsConfig.MinVersion != "1.2" || tlsConfig.MaxVersion != "1.2" {
++			return nil, errors.New("chimera route12 requires TLS 1.2 only")
++		}
++	}
 +	return tlsConfig, nil
 +}
 +
@@ -1735,7 +1941,7 @@ index 0000000..70fab79
 +	return ok
 +}
 +
-+func dialStrictTLS(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++func dialStrictTLS(ctx context.Context, dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config, cache utls.ClientSessionCache) (net.Conn, error) {
 +	var raw net.Conn
 +	var err error
@@ -1746,6 +1952,9 @@ index 0000000..70fab79
 +	}
 +	if err != nil {
 +		return nil, err
++	}
++	if cfg != nil && cfg.Route12 != nil {
++		return dialRoute12(ctx, raw, gotlsConfig, cfg.Route12, cache)
 +	}
 +	fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint)
 +	if fingerprint == nil {
@@ -1772,12 +1981,12 @@ index 0000000..70fab79
 +	return client, nil
 +}
 +
-+func newHTTPClient(dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++func newHTTPClient(dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *httpClient {
 +	cache := utls.NewLRUClientSessionCache(8)
 +	transport := &chimerah2.Transport{
-+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *gotls.Config) (net.Conn, error) {
-+			return dialStrictTLS(ctx, dest, streamSettings, tlsConfig, gotlsConfig, cache)
++		DialTLSContext: func(ctx context.Context, network, addr string, cfgTLS *gotls.Config) (net.Conn, error) {
++			return dialStrictTLS(ctx, dest, cfg, streamSettings, tlsConfig, gotlsConfig, cache)
 +		},
 +		IdleConnTimeout: xnet.ConnIdleTimeout,
 +		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
@@ -1793,13 +2002,13 @@ index 0000000..70fab79
 +	return &httpClient{client: client}
 +}
 +
-+func getHTTPClient(dest xnet.Destination, streamSettings *internet.MemoryStreamConfig,
++func getHTTPClient(dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *http.Client {
 +	key := clientKey{settings: streamSettings, dest: dest.String()}
 +	if cached, ok := clientPool.Load(key); ok {
 +		return cached.(*httpClient).client
 +	}
-+	built := newHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
++	built := newHTTPClient(dest, cfg, streamSettings, tlsConfig, gotlsConfig)
 +	actual, _ := clientPool.LoadOrStore(key, built)
 +	return actual.(*httpClient).client
 +}
@@ -1824,7 +2033,7 @@ index 0000000..70fab79
 +	streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config, gotlsConfig *gotls.Config) (stat.Connection, error) {
 +	cache := utls.NewLRUClientSessionCache(8)
 +	dial := func(dialCtx context.Context) (net.Conn, error) {
-+		return dialStrictTLS(dialCtx, dest, streamSettings, tlsConfig, gotlsConfig, cache)
++		return dialStrictTLS(dialCtx, dest, cfg, streamSettings, tlsConfig, gotlsConfig, cache)
 +	}
 +	u := url.URL{
 +		Scheme:   "https",
@@ -1864,7 +2073,7 @@ index 0000000..70fab79
 +	if cfg.GetNormalizedMode() == breakerMode {
 +		return dialBreaker(ctx, dest, cfg, authority, streamSettings, tlsConfig, gotlsConfig)
 +	}
-+	client := getHTTPClient(dest, streamSettings, tlsConfig, gotlsConfig)
++	client := getHTTPClient(dest, cfg, streamSettings, tlsConfig, gotlsConfig)
 +
 +	upReader, upWriter := newUploadPipe()
 +	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -2629,6 +2838,611 @@ index 0000000..c70e6ed
 +
 +func init() {
 +	common.Must(internet.RegisterTransportListener(protocolName, Listen))
++}
+diff --git a/transport/internet/chimera/route12.go b/transport/internet/chimera/route12.go
+new file mode 100644
+index 0000000..0f98599
+--- /dev/null
++++ b/transport/internet/chimera/route12.go
+@@ -0,0 +1,351 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/sha256"
++	gotls "crypto/tls"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"net"
++	"strings"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	"github.com/xtls/xray-core/common/errors"
++)
++
++const (
++	route12Version          = 1
++	route12BucketSeconds    = 30
++	route12DirectFullResume = "full-or-resume"
++	route12OfferBrowser     = "browser"
++	route12OfferNoTLS13     = "no-1.3-offer"
++)
++
++var route12MACLabel = []byte("Hray/route12/v1\x00")
++
++type route12Plan struct {
++	sni        string
++	verifyName string
++	key        []byte
++	pins       [][32]byte
++	offer      string
++	direct     string
++}
++
++func validateRoute12SNI(value string) error {
++	if len(value) == 0 || len(value) > 253 {
++		return errors.New("chimera: route12.sni must be a DNS name")
++	}
++	if strings.ContainsAny(value, " \t\r\n\x00/:*") || strings.HasSuffix(value, ".") {
++		return errors.New("chimera: invalid route12.sni")
++	}
++	if net.ParseIP(value) != nil {
++		return errors.New("chimera: route12.sni must not be an IP address")
++	}
++	labels := strings.Split(value, ".")
++	allNumeric := true
++	for _, label := range labels {
++		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
++			return errors.New("chimera: invalid route12.sni")
++		}
++		for i := 0; i < len(label); i++ {
++			c := label[i]
++			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '-' {
++				return errors.New("chimera: invalid route12.sni")
++			}
++			if c < '0' || c > '9' {
++				allNumeric = false
++			}
++		}
++	}
++	if allNumeric {
++		return errors.New("chimera: route12.sni must not be an IP address")
++	}
++	return nil
++}
++
++func decodeRoute12Bytes32(value string) ([]byte, error) {
++	if value == "" {
++		return nil, errors.New("chimera: empty route12 key")
++	}
++	if len(value) == 64 {
++		if decoded, err := hex.DecodeString(value); err == nil && len(decoded) == 32 {
++			return decoded, nil
++		}
++	}
++	for _, encoding := range []*base64.Encoding{
++		base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding,
++	} {
++		if decoded, err := encoding.DecodeString(value); err == nil && len(decoded) == 32 {
++			return decoded, nil
++		}
++	}
++	return nil, errors.New("chimera: route12 value must encode 32 bytes")
++}
++
++func decodeRoute12Pins(values []string) ([][32]byte, error) {
++	pins := make([][32]byte, 0, len(values))
++	for _, value := range values {
++		decoded, err := decodeRoute12Bytes32(value)
++		if err != nil {
++			return nil, errors.New("chimera: invalid route12 SPKI pin").Base(err)
++		}
++		var pin [32]byte
++		copy(pin[:], decoded)
++		pins = append(pins, pin)
++	}
++	return pins, nil
++}
++
++func validateRoute12(config *Route12) error {
++	if config == nil {
++		return nil
++	}
++	if config.Version != route12Version {
++		return errors.New("chimera: unsupported route12 version")
++	}
++	if err := validateRoute12SNI(config.Sni); err != nil {
++		return err
++	}
++	if _, err := decodeRoute12Bytes32(config.Key); err != nil {
++		return errors.New("chimera: invalid route12.key").Base(err)
++	}
++	if _, err := decodeRoute12Pins(config.SpkiSha256); err != nil {
++		return err
++	}
++	switch config.Direct {
++	case "", route12DirectFullResume:
++	default:
++		return errors.New("chimera: unsupported route12.direct; use full-or-resume")
++	}
++	switch config.Offer {
++	case "", route12OfferBrowser, route12OfferNoTLS13:
++	default:
++		return errors.New("chimera: unsupported route12.offer")
++	}
++	return nil
++}
++
++func parseRoute12Plan(config *Route12, verifyName string) (*route12Plan, error) {
++	if err := validateRoute12(config); err != nil {
++		return nil, err
++	}
++	if config == nil {
++		return nil, nil
++	}
++	verifyName = strings.TrimSuffix(verifyName, ".")
++	if verifyName == "" || verifyName == "*" || strings.ContainsAny(verifyName, "* \t\r\n\x00") {
++		return nil, errors.New("chimera: route12 requires an exact verified server name")
++	}
++	key, err := decodeRoute12Bytes32(config.Key)
++	if err != nil {
++		return nil, err
++	}
++	pins, err := decodeRoute12Pins(config.SpkiSha256)
++	if err != nil {
++		return nil, err
++	}
++	plan := &route12Plan{
++		sni:        config.Sni,
++		verifyName: verifyName,
++		key:        key,
++		pins:       pins,
++		offer:      config.Offer,
++		direct:     config.Direct,
++	}
++	if plan.offer == "" {
++		plan.offer = route12OfferBrowser
++	}
++	if plan.direct == "" {
++		plan.direct = route12DirectFullResume
++	}
++	return plan, nil
++}
++
++// route12ZeroSessionID returns a copy of one exact TLS Handshake ClientHello
++// message with its 32-byte SessionID value cleared. The handshake message
++// header and all extensions remain part of the MAC input.
++func route12ZeroSessionID(raw []byte) ([]byte, error) {
++	if len(raw) < 71 || raw[0] != 1 {
++		return nil, errors.New("chimera: route12 ClientHello has no handshake header")
++	}
++	messageLen := 4 + int(raw[1])<<16 + int(raw[2])<<8 + int(raw[3])
++	if messageLen != len(raw) || raw[38] != 32 {
++		return nil, errors.New("chimera: route12 requires a 32-byte SessionID")
++	}
++	cleared := bytes.Clone(raw)
++	clear(cleared[39:71])
++	return cleared, nil
++}
++
++func route12Tag(key []byte, bucket int64, clearedHello []byte) []byte {
++	h := hmac.New(sha256.New, key)
++	h.Write(route12MACLabel)
++	h.Write(binary.BigEndian.AppendUint64(nil, uint64(bucket)))
++	h.Write(clearedHello)
++	return h.Sum(nil)
++}
++
++func route12SignClientHello(client *utls.UConn, key []byte, now time.Time) ([]byte, error) {
++	if client == nil || client.HandshakeState.Hello == nil {
++		return nil, errors.New("chimera: route12 ClientHello was not built")
++	}
++	hello := client.HandshakeState.Hello
++	cleared, err := route12ZeroSessionID(hello.Raw)
++	if err != nil {
++		return nil, err
++	}
++	tag := route12Tag(key, now.Unix()/route12BucketSeconds, cleared)
++	hello.SessionId = tag
++	copy(cleared[39:71], tag)
++	if err := client.MarshalClientHello(); err != nil {
++		return nil, errors.New("chimera: failed to marshal route12 ClientHello").Base(err)
++	}
++	if !bytes.Equal(cleared, hello.Raw) {
++		return nil, errors.New("chimera: route12 ClientHello changed outside SessionID")
++	}
++	return bytes.Clone(hello.Raw), nil
++}
++
++func route12HelloSpec() *utls.ClientHelloSpec {
++	return &utls.ClientHelloSpec{
++		TLSVersMin: utls.VersionTLS12,
++		TLSVersMax: utls.VersionTLS12,
++		CipherSuites: []uint16{
++			utls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
++			utls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
++		},
++		Extensions: []utls.TLSExtension{
++			&utls.SNIExtension{},
++			&utls.ExtendedMasterSecretExtension{},
++			&utls.RenegotiationInfoExtension{Renegotiation: utls.RenegotiateNever},
++			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256}},
++			&utls.SupportedPointsExtension{SupportedPoints: []byte{0}},
++			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
++				utls.PSSWithSHA256, utls.PKCS1WithSHA256, utls.ECDSAWithP256AndSHA256,
++			}},
++			&utls.SessionTicketExtension{},
++			&utls.ALPNExtension{AlpnProtocols: []string{"h2"}},
++			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS12}},
++		},
++	}
++}
++
++func verifyRoute12Pins(state utls.ConnectionState, pins [][32]byte) error {
++	if len(state.VerifiedChains) == 0 || len(state.PeerCertificates) == 0 {
++		return errors.New("chimera: route12 requires standard certificate verification")
++	}
++	if len(pins) == 0 {
++		return nil
++	}
++	got := sha256.Sum256(state.PeerCertificates[0].RawSubjectPublicKeyInfo)
++	for _, pin := range pins {
++		if hmac.Equal(got[:], pin[:]) {
++			return nil
++		}
++	}
++	return errors.New("chimera: route12 server SPKI pin mismatch")
++}
++
++func newRoute12UClient(raw net.Conn, gotlsConfig *gotls.Config, plan *route12Plan, cache utls.ClientSessionCache) (*utls.UConn, error) {
++	if gotlsConfig == nil || gotlsConfig.InsecureSkipVerify {
++		return nil, errors.New("chimera: route12 requires standard certificate verification")
++	}
++	if gotlsConfig.KeyLogWriter != nil {
++		return nil, errors.New("chimera: route12 does not allow TLS key logging")
++	}
++	if gotlsConfig.VerifyConnection != nil {
++		return nil, errors.New("chimera: route12 does not support a custom VerifyConnection callback")
++	}
++	if len(gotlsConfig.Certificates) != 0 || gotlsConfig.GetClientCertificate != nil {
++		return nil, errors.New("chimera: route12 does not support client certificates")
++	}
++	nextProtos := gotlsConfig.NextProtos
++	if len(nextProtos) == 0 {
++		nextProtos = []string{"h2"}
++	}
++	config := &utls.Config{
++		Rand:                       gotlsConfig.Rand,
++		RootCAs:                    gotlsConfig.RootCAs,
++		NextProtos:                 append([]string(nil), nextProtos...),
++		ServerName:                 plan.sni,
++		InsecureSkipVerify:         false,
++		InsecureServerNameToVerify: plan.verifyName,
++		SessionTicketsDisabled:     gotlsConfig.SessionTicketsDisabled,
++		VerifyPeerCertificate:      gotlsConfig.VerifyPeerCertificate,
++		ClientSessionCache:         cache,
++	}
++	if cache != nil {
++		config.SessionTicketsDisabled = false
++	}
++	config.VerifyConnection = func(state utls.ConnectionState) error {
++		return verifyRoute12Pins(state, plan.pins)
++	}
++	var client *utls.UConn
++	if plan.offer == route12OfferNoTLS13 {
++		client = utls.UClient(raw, config, utls.HelloCustom)
++		if err := client.ApplyPreset(route12HelloSpec()); err != nil {
++			return nil, errors.New("chimera: failed to build no-1.3-offer ClientHello").Base(err)
++		}
++	} else {
++		client = utls.UClient(raw, config, utls.HelloChrome_155)
++	}
++	if err := client.BuildHandshakeState(); err != nil {
++		return nil, errors.New("chimera: failed to build route12 ClientHello").Base(err)
++	}
++	return client, nil
++}
++
++func validateRoute12Handshake(client *utls.UConn, plan *route12Plan) error {
++	if client == nil {
++		return errors.New("chimera: route12 handshake missing")
++	}
++	state := client.ConnectionState()
++	if !state.HandshakeComplete || state.Version != gotls.VersionTLS12 ||
++		state.NegotiatedProtocol != "h2" {
++		return errors.New("chimera: route12 requires TLS 1.2 and h2, got ",
++			gotls.VersionName(state.Version), " alpn ", state.NegotiatedProtocol)
++	}
++	if err := verifyRoute12Pins(state, plan.pins); err != nil {
++		return err
++	}
++	hello := client.HandshakeState.ServerHello
++	if hello == nil || !hello.ExtendedMasterSecret {
++		return errors.New("chimera: route12 requires extended master secret")
++	}
++	if state.DidResume && len(state.PeerCertificates) == 0 {
++		return errors.New("chimera: route12 resumption lost verified certificate state")
++	}
++	return nil
++}
++
++func dialRoute12(ctx context.Context, raw net.Conn, gotlsConfig *gotls.Config, config *Route12,
++	cache utls.ClientSessionCache) (net.Conn, error) {
++	plan, err := parseRoute12Plan(config, gotlsConfig.ServerName)
++	if err != nil {
++		raw.Close()
++		return nil, err
++	}
++	client, err := newRoute12UClient(raw, gotlsConfig, plan, cache)
++	if err != nil {
++		raw.Close()
++		return nil, err
++	}
++	if _, err := route12SignClientHello(client, plan.key, time.Now()); err != nil {
++		raw.Close()
++		return nil, err
++	}
++	if err := client.HandshakeContext(ctx); err != nil {
++		raw.Close()
++		return nil, err
++	}
++	if err := validateRoute12Handshake(client, plan); err != nil {
++		raw.Close()
++		return nil, err
++	}
++	return client, nil
++}
+diff --git a/transport/internet/chimera/route12_test.go b/transport/internet/chimera/route12_test.go
+new file mode 100644
+index 0000000..ee39991
+--- /dev/null
++++ b/transport/internet/chimera/route12_test.go
+@@ -0,0 +1,242 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/sha256"
++	gotls "crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/base64"
++	"encoding/binary"
++	"encoding/hex"
++	"io"
++	"math/big"
++	"net"
++	"slices"
++	"testing"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++)
++
++func route12TestCertificate(t *testing.T) (gotls.Certificate, *x509.CertPool, string) {
++	t.Helper()
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	tmpl := &x509.Certificate{
++		SerialNumber:          big.NewInt(1),
++		Subject:               pkix.Name{CommonName: "entry.test"},
++		NotBefore:             time.Now().Add(-time.Hour),
++		NotAfter:              time.Now().Add(time.Hour),
++		DNSNames:              []string{"entry.test"},
++		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
++		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
++		BasicConstraintsValid: true,
++		IsCA:                  true,
++	}
++	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	cert, err := x509.ParseCertificate(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool := x509.NewCertPool()
++	pool.AddCert(cert)
++	pin := sha256.Sum256(cert.RawSubjectPublicKeyInfo)
++	return gotls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: cert}, pool, hex.EncodeToString(pin[:])
++}
++
++func TestHrayRoute12ValidateAndSign(t *testing.T) {
++	key := bytes.Repeat([]byte{7}, 32)
++	keyString := base64.RawURLEncoding.EncodeToString(key)
++	pin := hex.EncodeToString(bytes.Repeat([]byte{3}, 32))
++	config := &Route12{Version: 1, Sni: "max.ru", Key: keyString, SpkiSha256: []string{pin}, Direct: "full-or-resume", Offer: "browser"}
++	if err := validateRoute12(config); err != nil {
++		t.Fatalf("valid route12 rejected: %v", err)
++	}
++	plan, err := parseRoute12Plan(config, "entry.test")
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, offer := range []string{"browser", "no-1.3-offer"} {
++		clientConn, peer := net.Pipe()
++		defer clientConn.Close()
++		defer peer.Close()
++		plan.offer = offer
++		ucfg := &utls.Config{ServerName: plan.sni, InsecureServerNameToVerify: plan.verifyName}
++		var client *utls.UConn
++		if offer == "no-1.3-offer" {
++			client = utls.UClient(clientConn, ucfg, utls.HelloCustom)
++			if err := client.ApplyPreset(route12HelloSpec()); err != nil {
++				t.Fatal(err)
++			}
++		} else {
++			client = utls.UClient(clientConn, ucfg, utls.HelloChrome_155)
++		}
++		if err := client.BuildHandshakeState(); err != nil {
++			t.Fatal(err)
++		}
++		raw, err := route12SignClientHello(client, plan.key, time.Unix(3000, 0))
++		if err != nil {
++			t.Fatal(err)
++		}
++		hello := utls.UnmarshalClientHello(raw)
++		if hello == nil || hello.ServerName != "max.ru" || len(hello.SessionId) != 32 {
++			t.Fatalf("unexpected ClientHello: %+v", hello)
++		}
++		cleared, err := route12ZeroSessionID(raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		want := route12Tag(key, 100, cleared)
++		if !hmac.Equal(hello.SessionId, want) {
++			t.Fatal("SID-MAC mismatch")
++		}
++		if offer == "browser" {
++			found13 := false
++			for _, version := range hello.SupportedVersions {
++				if version == 0x0304 {
++					found13 = true
++				}
++			}
++			if !found13 || len(hello.KeyShares) == 0 {
++				t.Fatal("browser offer lost TLS 1.3 proposal or key_share")
++			}
++		} else if len(hello.KeyShares) != 0 || !slices.Equal(hello.SupportedVersions, []uint16{0x0303}) {
++			t.Fatal("no-1.3-offer leaked TLS 1.3 offer")
++		}
++		tampered := bytes.Clone(raw)
++		tampered[len(tampered)-1] ^= 1
++		if hmac.Equal(hello.SessionId, route12Tag(key, 100, mustZero(t, tampered))) {
++			t.Fatal("tampered ClientHello still matched")
++		}
++	}
++}
++
++func mustZero(t *testing.T, raw []byte) []byte {
++	t.Helper()
++	cleared, err := route12ZeroSessionID(raw)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return cleared
++}
++
++func TestHrayRoute12Handshake(t *testing.T) {
++	cert, roots, pin := route12TestCertificate(t)
++	key := bytes.Repeat([]byte{9}, 32)
++	keyString := base64.RawURLEncoding.EncodeToString(key)
++	for _, offer := range []string{"browser", "no-1.3-offer"} {
++		t.Run(offer, func(t *testing.T) {
++			clientRaw, serverRaw := net.Pipe()
++			defer clientRaw.Close()
++			defer serverRaw.Close()
++			done := make(chan error, 1)
++			go func() {
++				defer serverRaw.Close()
++				_ = serverRaw.SetDeadline(time.Now().Add(5 * time.Second))
++				header := make([]byte, 5)
++				if _, err := io.ReadFull(serverRaw, header); err != nil {
++					done <- err
++					return
++				}
++				length := int(binary.BigEndian.Uint16(header[3:5]))
++				record := make([]byte, 5+length)
++				copy(record, header)
++				if _, err := io.ReadFull(serverRaw, record[5:]); err != nil {
++					done <- err
++					return
++				}
++				hello := utls.UnmarshalClientHello(record[5:])
++				if hello == nil || hello.ServerName != "max.ru" {
++					done <- io.ErrUnexpectedEOF
++					return
++				}
++				cleared, err := route12ZeroSessionID(record[5:])
++				if err != nil {
++					done <- err
++					return
++				}
++				if !hmac.Equal(hello.SessionId, route12Tag(key, time.Now().Unix()/30, cleared)) &&
++					!hmac.Equal(hello.SessionId, route12Tag(key, time.Now().Unix()/30-1, cleared)) &&
++					!hmac.Equal(hello.SessionId, route12Tag(key, time.Now().Unix()/30+1, cleared)) {
++					done <- io.ErrUnexpectedEOF
++					return
++				}
++				replay := &route12ReplayConn{Conn: serverRaw, prefix: record}
++				server := gotls.Server(replay, &gotls.Config{
++					MinVersion:   gotls.VersionTLS12,
++					MaxVersion:   gotls.VersionTLS12,
++					Certificates: []gotls.Certificate{cert},
++					NextProtos:   []string{"h2"},
++					CipherSuites: []uint16{gotls.TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256},
++				})
++				if err := server.Handshake(); err != nil {
++					done <- err
++					return
++				}
++				buf := make([]byte, 4)
++				_, err = io.ReadFull(server, buf)
++				if err == nil && string(buf) != "ping" {
++					err = io.ErrUnexpectedEOF
++				}
++				if err == nil {
++					_, err = server.Write([]byte("pong"))
++				}
++				done <- err
++			}()
++			gotlsConfig := &gotls.Config{
++				ServerName: "entry.test",
++				RootCAs:    roots,
++				NextProtos: []string{"h2"},
++				MinVersion: gotls.VersionTLS12,
++				MaxVersion: gotls.VersionTLS12,
++			}
++			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++			defer cancel()
++			conn, err := dialRoute12(ctx, clientRaw, gotlsConfig, &Route12{
++				Version: 1, Sni: "max.ru", Key: keyString, SpkiSha256: []string{pin}, Offer: offer,
++			}, utls.NewLRUClientSessionCache(4))
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			uconn := conn.(*utls.UConn)
++			if uconn.ConnectionState().Version != gotls.VersionTLS12 || uconn.ConnectionState().NegotiatedProtocol != "h2" {
++				t.Fatalf("unexpected state: %+v", uconn.ConnectionState())
++			}
++			if _, err := conn.Write([]byte("ping")); err != nil {
++				t.Fatal(err)
++			}
++			buf := make([]byte, 4)
++			if _, err := io.ReadFull(conn, buf); err != nil || string(buf) != "pong" {
++				t.Fatalf("echo = %q, %v", buf, err)
++			}
++			if err := <-done; err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++}
++
++type route12ReplayConn struct {
++	net.Conn
++	prefix []byte
++}
++
++func (c *route12ReplayConn) Read(p []byte) (int, error) {
++	if len(c.prefix) != 0 {
++		n := copy(p, c.prefix)
++		c.prefix = c.prefix[n:]
++		return n, nil
++	}
++	return c.Conn.Read(p)
 +}
 diff --git a/transport/internet/chimera/static.go b/transport/internet/chimera/static.go
 new file mode 100644

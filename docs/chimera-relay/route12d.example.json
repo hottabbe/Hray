@@ -1,0 +1,33 @@
+{
+  "listen": "0.0.0.0:443",
+  "handshakeTimeout": "2s",
+  "dialTimeout": "2s",
+  "serverHelloTimeout": "5s",
+  "maxRecords": 16,
+  "maxClientHelloBytes": 86016,
+  "maxMessageBytes": 65536,
+  "maxPending": 256,
+  "routes": [
+    {
+      "sni": "max.ru",
+      "target": "155.212.204.5:443",
+      "local": "127.0.0.1:18443",
+      "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
+      "direct": "full-or-resume"
+    },
+    {
+      "sni": "vk.ru",
+      "target": "87.240.132.72:443",
+      "local": "127.0.0.1:18444",
+      "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
+      "direct": "full-or-resume"
+    },
+    {
+      "sni": "vkvideo.ru",
+      "target": "87.240.129.133:443",
+      "local": "127.0.0.1:18445",
+      "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
+      "direct": "full-or-resume"
+    }
+  ]
+}

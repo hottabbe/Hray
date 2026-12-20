@@ -2,6 +2,102 @@ package dev.xrayvpn.profiles
 
 import dev.xrayvpn.profiles.StrictSubscriptionJson.Number
 import dev.xrayvpn.profiles.StrictSubscriptionJson.Object
+import java.util.Base64
+
+/**
+ * Client-side SID-MAC route selection for Chimera (TLS 1.2 only).
+ * The route key and pins are subscription secrets and are never displayed.
+ */
+data class Route12Settings(
+    val version: Int = 1,
+    val sni: String,
+    val key: String,
+    val spkiSha256: List<String> = emptyList(),
+    val direct: String = "full-or-resume",
+    val offer: String = "browser",
+) {
+    init {
+        require(version == 1)
+        require(validSni(sni))
+        require(decode32(key))
+        require(spkiSha256.size <= 16 && spkiSha256.all { decode32(it) })
+        require(direct.isEmpty() || direct == "full-or-resume")
+        require(offer.isEmpty() || offer in OFFERS)
+    }
+
+    internal fun signature(): String = listOf(
+        version.toString(), sni, key, direct, offer, spkiSha256.joinToString(","),
+    ).joinToString("\u0000")
+
+    fun toJsonFields(): Map<String, Any> = buildMap {
+        put("version", version)
+        put("sni", sni)
+        put("key", key)
+        if (spkiSha256.isNotEmpty()) put("spkiSha256", spkiSha256)
+        if (direct.isNotEmpty()) put("direct", direct)
+        if (offer.isNotEmpty()) put("offer", offer)
+    }
+
+    override fun toString(): String = "Route12Settings([redacted])"
+
+    companion object {
+        internal val OFFERS = setOf("browser", "no-1.3-offer")
+        private val LABEL = Regex("[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+        private val B64_URL = Regex("[A-Za-z0-9_-]{43}=?")
+        private val B64_STD = Regex("[A-Za-z0-9+/]{43}=?")
+        private val HEX = Regex("[0-9a-fA-F]{64}")
+
+        private fun decode32(value: String): Boolean {
+            if (HEX.matches(value)) return true
+            if (!B64_URL.matches(value) && !B64_STD.matches(value)) return false
+            val decoder = if ('-' in value || '_' in value) Base64.getUrlDecoder() else Base64.getDecoder()
+            return try {
+                decoder.decode(value).size == 32
+            } catch (_: IllegalArgumentException) {
+                false
+            }
+        }
+
+        private fun validSni(value: String): Boolean {
+            if (value.isEmpty() || value.length > 253 || value.endsWith(".")) return false
+            if (value.split('.').any { !LABEL.matches(it) }) return false
+            return value.any { it !in '0'..'9' && it != '.' }
+        }
+
+        internal fun read(value: Object?): Route12Settings? = value?.let { obj ->
+            val allowed = setOf("version", "sni", "key", "spkiSha256", "direct", "offer")
+            if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
+            fun text(key: String): String = when (val raw = obj.fields[key]) {
+                null -> ""
+                is String -> raw
+                else -> throw UnsupportedXhttp
+            }
+            val version = when (val raw = obj.fields["version"]) {
+                null -> 1
+                is Number -> raw.literal.toIntOrNull() ?: throw UnsupportedXhttp
+                is String -> raw.toIntOrNull() ?: throw UnsupportedXhttp
+                else -> throw UnsupportedXhttp
+            }
+            val pins = when (val raw = obj.fields["spkiSha256"]) {
+                null -> emptyList()
+                is List<*> -> raw.map { it as? String ?: throw UnsupportedXhttp }
+                else -> throw UnsupportedXhttp
+            }
+            try {
+                Route12Settings(
+                    version = version,
+                    sni = text("sni"),
+                    key = text("key"),
+                    spkiSha256 = pins,
+                    direct = text("direct").ifEmpty { "full-or-resume" },
+                    offer = text("offer").ifEmpty { "browser" },
+                )
+            } catch (_: IllegalArgumentException) {
+                throw UnsupportedXhttp
+            }
+        }
+    }
+}
 
 /**
  * Client-side settings of the standalone Chimera HTTPS transport.
@@ -14,6 +110,7 @@ data class ChimeraSettings(
     val maxHeaderBytes: Int = 0,
     val mode: String = "",
     val allowTls13: Boolean = false,
+    val route12: Route12Settings? = null,
 ) {
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
@@ -22,21 +119,29 @@ data class ChimeraSettings(
         require(bearerToken.isEmpty() || BEARER_TOKEN.matches(bearerToken))
         require(maxHeaderBytes in 0..1_048_576)
         require(mode.isEmpty() || mode in MODES)
+        require(route12 == null || !allowTls13)
     }
 
     internal val isEmpty: Boolean
-        get() = host.isEmpty() && path == "/" && bearerToken.isEmpty() && maxHeaderBytes == 0
+        get() = host.isEmpty() && path == "/" && bearerToken.isEmpty() && maxHeaderBytes == 0 &&
+            mode.isEmpty() && !allowTls13 && route12 == null
 
     internal fun wireFields(): Map<String, Any> = buildMap {
         if (host.isNotEmpty()) put("host", host)
         if (path.isNotEmpty()) put("path", path)
         if (bearerToken.isNotEmpty()) put("token", bearerToken)
         if (maxHeaderBytes > 0) put("maxHeaderBytes", maxHeaderBytes)
+        if (mode.isNotEmpty()) put("mode", mode)
+        route12?.let { put("route12", it.toJsonFields()) }
     }
 
-    internal fun signature(): String = listOf(host, path, bearerToken, maxHeaderBytes).joinToString("\u0000") +
-        if (mode.isEmpty()) "" else "\u0000$mode" +
-        if (!allowTls13) "" else "\u0000tls13"
+    internal fun signature(): String {
+        val base = listOf(
+            host, path, bearerToken, maxHeaderBytes.toString(), mode, allowTls13.toString(),
+            route12?.signature().orEmpty(),
+        ).joinToString("\u0000")
+        return base
+    }
 
     override fun toString(): String = "ChimeraSettings([redacted])"
 
@@ -45,7 +150,7 @@ data class ChimeraSettings(
         internal val MODES = setOf("stream-one", "chimera-16kb")
 
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
-            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13")
+            val allowed = setOf("host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13", "route12")
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
@@ -69,6 +174,10 @@ data class ChimeraSettings(
                 is Boolean -> raw
                 else -> throw UnsupportedXhttp
             }
+            val route12 = obj.fields["route12"]?.let { raw ->
+                (raw as? Object) ?: throw UnsupportedXhttp
+            }?.let { Route12Settings.read(it) }
+            if (route12 != null && allowTls13) throw UnsupportedXhttp
             val path = text("path").ifEmpty { "/" }
             if (path.length > 2048 || !path.startsWith("/") || path.startsWith("//") || path.any { it.isISOControl() }) {
                 throw UnsupportedXhttp
@@ -76,7 +185,7 @@ data class ChimeraSettings(
             try {
                 ChimeraSettings(host = text("host"), path = path,
                     bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes,
-                    mode = text("mode"), allowTls13 = allowTls13)
+                    mode = text("mode"), allowTls13 = allowTls13, route12 = route12)
             } catch (_: IllegalArgumentException) {
                 throw UnsupportedXhttp
             }
