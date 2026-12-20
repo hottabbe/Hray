@@ -277,6 +277,7 @@ object SubscriptionParser {
             (webSocketHeartbeatSeconds != 0 && transport != VlessTransport.WEBSOCKET)
         ) return null
         val effectiveChimera = if (transport == VlessTransport.CHIMERA) {
+            if (chimeraSettings?.route12?.acceptsEndpoint(port, serverName, transportHost) == false) return null
             ChimeraSettings(
                 host = transportHost,
                 path = transportPath,

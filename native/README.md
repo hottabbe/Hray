@@ -28,6 +28,11 @@ On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the ou
 
 [The Yandex fingerprint patch](hray-yandex-fingerprint.patch) pins `fp=yandex` to uTLS `HelloChrome_155`. All 20 initial TCP ClientHellos from Yandex Browser Android 26.12.1.118, installed from Google Play and captured at a local endpoint, matched the normalized preset. The comparison covered ordered ciphers and signature algorithms, key-share groups and lengths, ALPN, ALPS, Trust Anchor IDs and GREASE ECH. The browser randomized extension order in every sample. The older `HelloChrome_133` preset did not match. This covers the measured initial TCP handshake; it does not describe QUIC or session resumption.
 
+The route12 `resume-only` profile uses the same verified name on the ticket
+listener and the direct TLS 1.2 connection. It requires a paired server
+configuration; see [bootstrap and session policy](../docs/CHIMERA_ROUTE12.md#первый-билет-и-resume-only).
+Only terminal route12 resumption errors opt out of Xray's outer dial retries.
+
 | File | SHA-256 |
 | --- | --- |
 | `libxray-android.zip` (matches GitHub release digest) | `1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48` |
@@ -49,6 +54,7 @@ On Android, `XrayConfig` sets the default `tcpUserTimeout` to 8,000 ms on the ou
 | Hray patched `libXray.aar` with optional `chimera` TLS 1.3/H2 and session resumption (Go 1.27.3, NDK 29.0.14206865) | `815f531e79f2c4c00c3645fdbeb1763f4307b0217f94ee8290908f7d038be821` |
 | Hray patched `libXray.aar` with standalone `chimera` server-side 16 KiB downlink batching (Go 1.27.3, NDK 29.0.14206865) | `570f45bae226b627898b982439a9bfebfcdf2a9edca9c5bdb1ee7fdbd25ffe38` |
 | Hray patched `libXray.aar` with active-probe hardening and server-side `redirectUrl` fallback (Go 1.27.3, NDK 29.0.14206865) | `ea3b8cbd07f7f36a7a2276d4798e8b908eaace20c41064babfc963c2138e44a6` |
+| Hray patched `libXray.aar` with route12 single-name verification and TLS 1.2 ticket bootstrap (Go 1.27.3, NDK 29.0.14206865) | `8cbff6b89fca01d2ca67e1067a2a83dd825f57fdbfd9af6fcbffab318e6b3de4` |
 
 Restore the **unmodified** baseline with `bash native/fetch-libxray.sh`. A byte-for-byte reproducible build is not claimed. See the [upstream recipe](https://github.com/XTLS/libXray/blob/v26.11.9/README.md#build). libXray is MIT; Xray-core is MPL-2.0. See the corresponding licenses in this directory and the [exact Xray-core source](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0).
 

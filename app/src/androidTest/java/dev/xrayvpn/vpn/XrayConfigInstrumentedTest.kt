@@ -210,6 +210,25 @@ class XrayConfigInstrumentedTest {
             .getJSONObject("streamSettings").getJSONObject("tlsSettings")
         assertFalse(noTicketsTls.getBoolean("enableSessionResumption"))
         assertEquals("1.2", noTicketsTls.getString("maxVersion"))
+        val route = dev.xrayvpn.profiles.Route12Settings(
+            sni = "relay.example", key = "11".repeat(32), spkiSha256 = listOf("22".repeat(32)),
+            direct = "resume-only", bootstrapPort = 8443, ticketMaxUses = 2,
+            ticketMaxAgeSeconds = 120, requireSameName = true,
+        )
+        val resumed = endpoint.copy(
+            serverName = route.sni, chimeraSettings = requireNotNull(endpoint.chimeraSettings).copy(route12 = route),
+        )
+        val resumedStream = JSONObject(XrayConfig.create(resumed)).proxy().getJSONObject("streamSettings")
+        val policy = resumedStream.getJSONObject("chimeraSettings").getJSONObject("route12")
+        assertEquals(8443, policy.getInt("bootstrapPort"))
+        assertEquals(2, policy.getInt("ticketMaxUses"))
+        assertEquals(120, policy.getInt("ticketMaxAgeSeconds"))
+        assertTrue(policy.getBoolean("requireSameName"))
+        assertEquals(route.spkiSha256.single(), policy.getJSONArray("spkiSha256").getString(0))
+        assertEquals("1.2", resumedStream.getJSONObject("tlsSettings").getString("maxVersion"))
+        assertThrows(IllegalArgumentException::class.java) {
+            XrayConfig.create(resumed.copy(port = route.bootstrapPort))
+        }
         assertFalse(stream.getJSONObject("sockopt").has("dialerProxy"))
         assertThrows(IllegalArgumentException::class.java) {
             XrayConfig.create(endpoint.copy(alpn = listOf("h3")))

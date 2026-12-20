@@ -116,11 +116,16 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	_ = client.SetReadDeadline(time.Time{})
+	// Only a complete, bounded ClientHello can reach this point. Let an
+	// explicitly configured default TLS virtual host handle parse errors;
+	// never use a partially parsed SNI, route key or private listener.
 	hello, err := parseClientHello(raw)
-	if err != nil {
+	var rt *route
+	if err == nil {
+		rt = d.cfg.routes[normalizeSNI(hello.SNI)]
+	} else if !d.cfg.fallbackMalformed {
 		return
 	}
-	rt := d.cfg.routes[normalizeSNI(hello.SNI)]
 	backend := d.cfg.fallbackTarget
 	if rt != nil {
 		backend = rt.target
@@ -258,9 +263,10 @@ func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
 // offset advances only over complete records. pending holds a handshake
 // fragment across records, independently of how TCP split the flight.
 type serverFlight struct {
-	offset   int
-	pending  []byte
-	sawHello bool
+	offset    int
+	pending   []byte
+	sawHello  bool
+	sawTicket bool
 }
 
 func (s *serverFlight) inspect(wire []byte, hello *clientHello, resumeOnly bool) (bool, error) {
@@ -325,6 +331,11 @@ func (s *serverFlight) inspect(wire []byte, hello *clientHello, resumeOnly bool)
 			if msg[0] != 4 { // NewSessionTicket is allowed before CCS
 				return false, fmt.Errorf("route12d: full handshake message %d rejected in resume-only mode", msg[0])
 			}
+			// RFC 5077 §3.3: lifetime hint (4), ticket length (2), ticket.
+			if s.sawTicket || len(msg) < 10 || int(binary.BigEndian.Uint16(msg[8:10])) != len(msg)-10 {
+				return false, errors.New("route12d: malformed or duplicate NewSessionTicket")
+			}
+			s.sawTicket = true
 		}
 	}
 }

@@ -449,6 +449,7 @@ internal object XrayJsonSubscription {
                 val tls = obj("tlsSettings")
                 val resume = tls == null || "enableSessionResumption" !in tls.fields ||
                     tls.bool("enableSessionResumption")
+                checkSupported(settings.route12?.resumeOnly != true || resume)
                 readChimeraSettings(settings.copy(enableSessionResumption = resume))
             }
             "grpc" -> {

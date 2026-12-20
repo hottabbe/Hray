@@ -81,6 +81,79 @@ func TestInvalidServerNegotiation(t *testing.T) {
 	}
 }
 
+func TestResumeOnlyTicketFraming(t *testing.T) {
+	h, _ := fragmentedHello(t)
+	gate := responseGate{hello: h, resumeOnly: true}
+	ticket := recordOf(22, []byte{4, 0, 0, 7, 0, 0, 0, 1, 0, 1, 1})
+	bad := bytes.Clone(ticket)
+	bad[len(bad)-2] = 2
+	for _, invalid := range [][]byte{bad, append(bytes.Clone(ticket), ticket...), recordOf(22, []byte{4, 0, 0, 0})} {
+		wire := append(serverHelloRecord(t, h.SessionID, true), invalid...)
+		wire = append(wire, recordOf(20, []byte{1})...)
+		var out bytes.Buffer
+		err := gate.forwardHello(&out, flightReader{src: bytes.NewReader(wire), step: 3})
+		if err == nil || out.Len() != 0 {
+			t.Fatalf("released %d bytes for invalid ticket", out.Len())
+		}
+	}
+}
+
+func TestPublicParseErrorFallback(t *testing.T) {
+	origin, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer origin.Close()
+	config := Config{Listen: "127.0.0.1:443", MaxPending: 1, FallbackMalformed: true,
+		Routes: []RouteConfig{{
+			SNI: "entry.test", Target: origin.Addr().String(), Local: "127.0.0.1:0",
+			Key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+		}}}
+	if _, err := buildRuntimeConfig(config); err == nil {
+		t.Fatal("enabled error forwarding without a default site")
+	}
+	config.FallbackSNI = "entry.test"
+	rc, err := buildRuntimeConfig(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := newDispatcher(rc)
+	msg := testHello(t, "entry.test", make([]byte, 32), true, nil)[5:]
+	msg[len(msg)-5] = 1 // malformed supported_versions after the known SNI
+	tag, err := route12MAC(rc.routes["entry.test"], time.Now().Unix()/route12BucketWindow, msg, 39, 32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(msg[39:71], tag)
+	wire := append(recordOf(22, msg[:2]), recordOf(22, msg[2:])...)
+	client := runDispatcherClient(t, d, wire)
+	defer client.Close()
+	origin.SetDeadline(time.Now().Add(2 * time.Second))
+	server, err := origin.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.SetDeadline(time.Now().Add(2 * time.Second))
+	got := make([]byte, len(wire))
+	if _, err := io.ReadFull(server, got); err != nil || !bytes.Equal(got, wire) {
+		t.Fatal("origin did not receive the exact fragmented Hello")
+	}
+	alert := recordOf(21, []byte{2, 50})
+	if _, err := server.Write(alert); err != nil {
+		t.Fatal(err)
+	}
+	if err := server.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(client); err != nil || !bytes.Equal(got, alert) {
+		t.Fatal("did not preserve the origin's alert and FIN")
+	}
+	if len(d.seen) != 0 {
+		t.Fatal("tried to authenticate a malformed Hello")
+	}
+}
+
 func TestDispatcherCancellation(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

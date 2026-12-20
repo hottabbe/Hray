@@ -76,18 +76,55 @@ class Route12SettingsTest {
     }
 
     @Test
+    fun resumeOnlyRequiresASeparatePortTicketsAndOneVerifiedName() {
+        val body = """
+            {"outbounds":[{"tag":"proxy","protocol":"vless",
+              "settings":{"address":"entry.test","port":443,
+                "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
+              "streamSettings":{"network":"chimera","security":"tls",
+                "tlsSettings":{"serverName":"entry.test","enableSessionResumption":true},
+                "chimeraSettings":{"host":"entry.test:443","path":"/stream/",
+                  "route12":{"sni":"entry.test","key":"$key","direct":"resume-only",
+                    "bootstrapPort":8443,"ticketMaxUses":4,"ticketMaxAgeSeconds":240}}}}]}
+        """.trimIndent()
+        val profile = SubscriptionParser.parse(body).single()
+        val route = requireNotNull(profile.chimeraSettings?.route12)
+        assertEquals(8443, route.toJsonFields()["bootstrapPort"])
+        assertEquals(4, route.toJsonFields()["ticketMaxUses"])
+        assertEquals(240, route.toJsonFields()["ticketMaxAgeSeconds"])
+        assertFalse(profile.canShareLink)
+        // Programmatic profiles also pass through this check on export.
+        for (host in listOf("entry.test:", "entry.test:65536", "entry.test:443:443", "entry.test:443@other.test")) {
+            assertFalse(route.acceptsEndpoint(443, "entry.test", host))
+        }
+        for ((key, replacement) in listOf(
+            "8443" to "8444", "Uses\":4" to "Uses\":1", "Seconds\":240" to "Seconds\":1",
+        )) {
+            assertNotEquals(profile.id, SubscriptionParser.parse(body.replace(key, replacement)).single().id)
+        }
+        for ((key, replacement) in listOf(
+            "8443" to "443", "8443" to "0", "8443" to "65536", "8443" to "\"8443\"",
+            "Uses\":4" to "Uses\":-1", "Uses\":4" to "Uses\":null", "Seconds\":240" to "Seconds\":604801",
+            "true" to "false", "entry.test:443" to "other.test", "sni\":\"entry" to "sni\":\"other",
+            "serverName\":\"entry" to "serverName\":\"other", "resume-only" to "full-or-resume",
+        )) {
+            assertTrue("$key -> $replacement", SubscriptionParser.parse(body.replace(key, replacement)).isEmpty())
+        }
+    }
+
+    @Test
     fun subscriptionParserKeepsRoute12ProfileAndId() {
-        fun body(extra: String = "") = """
+        fun body(sni: String = "site.test", policy: String = "") = """
             {"outbounds":[{"tag":"proxy","protocol":"vless",
               "settings":{"vnext":[{"address":"entry.test","port":443,
                 "users":[{"id":"00000000-0000-4000-8000-000000000001","encryption":"none"}]}]},
               "streamSettings":{"network":"chimera","security":"tls",
                 "tlsSettings":{"serverName":"entry.test","fingerprint":"yandex","alpn":["h2"]},
                 "chimeraSettings":{"host":"entry.test","path":"/api/stream/","token":"relay-token",
-                  "route12":{"sni":"max.ru","key":"$key"}$extra}}}]}
+                  "route12":{"sni":"$sni","key":"$key"$policy}}}}]}
         """.trimIndent()
         val profile = SubscriptionParser.parse(body()).single()
-        assertEquals("max.ru", profile.chimeraSettings?.route12?.sni)
+        assertEquals("site.test", profile.chimeraSettings?.route12?.sni)
         assertFalse(profile.canShareLink)
         fun withResumption(value: String) = SubscriptionParser.parse(
             body().replace("\"tlsSettings\":{", "\"tlsSettings\":{\"enableSessionResumption\":$value,"),
@@ -99,9 +136,12 @@ class Route12SettingsTest {
         assertNotEquals(profile.id, noTickets.id)
         assertTrue(withResumption("\"false\"").isEmpty())
         assertTrue(withResumption("null").isEmpty())
-        val changed = SubscriptionParser.parse(
-            body("").replace("\"sni\":\"max.ru\"", "\"sni\":\"vk.ru\""),
-        ).single()
+        fun bind(value: String) = body("entry.test", ""","requireSameName":$value""")
+        val bound = SubscriptionParser.parse(bind("true")).single()
+        assertNotEquals(bound.id, SubscriptionParser.parse(bind("false")).single().id)
+        assertTrue(SubscriptionParser.parse(bind("\"true\"")).isEmpty())
+        assertTrue(SubscriptionParser.parse(bind("true").replace("sni\":\"entry", "sni\":\"other")).isEmpty())
+        val changed = SubscriptionParser.parse(body("other.test")).single()
         assertNotEquals(profile.id, changed.id)
         assertTrue(SubscriptionParser.parse(
             body().replace("\"token\":\"relay-token\",", "\"token\":\"relay-token\",\"tls13\":true,"),

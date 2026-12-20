@@ -309,14 +309,8 @@ internal object XrayConfig {
                     put("mode", chimera.mode)
                 }
                 chimera.route12?.let { route ->
-                    put("route12", JSONObject().apply {
-                        put("version", route.version)
-                        put("sni", route.sni)
-                        put("key", route.key)
-                        if (route.spkiSha256.isNotEmpty()) put("spkiSha256", JSONArray(route.spkiSha256))
-                        if (route.direct.isNotEmpty()) put("direct", route.direct)
-                        if (route.offer.isNotEmpty()) put("offer", route.offer)
-                    })
+                    require(route.acceptsEndpoint(profile.port, profile.serverName, host))
+                    put("route12", JSONObject(route.toJsonFields()))
                 }
             })
         } else if (browserTls12) {

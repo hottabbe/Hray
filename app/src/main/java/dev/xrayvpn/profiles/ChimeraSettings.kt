@@ -15,19 +15,43 @@ data class Route12Settings(
     val spkiSha256: List<String> = emptyList(),
     val direct: String = "full-or-resume",
     val offer: String = "browser",
+    val bootstrapPort: Int = 0,
+    val ticketMaxUses: Int = 0,
+    val ticketMaxAgeSeconds: Int = 0,
+    val requireSameName: Boolean = false,
 ) {
+    internal val resumeOnly: Boolean get() = direct == "resume-only"
+
     init {
         require(version == 1)
         require(validSni(sni))
         require(decode32(key))
         require(spkiSha256.size <= 16 && spkiSha256.all { decode32(it) })
-        require(direct.isEmpty() || direct == "full-or-resume")
+        if (resumeOnly) {
+            require(bootstrapPort in 1..65535)
+            require(ticketMaxUses in 0..1_000_000 && ticketMaxAgeSeconds in 0..604800)
+        } else {
+            require(direct.isEmpty() || direct == "full-or-resume")
+            require(bootstrapPort == 0 && ticketMaxUses == 0 && ticketMaxAgeSeconds == 0)
+        }
         require(offer.isEmpty() || offer in OFFERS)
     }
 
-    internal fun signature(): String = listOf(
-        version.toString(), sni, key, direct, offer, spkiSha256.joinToString(","),
-    ).joinToString("\u0000")
+    internal fun signature(): String {
+        val base = listOf(
+            version.toString(), sni, key, direct, offer, spkiSha256.joinToString(","),
+        ).joinToString("\u0000")
+        if (!requireSameName && !resumeOnly) return base
+        return "$base\u0000$requireSameName:$bootstrapPort:$ticketMaxUses:$ticketMaxAgeSeconds"
+    }
+
+    internal fun acceptsEndpoint(port: Int, verifiedName: String, authority: String): Boolean {
+        if (!requireSameName && !resumeOnly) return true
+        if (port == bootstrapPort || !verifiedName.equals(sni, ignoreCase = true)) return false
+        if (authority.isEmpty()) return true
+        val normalized = SubscriptionParser.normalizeHttpAuthority(authority) ?: return false
+        return normalized.substringBefore(':').equals(sni, ignoreCase = true)
+    }
 
     fun toJsonFields(): Map<String, Any> = buildMap {
         put("version", version)
@@ -36,6 +60,10 @@ data class Route12Settings(
         if (spkiSha256.isNotEmpty()) put("spkiSha256", spkiSha256)
         if (direct.isNotEmpty()) put("direct", direct)
         if (offer.isNotEmpty()) put("offer", offer)
+        if (bootstrapPort != 0) put("bootstrapPort", bootstrapPort)
+        if (ticketMaxUses != 0) put("ticketMaxUses", ticketMaxUses)
+        if (ticketMaxAgeSeconds != 0) put("ticketMaxAgeSeconds", ticketMaxAgeSeconds)
+        if (requireSameName) put("requireSameName", true)
     }
 
     override fun toString(): String = "Route12Settings([redacted])"
@@ -65,12 +93,19 @@ data class Route12Settings(
         }
 
         internal fun read(value: Object?): Route12Settings? = value?.let { obj ->
-            val allowed = setOf("version", "sni", "key", "spkiSha256", "direct", "offer")
+            val allowed = setOf(
+                "version", "sni", "key", "spkiSha256", "direct", "offer",
+                "bootstrapPort", "ticketMaxUses", "ticketMaxAgeSeconds", "requireSameName",
+            )
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
                 is String -> raw
                 else -> throw UnsupportedXhttp
+            }
+            fun limit(key: String): Int {
+                if (key !in obj.fields) return 0
+                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedXhttp
             }
             val version = when (val raw = obj.fields["version"]) {
                 null -> 1
@@ -91,6 +126,12 @@ data class Route12Settings(
                     spkiSha256 = pins,
                     direct = text("direct").ifEmpty { "full-or-resume" },
                     offer = text("offer").ifEmpty { "browser" },
+                    bootstrapPort = limit("bootstrapPort"),
+                    ticketMaxUses = limit("ticketMaxUses"),
+                    ticketMaxAgeSeconds = limit("ticketMaxAgeSeconds"),
+                    requireSameName = if ("requireSameName" in obj.fields) {
+                        obj.fields["requireSameName"] as? Boolean ?: throw UnsupportedXhttp
+                    } else false,
                 )
             } catch (_: IllegalArgumentException) {
                 throw UnsupportedXhttp
@@ -121,6 +162,7 @@ data class ChimeraSettings(
         require(maxHeaderBytes in 0..1_048_576)
         require(mode.isEmpty() || mode in MODES)
         require(route12 == null || !allowTls13)
+        require(route12?.resumeOnly != true || enableSessionResumption)
     }
 
     internal val isEmpty: Boolean

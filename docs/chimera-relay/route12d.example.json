@@ -10,22 +10,22 @@
   "maxPending": 256,
   "routes": [
     {
-      "sni": "max.ru",
-      "target": "155.212.204.5:443",
+      "sni": "site.example",
+      "target": "192.0.2.10:443",
       "local": "127.0.0.1:18443",
       "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
       "direct": "full-or-resume"
     },
     {
-      "sni": "vk.ru",
-      "target": "87.240.132.72:443",
+      "sni": "second.example",
+      "target": "192.0.2.11:443",
       "local": "127.0.0.1:18444",
       "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
       "direct": "full-or-resume"
     },
     {
-      "sni": "vkvideo.ru",
-      "target": "87.240.129.133:443",
+      "sni": "third.example",
+      "target": "192.0.2.12:443",
       "local": "127.0.0.1:18445",
       "key": "REPLACE_WITH_32_BYTE_BASE64URL_KEY",
       "direct": "full-or-resume"

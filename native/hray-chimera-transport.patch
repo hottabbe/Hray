@@ -1,17 +1,115 @@
+diff --git a/common/retry/retry.go b/common/retry/retry.go
+--- a/common/retry/retry.go
++++ b/common/retry/retry.go
+@@ -1,6 +1,7 @@
+ package retry // import "github.com/xtls/xray-core/common/retry"
+ 
+ import (
++	stderrors "errors"
+ 	"time"
+ 
+ 	"github.com/xtls/xray-core/common/errors"
+@@ -8,6 +9,10 @@
+ 
+ var ErrRetryFailed = errors.New("all retry attempts failed")
+ 
++// ErrNoRetry marks a failure for which the transport owns the retry budget.
++// Return the original error to preserve the underlying authentication failure.
++var ErrNoRetry = stderrors.New("do not retry")
++
+ // Strategy is a way to retry on a specific function.
+ type Strategy interface {
+ 	// On performs a retry on a specific function, until it doesn't return any error.
+@@ -25,8 +30,8 @@
+ 	accumulatedError := make([]error, 0, r.totalAttempt)
+ 	for attempt < r.totalAttempt {
+ 		err := method()
+-		if err == nil {
+-			return nil
++		if err == nil || stderrors.Is(err, ErrNoRetry) {
++			return err
+ 		}
+ 		numErrors := len(accumulatedError)
+ 		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
-index 0000000..dbdfed2
+index 0000000..7bddc71
 --- /dev/null
 +++ b/infra/conf/hray_chimera_transport_test.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,218 @@
 +package conf
 +
 +import (
++	"strings"
 +	"testing"
 +
 +	"github.com/xtls/xray-core/transport/internet/chimera"
 +	xraytls "github.com/xtls/xray-core/transport/internet/tls"
 +)
++
++func TestHrayRoute12ResumePolicy(t *testing.T) {
++	network := TransportProtocol("chimera")
++	alpn := StringList{"h2"}
++	for _, test := range []string{"valid", "wrong-host", "wrong-name", "off", "port", "no-port", "unused-port",
++		"age", "count", "tls13", "alpn", "fingerprint", "key-log", "alternate-name", "custom-pin"} {
++		t.Run(test, func(t *testing.T) {
++			r := &Route12Config{Version: 1, Sni: "entry.test", Key: strings.Repeat("11", 32), Direct: "resume-only",
++				BootstrapPort: 8443, TicketMaxUses: 4, TicketMaxAgeSeconds: 300, RequireSameName: true}
++			c := &ChimeraConfig{Host: "ENTRY.test:443", Route12: r}
++			tc := &TLSConfig{ServerName: "entry.test", Fingerprint: "yandex", MinVersion: "1.2", MaxVersion: "1.2",
++				ALPN: &alpn, EnableSessionResumption: true}
++			switch test {
++			case "wrong-host":
++				c.Host = "other.test"
++			case "wrong-name":
++				tc.ServerName = "other.test"
++			case "off":
++				tc.EnableSessionResumption = false
++			case "port":
++				r.BootstrapPort = 65536
++			case "no-port":
++				r.BootstrapPort = 0
++			case "unused-port":
++				r.Direct = "full-or-resume"
++			case "age":
++				r.TicketMaxAgeSeconds = 604801
++			case "count":
++				r.TicketMaxUses = 1_000_001
++			case "tls13":
++				tc.MaxVersion = "1.3"
++			case "alpn":
++				tc.ALPN = &StringList{"h2", "http/1.1"}
++			case "fingerprint":
++				tc.Fingerprint = "chrome"
++			case "key-log":
++				tc.MasterKeyLog = "forbidden"
++			case "alternate-name":
++				tc.VerifyPeerCertByName = "other.test"
++			case "custom-pin":
++				tc.PinnedPeerCertSha256 = strings.Repeat("12", 32)
++			}
++			built, err := (&StreamConfig{Network: &network, Security: "tls", TLSSettings: tc, ChimeraSettings: c}).Build()
++			if test != "valid" {
++				if err == nil {
++					t.Fatal("accepted inconsistent policy")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			s, err := built.GetEffectiveTransportSettings()
++			if err != nil {
++				t.Fatal(err)
++			}
++			got := s.(*chimera.Config)
++			if got.Route12.BootstrapPort != 8443 || got.Route12.TicketMaxUses != 4 ||
++				got.Route12.TicketMaxAgeSeconds != 300 || !got.Route12.RequireSameName {
++				t.Fatal("lost route12 configuration in protobuf")
++			}
++		})
++	}
++}
 +
 +func TestHrayChimeraConfigBuildsStandaloneTransport(t *testing.T) {
 +	network := TransportProtocol("chimera")
@@ -159,13 +257,15 @@ index 0000000..dbdfed2
 +}
 diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
 new file mode 100644
-index 0000000..61f33d3
+index 0000000..132f59b
 --- /dev/null
 +++ b/infra/conf/transport_chimera.go
-@@ -0,0 +1,65 @@
+@@ -0,0 +1,94 @@
 +package conf
 +
 +import (
++	"strings"
++
 +	"github.com/xtls/xray-core/common/errors"
 +	"github.com/xtls/xray-core/transport/internet/chimera"
 +	"google.golang.org/protobuf/proto"
@@ -174,12 +274,16 @@ index 0000000..61f33d3
 +// Route12Config is the client-side SID-MAC route selection for Chimera.
 +// The key is delivered only through an authenticated subscription profile.
 +type Route12Config struct {
-+	Version    int      `json:"version"`
-+	Sni        string   `json:"sni"`
-+	Key        string   `json:"key"`
-+	SpkiSha256 []string `json:"spkiSha256"`
-+	Direct     string   `json:"direct"`
-+	Offer      string   `json:"offer"`
++	Version             int      `json:"version"`
++	Sni                 string   `json:"sni"`
++	Key                 string   `json:"key"`
++	SpkiSha256          []string `json:"spkiSha256"`
++	Direct              string   `json:"direct"`
++	Offer               string   `json:"offer"`
++	BootstrapPort       uint32   `json:"bootstrapPort"`
++	TicketMaxUses       uint32   `json:"ticketMaxUses"`
++	TicketMaxAgeSeconds uint32   `json:"ticketMaxAgeSeconds"`
++	RequireSameName     bool     `json:"requireSameName"`
 +}
 +
 +// ChimeraConfig is the user-facing JSON for the standalone Chimera transport.
@@ -215,12 +319,16 @@ index 0000000..61f33d3
 +	}
 +	if c.Route12 != nil {
 +		config.Route12 = &chimera.Route12{
-+			Version:    int32(c.Route12.Version),
-+			Sni:        c.Route12.Sni,
-+			Key:        c.Route12.Key,
-+			SpkiSha256: c.Route12.SpkiSha256,
-+			Direct:     c.Route12.Direct,
-+			Offer:      c.Route12.Offer,
++			Version:             int32(c.Route12.Version),
++			Sni:                 c.Route12.Sni,
++			Key:                 c.Route12.Key,
++			SpkiSha256:          c.Route12.SpkiSha256,
++			Direct:              c.Route12.Direct,
++			Offer:               c.Route12.Offer,
++			BootstrapPort:       c.Route12.BootstrapPort,
++			TicketMaxUses:       c.Route12.TicketMaxUses,
++			TicketMaxAgeSeconds: c.Route12.TicketMaxAgeSeconds,
++			RequireSameName:     c.Route12.RequireSameName,
 +		}
 +	}
 +	if err := config.Validate(); err != nil {
@@ -228,8 +336,27 @@ index 0000000..61f33d3
 +	}
 +	return config, nil
 +}
++
++func (c *ChimeraConfig) validateTLS(security string, tls *TLSConfig) error {
++	r := c.Route12
++	if r == nil || (!r.RequireSameName && r.Direct != "resume-only") {
++		return nil
++	}
++	if !strings.EqualFold(security, "tls") || tls == nil || tls.AllowInsecure || tls.MinVersion != "1.2" || tls.MaxVersion != "1.2" {
++		return errors.New("chimera: single-name route12 requires verified TLS 1.2")
++	}
++	if !strings.EqualFold(tls.Fingerprint, "yandex") || tls.ALPN == nil || len(*tls.ALPN) != 1 || (*tls.ALPN)[0] != "h2" {
++		return errors.New("chimera: single-name route12 requires fingerprint yandex and ALPN h2")
++	}
++	// Both generic pinning options put Xray in custom-verification mode.
++	// Reject them before dialing; route12 SPKI pins supplement normal PKIX.
++	if tls.VerifyPeerCertByName != "" || tls.PinnedPeerCertSha256 != "" || (tls.MasterKeyLog != "" && tls.MasterKeyLog != "none") {
++		return errors.New("chimera: single-name route12 requires standard verification without key logging")
++	}
++	return chimera.CheckRoute12Identity(r.Sni, tls.ServerName, c.Host, r.Direct == "resume-only", tls.EnableSessionResumption)
++}
 diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
-index 0cdc267..99cbcdc 100644
+index 0cdc267..ddbd256 100644
 --- a/infra/conf/transport_internet.go
 +++ b/infra/conf/transport_internet.go
 @@ -21,6 +21,8 @@ func (p TransportProtocol) Build() (string, error) {
@@ -258,13 +385,16 @@ index 0cdc267..99cbcdc 100644
  			strings.EqualFold(tlsSettings.Fingerprint, "yandex") && tlsSettings.ALPN != nil &&
  			slices.Equal(*tlsSettings.ALPN, StringList{"h2"}))
  		if err != nil {
-@@ -169,6 +172,19 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+@@ -169,6 +172,22 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
  			Settings:     serial.ToTypedMessage(hs),
  		})
  	}
 +	if c.ChimeraSettings != nil {
 +		if config.ProtocolName != "chimera" {
 +			return nil, errors.New(`"chimeraSettings" requires "network": "chimera"`)
++		}
++		if err := c.ChimeraSettings.validateTLS(c.Security, c.TLSSettings); err != nil {
++			return nil, err
 +		}
 +		cs, err := c.ChimeraSettings.Build()
 +		if err != nil {
@@ -330,10 +460,10 @@ index 0000000..3f810e3
 +}
 diff --git a/transport/internet/chimera/breaker.go b/transport/internet/chimera/breaker.go
 new file mode 100644
-index 0000000..30f9b5b
+index 0000000..5f44197
 --- /dev/null
 +++ b/transport/internet/chimera/breaker.go
-@@ -0,0 +1,478 @@
+@@ -0,0 +1,485 @@
 +package chimera
 +
 +import (
@@ -391,11 +521,18 @@ index 0000000..30f9b5b
 +	maxWindow int
 +}
 +
++var errResumeOnlyDial = errors.New("chimera-16kb: resume-only dial failed")
++
 +func (c breakerClient) request(ctx context.Context, timeout time.Duration, method string, query url.Values, body []byte) ([]byte, int, bool, error) {
 +	ctx, cancel := context.WithTimeout(ctx, timeout)
 +	defer cancel()
 +	conn, err := c.dial(ctx)
 +	if err != nil {
++		if c.cfg.GetRoute12().GetDirect() == route12DirectResumeOnly {
++			// dialResumed owns the single refresh attempt. Do not retry
++			// failed authentication as a lost HTTP chunk.
++			err = fmt.Errorf("%w: %w", errResumeOnlyDial, err)
++		}
 +		return nil, 0, false, err
 +	}
 +	defer conn.Close()
@@ -479,7 +616,7 @@ index 0000000..30f9b5b
 +		var status int
 +		var eof bool
 +		data, status, eof, err = c.request(ctx, timeout, method, q, body)
-+		if err == nil || status != 0 || ctx.Err() != nil {
++		if err == nil || status != 0 || ctx.Err() != nil || errors.Is(err, errResumeOnlyDial) {
 +			return data, status, eof, err
 +		}
 +	}
@@ -1458,10 +1595,10 @@ index 0000000..5249fd3
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..722c261
+index 0000000..a56f73a
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,322 @@
+@@ -0,0 +1,359 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
@@ -1486,15 +1623,19 @@ index 0000000..722c261
 +)
 +
 +type Route12 struct {
-+	state         protoimpl.MessageState `protogen:"open.v1"`
-+	Version       int32                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
-+	Sni           string                 `protobuf:"bytes,2,opt,name=sni,proto3" json:"sni,omitempty"`
-+	Key           string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
-+	SpkiSha256    []string               `protobuf:"bytes,4,rep,name=spki_sha256,json=spkiSha256,proto3" json:"spki_sha256,omitempty"`
-+	Direct        string                 `protobuf:"bytes,5,opt,name=direct,proto3" json:"direct,omitempty"`
-+	Offer         string                 `protobuf:"bytes,6,opt,name=offer,proto3" json:"offer,omitempty"`
-+	unknownFields protoimpl.UnknownFields
-+	sizeCache     protoimpl.SizeCache
++	state               protoimpl.MessageState `protogen:"open.v1"`
++	Version             int32                  `protobuf:"varint,1,opt,name=version,proto3" json:"version,omitempty"`
++	Sni                 string                 `protobuf:"bytes,2,opt,name=sni,proto3" json:"sni,omitempty"`
++	Key                 string                 `protobuf:"bytes,3,opt,name=key,proto3" json:"key,omitempty"`
++	SpkiSha256          []string               `protobuf:"bytes,4,rep,name=spki_sha256,json=spkiSha256,proto3" json:"spki_sha256,omitempty"`
++	Direct              string                 `protobuf:"bytes,5,opt,name=direct,proto3" json:"direct,omitempty"`
++	Offer               string                 `protobuf:"bytes,6,opt,name=offer,proto3" json:"offer,omitempty"`
++	BootstrapPort       uint32                 `protobuf:"varint,7,opt,name=bootstrap_port,json=bootstrapPort,proto3" json:"bootstrap_port,omitempty"`
++	TicketMaxUses       uint32                 `protobuf:"varint,8,opt,name=ticket_max_uses,json=ticketMaxUses,proto3" json:"ticket_max_uses,omitempty"`
++	TicketMaxAgeSeconds uint32                 `protobuf:"varint,9,opt,name=ticket_max_age_seconds,json=ticketMaxAgeSeconds,proto3" json:"ticket_max_age_seconds,omitempty"`
++	RequireSameName     bool                   `protobuf:"varint,10,opt,name=require_same_name,json=requireSameName,proto3" json:"require_same_name,omitempty"`
++	unknownFields       protoimpl.UnknownFields
++	sizeCache           protoimpl.SizeCache
 +}
 +
 +func (x *Route12) Reset() {
@@ -1567,6 +1708,34 @@ index 0000000..722c261
 +		return x.Offer
 +	}
 +	return ""
++}
++
++func (x *Route12) GetBootstrapPort() uint32 {
++	if x != nil {
++		return x.BootstrapPort
++	}
++	return 0
++}
++
++func (x *Route12) GetTicketMaxUses() uint32 {
++	if x != nil {
++		return x.TicketMaxUses
++	}
++	return 0
++}
++
++func (x *Route12) GetTicketMaxAgeSeconds() uint32 {
++	if x != nil {
++		return x.TicketMaxAgeSeconds
++	}
++	return 0
++}
++
++func (x *Route12) GetRequireSameName() bool {
++	if x != nil {
++		return x.RequireSameName
++	}
++	return false
 +}
 +
 +type Config struct {
@@ -1705,7 +1874,7 @@ index 0000000..722c261
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
 +	"\n" +
-+	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\x96\x01\n" +
++	"'transport/internet/chimera/config.proto\x12\x1fxray.transport.internet.chimera\"\xc6\x02\n" +
 +	"\aRoute12\x12\x18\n" +
 +	"\aversion\x18\x01 \x01(\x05R\aversion\x12\x10\n" +
 +	"\x03sni\x18\x02 \x01(\tR\x03sni\x12\x10\n" +
@@ -1713,7 +1882,12 @@ index 0000000..722c261
 +	"\vspki_sha256\x18\x04 \x03(\tR\n" +
 +	"spkiSha256\x12\x16\n" +
 +	"\x06direct\x18\x05 \x01(\tR\x06direct\x12\x14\n" +
-+	"\x05offer\x18\x06 \x01(\tR\x05offer\"\xfc\x03\n" +
++	"\x05offer\x18\x06 \x01(\tR\x05offer\x12%\n" +
++	"\x0ebootstrap_port\x18\a \x01(\rR\rbootstrapPort\x12&\n" +
++	"\x0fticket_max_uses\x18\b \x01(\rR\rticketMaxUses\x123\n" +
++	"\x16ticket_max_age_seconds\x18\t \x01(\rR\x13ticketMaxAgeSeconds\x12*\n" +
++	"\x11require_same_name\x18\n" +
++	" \x01(\bR\x0frequireSameName\"\xfc\x03\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
@@ -1786,10 +1960,10 @@ index 0000000..722c261
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..210940b
+index 0000000..1a80315
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,32 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
@@ -1802,6 +1976,10 @@ index 0000000..210940b
 +  repeated string spki_sha256 = 4;
 +  string direct = 5;
 +  string offer = 6;
++  uint32 bootstrap_port = 7;
++  uint32 ticket_max_uses = 8;
++  uint32 ticket_max_age_seconds = 9;
++  bool require_same_name = 10;
 +}
 +
 +message Config {
@@ -1936,10 +2114,10 @@ index 0000000..659a2e9
 +}
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..069c83b
+index 0000000..cb4bf9c
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,353 @@
+@@ -0,0 +1,360 @@
 +package chimera
 +
 +import (
@@ -1955,7 +2133,6 @@ index 0000000..069c83b
 +	"sync"
 +	"weak"
 +
-+	utls "github.com/refraction-networking/utls"
 +	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
 +	xnet "github.com/xtls/xray-core/common/net"
@@ -1993,6 +2170,12 @@ index 0000000..069c83b
 +	if cfg, ok := streamSettings.ProtocolSettings.(*Config); ok && cfg != nil && cfg.Route12 != nil {
 +		if tlsConfig.MinVersion != "1.2" || tlsConfig.MaxVersion != "1.2" {
 +			return nil, errors.New("chimera route12 requires TLS 1.2 only")
++		}
++		r := cfg.Route12
++		if r.RequireSameName || r.Direct == route12DirectResumeOnly {
++			if err := CheckRoute12Identity(r.Sni, tlsConfig.ServerName, cfg.Host, r.Direct == route12DirectResumeOnly, tlsConfig.EnableSessionResumption); err != nil {
++				return nil, err
++			}
 +		}
 +	}
 +	return tlsConfig, nil
@@ -2036,15 +2219,20 @@ index 0000000..069c83b
 +	return ok
 +}
 +
-+func dialStrictTLS(ctx context.Context, dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
-+	tlsConfig *tls.Config, gotlsConfig *gotls.Config, cache utls.ClientSessionCache) (net.Conn, error) {
-+	var raw net.Conn
-+	var err error
++func dialTCP(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
 +	if streamSettings.FinalMask != nil {
-+		raw, err = streamSettings.FinalMask.DialTCP(ctx, dest)
-+	} else {
-+		raw, err = internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
++		return streamSettings.FinalMask.DialTCP(ctx, dest)
 +	}
++	return internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
++}
++
++func dialStrictTLS(ctx context.Context, dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
++	tlsConfig *tls.Config, gotlsConfig *gotls.Config, sessions *clientSessions) (net.Conn, error) {
++	if cfg.GetRoute12().GetDirect() == route12DirectResumeOnly {
++		return sessions.dialResumed(ctx, dest, streamSettings, gotlsConfig, cfg.Route12)
++	}
++	cache := sessions.standard
++	raw, err := dialTCP(ctx, dest, streamSettings)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -2079,10 +2267,7 @@ index 0000000..069c83b
 +
 +func newTransport(dest xnet.Destination, cfg *Config, profile weak.Pointer[internet.MemoryStreamConfig],
 +	tlsConfig *tls.Config, gotlsConfig *gotls.Config) *chimerah2.Transport {
-+	var cache utls.ClientSessionCache
-+	if !gotlsConfig.SessionTicketsDisabled {
-+		cache = utls.NewLRUClientSessionCache(8)
-+	}
++	cache := newClientSessions(cfg.Route12, !gotlsConfig.SessionTicketsDisabled)
 +	return &chimerah2.Transport{
 +		TLSClientConfig: gotlsConfig,
 +		DialTLSContext: func(ctx context.Context, network, addr string, cfgTLS *gotls.Config) (net.Conn, error) {
@@ -2147,29 +2332,29 @@ index 0000000..069c83b
 +// Every breaker request still has its own TCP connection and byte budget.
 +// Only TLS session state can be reused between logical streams. A subscription
 +// reload creates a new MemoryStreamConfig, even for the same public SNI.
-+var breakerCaches sync.Map // clientKey -> utls.ClientSessionCache
++var breakerCaches sync.Map // clientKey -> *clientSessions
 +
-+func route12BreakerCache(profile *internet.MemoryStreamConfig, dest string) utls.ClientSessionCache {
++func route12BreakerCache(profile *internet.MemoryStreamConfig, dest string, route *Route12) *clientSessions {
 +	key := clientKey{weak.Make(profile), dest}
 +	if cache, ok := breakerCaches.Load(key); ok {
-+		return cache.(utls.ClientSessionCache)
++		return cache.(*clientSessions)
 +	}
-+	cache, loaded := breakerCaches.LoadOrStore(key, utls.NewLRUClientSessionCache(1))
++	cache, loaded := breakerCaches.LoadOrStore(key, newClientSessions(route, true))
 +	if !loaded {
 +		// Neither the key nor the cleanup may keep the profile (and its
 +		// credentials) alive after the owning outbound is discarded.
 +		runtime.AddCleanup(profile, func(k clientKey) { breakerCaches.Delete(k) }, key)
 +	}
-+	return cache.(utls.ClientSessionCache)
++	return cache.(*clientSessions)
 +}
 +
 +func dialBreaker(ctx context.Context, dest xnet.Destination, cfg *Config, authority string,
 +	streamSettings *internet.MemoryStreamConfig, tlsConfig *tls.Config, gotlsConfig *gotls.Config) (stat.Connection, error) {
-+	var cache utls.ClientSessionCache
++	var cache *clientSessions
 +	if cfg.Route12 != nil && tlsConfig.EnableSessionResumption {
-+		cache = route12BreakerCache(streamSettings, dest.String())
-+	} else if tlsConfig.EnableSessionResumption {
-+		cache = utls.NewLRUClientSessionCache(8)
++		cache = route12BreakerCache(streamSettings, dest.String(), cfg.Route12)
++	} else {
++		cache = newClientSessions(nil, tlsConfig.EnableSessionResumption)
 +	}
 +	dial := func(dialCtx context.Context) (net.Conn, error) {
 +		return dialStrictTLS(dialCtx, dest, cfg, streamSettings, tlsConfig, gotlsConfig, cache)
@@ -3556,12 +3741,106 @@ index 0000000..0b7b2b1
 +		t.Fatal("retired TLS connection still open after last stream")
 +	}
 +}
+diff --git a/transport/internet/chimera/resume_limits_test.go b/transport/internet/chimera/resume_limits_test.go
+new file mode 100644
+index 0000000..8105683
+--- /dev/null
++++ b/transport/internet/chimera/resume_limits_test.go
+@@ -0,0 +1,88 @@
++package chimera
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"strings"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/finalmask"
++)
++
++func TestHrayBreakerResumeDialFailure(t *testing.T) {
++	for _, direct := range []string{route12DirectFullResume, route12DirectResumeOnly} {
++		calls := 0
++		b := breakerClient{
++			cfg: &Config{Route12: &Route12{Direct: direct}},
++			dial: func(context.Context) (net.Conn, error) {
++				calls++
++				return nil, io.ErrUnexpectedEOF
++			},
++		}
++		_, err := b.open(t.Context())
++		want := 3
++		if direct == route12DirectResumeOnly {
++			want = 1
++		}
++		if !errors.Is(err, io.ErrUnexpectedEOF) || calls != want {
++			t.Fatalf("%s: calls=%d, err=%v", direct, calls, err)
++		}
++	}
++}
++
++func TestHrayTicketExpiresDuringDial(t *testing.T) {
++	cert, roots, pin := route12TestCertificate(t)
++	server := &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12,
++		Certificates: []tls.Certificate{cert}, NextProtos: []string{"h2"}}
++	r := &Route12{Version: 1, Direct: route12DirectResumeOnly, Sni: "entry.test", BootstrapPort: 8443,
++		TicketMaxAgeSeconds: 30, Key: strings.Repeat("12", 32), SpkiSha256: []string{pin}}
++	cfg := &tls.Config{ServerName: r.Sni, RootCAs: roots}
++	pool := newClientSessions(r, true)
++	var boots, directs int
++	observed := make(chan int, 2)
++	dial := func(_ context.Context, d xnet.Destination) (net.Conn, error) {
++		c, peer := net.Pipe()
++		peer.SetDeadline(time.Now().Add(2 * time.Second))
++		if d.Port == 8443 {
++			boots++
++			go func() {
++				defer peer.Close()
++				s := tls.Server(peer, server)
++				if s.Handshake() == nil {
++					_, _ = io.Copy(io.Discard, s)
++				}
++			}()
++		} else {
++			directs++
++			// A real ticket was reserved. Advance its age while TCP
++			// establishment is still in progress, before the first write.
++			pool.current.issued = time.Now().Add(-time.Minute)
++			go func() {
++				defer peer.Close()
++				var b [1]byte
++				n, _ := peer.Read(b[:])
++				observed <- n
++			}()
++		}
++		return c, nil
++	}
++	stream := &internet.MemoryStreamConfig{FinalMask: finalmask.NewFinalMask(nil, nil, dial, nil, nil, nil)}
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	dest := xnet.TCPDestination(xnet.LocalHostIP, 443)
++	_, err := pool.dialResumed(ctx, dest, stream, cfg, r)
++	if boots != 2 || directs != 2 || !errors.Is(err, errRoute12NoSession) || pool.current != nil {
++		t.Fatalf("bootstrap=%d direct=%d error=%v", boots, directs, err)
++	}
++	for range directs {
++		if <-observed != 0 {
++			t.Fatal("sent stale ClientHello")
++		}
++	}
++}
 diff --git a/transport/internet/chimera/route12.go b/transport/internet/chimera/route12.go
 new file mode 100644
-index 0000000..d36ceff
+index 0000000..41dedbc
 --- /dev/null
 +++ b/transport/internet/chimera/route12.go
-@@ -0,0 +1,356 @@
+@@ -0,0 +1,404 @@
 +package chimera
 +
 +import (
@@ -3574,6 +3853,7 @@ index 0000000..d36ceff
 +	"encoding/binary"
 +	"encoding/hex"
 +	"net"
++	"strconv"
 +	"strings"
 +	"time"
 +
@@ -3585,6 +3865,7 @@ index 0000000..d36ceff
 +	route12Version          = 1
 +	route12BucketSeconds    = 30
 +	route12DirectFullResume = "full-or-resume"
++	route12DirectResumeOnly = "resume-only"
 +	route12OfferBrowser     = "browser"
 +	route12OfferNoTLS13     = "no-1.3-offer"
 +)
@@ -3683,13 +3964,42 @@ index 0000000..d36ceff
 +	}
 +	switch config.Direct {
 +	case "", route12DirectFullResume:
++		if config.BootstrapPort != 0 || config.TicketMaxUses != 0 || config.TicketMaxAgeSeconds != 0 {
++			return errors.New("chimera: bootstrap and ticket limits require resume-only")
++		}
++	case route12DirectResumeOnly:
++		if config.BootstrapPort == 0 || config.BootstrapPort > 65535 {
++			return errors.New("chimera: resume-only requires bootstrapPort in 1..65535")
++		}
++		if config.TicketMaxUses > 1_000_000 || config.TicketMaxAgeSeconds > 604800 {
++			return errors.New("chimera: invalid route12 ticket limits")
++		}
 +	default:
-+		return errors.New("chimera: unsupported route12.direct; use full-or-resume")
++		return errors.New("chimera: unsupported route12.direct")
 +	}
 +	switch config.Offer {
 +	case "", route12OfferBrowser, route12OfferNoTLS13:
 +	default:
 +		return errors.New("chimera: unsupported route12.offer")
++	}
++	return nil
++}
++
++// CheckRoute12Identity binds the clear SNI and the verified DNS name to
++// the HTTP host in single-name profiles. An omitted host inherits serverName.
++func CheckRoute12Identity(sni, serverName, authority string, resumeOnly, enabled bool) error {
++	if resumeOnly && !enabled {
++		return errors.New("chimera: resume-only requires enableSessionResumption")
++	}
++	if !strings.EqualFold(sni, serverName) {
++		return errors.New("chimera: route12.sni must match tlsSettings.serverName")
++	}
++	if authority != "" && !strings.EqualFold(sni, authority) {
++		host, port, err := net.SplitHostPort(authority)
++		n, portErr := strconv.ParseUint(port, 10, 16)
++		if err != nil || portErr != nil || n == 0 || !strings.EqualFold(sni, host) || authority[0] == '[' {
++			return errors.New("chimera: route12.sni must match HTTP host")
++		}
 +	}
 +	return nil
 +}
@@ -3700,6 +4010,9 @@ index 0000000..d36ceff
 +	}
 +	if config == nil {
 +		return nil, nil
++	}
++	if (config.RequireSameName || config.Direct == route12DirectResumeOnly) && !strings.EqualFold(config.Sni, verifyName) {
++		return nil, errors.New("chimera: effective TLS name does not match route12.sni")
 +	}
 +	verifyName = strings.TrimSuffix(verifyName, ".")
 +	if verifyName == "" || verifyName == "*" || strings.ContainsAny(verifyName, "* \t\r\n\x00") {
@@ -3852,6 +4165,9 @@ index 0000000..d36ceff
 +		if state.Version != utls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
 +			return errors.New("chimera: route12 requires TLS 1.2 and h2")
 +		}
++		if plan.direct == route12DirectResumeOnly && !state.DidResume {
++			return errors.New("chimera: route12 direct session was not resumed")
++		}
 +		return verifyRoute12Pins(state, plan.pins)
 +	}
 +	var client *utls.UConn
@@ -3899,14 +4215,25 @@ index 0000000..d36ceff
 +		raw.Close()
 +		return nil, err
 +	}
++	return route12Handshake(ctx, raw, gotlsConfig, plan, cache, false)
++}
++
++func route12Handshake(ctx context.Context, raw net.Conn, gotlsConfig *gotls.Config, plan *route12Plan,
++	cache utls.ClientSessionCache, bootstrap bool) (net.Conn, error) {
 +	client, err := newRoute12UClient(raw, gotlsConfig, plan, cache)
 +	if err != nil {
 +		raw.Close()
 +		return nil, err
 +	}
-+	if _, err := route12SignClientHello(client, plan.key, time.Now()); err != nil {
++	if plan.direct == route12DirectResumeOnly && len(client.HandshakeState.Hello.SessionTicket) == 0 {
 +		raw.Close()
-+		return nil, err
++		return nil, errRoute12NoSession
++	}
++	if !bootstrap {
++		if _, err := route12SignClientHello(client, plan.key, time.Now()); err != nil {
++			raw.Close()
++			return nil, err
++		}
 +	}
 +	if err := client.HandshakeContext(ctx); err != nil {
 +		raw.Close()
@@ -3920,7 +4247,7 @@ index 0000000..d36ceff
 +}
 diff --git a/transport/internet/chimera/route12_test.go b/transport/internet/chimera/route12_test.go
 new file mode 100644
-index 0000000..764abfc
+index 0000000..8df6085
 --- /dev/null
 +++ b/transport/internet/chimera/route12_test.go
 @@ -0,0 +1,368 @@
@@ -4207,7 +4534,7 @@ index 0000000..764abfc
 +				wire := &route12WireConn{Conn: c}
 +				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 +				defer cancel()
-+				conn, err := dialRoute12(ctx, wire, clientTLS, cfg, route12BreakerCache(profile, dest))
++				conn, err := dialRoute12(ctx, wire, clientTLS, cfg, route12BreakerCache(profile, dest, cfg).standard)
 +				if reject {
 +					if err == nil || !strings.Contains(err.Error(), "SPKI pin mismatch") || <-done == nil {
 +						t.Fatalf("want SPKI rejection on resumption, got %v", err)
@@ -4291,6 +4618,464 @@ index 0000000..764abfc
 +		return n, nil
 +	}
 +	return c.Conn.Read(p)
++}
+diff --git a/transport/internet/chimera/session.go b/transport/internet/chimera/session.go
+new file mode 100644
+index 0000000..9814e88
+--- /dev/null
++++ b/transport/internet/chimera/session.go
+@@ -0,0 +1,195 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"sync"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/retry"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++var errRoute12NoSession = errors.New("chimera: route12 requires a usable TLS 1.2 ticket")
++
++// VLESS retries failed dials. Replaying a failed bootstrap or an exhausted
++// refresh would repeat the full certificate flight on the bootstrap port.
++// Plain TCP dial failures retain the normal outbound retry policy.
++func stopResumeRetry(err error) error {
++	return fmt.Errorf("%w: %w", retry.ErrNoRetry, err)
++}
++
++// Each pool belongs to one immutable profile and direct destination. In
++// resume-only mode uTLS sees a private staging cache for each handshake:
++// neither a late failure nor a rejected full handshake can overwrite a
++// newer ticket. Never store session secrets in a subscription or on disk.
++type clientSessions struct {
++	standard utls.ClientSessionCache
++	mu       sync.Mutex
++	current  *routeTicket
++	fetch    *ticketFetch
++}
++
++type routeTicket struct {
++	state  *utls.ClientSessionState
++	issued time.Time
++	uses   uint32
++}
++
++func (t *routeTicket) expired(r *Route12) bool {
++	return r.TicketMaxAgeSeconds != 0 && time.Since(t.issued) >= time.Duration(r.TicketMaxAgeSeconds)*time.Second
++}
++
++type ticketFetch struct {
++	done chan struct{}
++	err  error
++}
++
++func newClientSessions(r *Route12, enabled bool) *clientSessions {
++	s := new(clientSessions)
++	if enabled && r.GetDirect() != route12DirectResumeOnly {
++		s.standard = utls.NewLRUClientSessionCache(8)
++	}
++	return s
++}
++
++func bootstrapTicket(ctx context.Context, dest xnet.Destination, stream *internet.MemoryStreamConfig,
++	config *tls.Config, plan route12Plan) (*routeTicket, error) {
++	// A full, unsigned TLS handshake with the same identity and ALPN.
++	// No HTTP preface, Bearer, UUID or application bytes go to this port.
++	plan.direct = route12DirectFullResume
++	raw, err := dialTCP(ctx, dest, stream)
++	if err != nil {
++		return nil, err
++	}
++	stage := utls.NewLRUClientSessionCache(1)
++	conn, err := route12Handshake(ctx, raw, config, &plan, stage, true)
++	if err != nil {
++		return nil, stopResumeRetry(err)
++	}
++	defer conn.Close()
++	state, ok := stage.Get(plan.sni)
++	if !ok || state.Vers() != utls.VersionTLS12 || !state.EMS() || len(state.SessionTicket()) == 0 {
++		return nil, stopResumeRetry(errRoute12NoSession)
++	}
++	return &routeTicket{state: state, issued: time.Now()}, nil
++}
++
++// Reserve before building the Hello. Even a failed dial consumes a use;
++// concurrent breaker requests must not overspend a ticket. Never hold the
++// lock over network I/O, and allow waiters to cancel independently.
++func (s *clientSessions) reserve(ctx context.Context, r *Route12, fetch func() (*routeTicket, error)) (*routeTicket, error) {
++	for {
++		if err := ctx.Err(); err != nil {
++			return nil, err
++		}
++		if r.TicketMaxUses == 1 {
++			// A one-use ticket cannot serve a waiter. Let concurrent
++			// connections fetch independently, without publishing it.
++			return fetch()
++		}
++		s.mu.Lock()
++		if t := s.current; t != nil && (r.TicketMaxUses == 0 || t.uses < r.TicketMaxUses) && !t.expired(r) {
++			t.uses++
++			s.mu.Unlock()
++			return t, nil
++		}
++		if f := s.fetch; f != nil {
++			s.mu.Unlock()
++			select {
++			case <-ctx.Done():
++				return nil, ctx.Err()
++			case <-f.done:
++				if f.err != nil && !errors.Is(f.err, context.Canceled) && !errors.Is(f.err, context.DeadlineExceeded) {
++					return nil, f.err
++				}
++				continue
++			}
++		}
++		f := &ticketFetch{done: make(chan struct{})}
++		s.current, s.fetch = nil, f
++		s.mu.Unlock()
++		t, err := fetch()
++		s.mu.Lock()
++		if err == nil {
++			t.uses = 1
++			s.current = t
++		}
++		s.fetch, f.err = nil, err
++		close(f.done)
++		s.mu.Unlock()
++		return t, err
++	}
++}
++
++func (s *clientSessions) replace(old, next *routeTicket) {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.current == old {
++		s.current = next
++	}
++}
++
++func (s *clientSessions) dialResumed(ctx context.Context, dest xnet.Destination, stream *internet.MemoryStreamConfig,
++	config *tls.Config, r *Route12) (net.Conn, error) {
++	if config.SessionTicketsDisabled || r.BootstrapPort == uint32(dest.Port) {
++		return nil, errors.New("chimera: resume-only needs tickets and a distinct bootstrap port")
++	}
++	plan, err := parseRoute12Plan(r, config.ServerName)
++	if err != nil {
++		return nil, err
++	}
++	boot := dest
++	boot.Port = xnet.Port(r.BootstrapPort)
++	fetch := func() (*routeTicket, error) {
++		return bootstrapTicket(ctx, boot, stream, config, *plan)
++	}
++	for attempt := 0; ; attempt++ {
++		t, err := s.reserve(ctx, r, fetch)
++		if err != nil {
++			return nil, err
++		}
++		raw, err := dialTCP(ctx, dest, stream)
++		if err != nil {
++			return nil, err
++		}
++		// DNS and TCP establishment can outlive a reservation. Do not
++		// send a stale ticket; share the same single refresh budget as EOF.
++		if t.expired(r) {
++			raw.Close()
++			s.replace(t, nil)
++			if attempt != 0 {
++				return nil, stopResumeRetry(errRoute12NoSession)
++			}
++			continue
++		}
++		stage := utls.NewLRUClientSessionCache(1)
++		stage.Put(plan.sni, t.state)
++		conn, err := route12Handshake(ctx, raw, config, plan, stage, false)
++		if err == nil {
++			// RFC 5077 permits a replacement ticket on resumption.
++			if next, ok := stage.Get(plan.sni); ok && len(next.SessionTicket()) != 0 &&
++				!bytes.Equal(next.SessionTicket(), t.state.SessionTicket()) {
++				s.replace(t, &routeTicket{state: next, issued: time.Now()})
++			}
++			return conn, nil
++		}
++		// The resume-only dispatcher closes without a first flight on
++		// ticket-key rotation. Refresh once, before HTTP, never on a TLS
++		// authentication error or a request cancellation.
++		if ctx.Err() != nil || !(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, errRoute12NoSession)) {
++			return nil, stopResumeRetry(err)
++		}
++		s.replace(t, nil)
++		if attempt != 0 {
++			return nil, stopResumeRetry(err)
++		}
++	}
++}
+diff --git a/transport/internet/chimera/session_test.go b/transport/internet/chimera/session_test.go
+new file mode 100644
+index 0000000..25bcd9e
+--- /dev/null
++++ b/transport/internet/chimera/session_test.go
+@@ -0,0 +1,251 @@
++package chimera
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/common/retry"
++	"github.com/xtls/xray-core/transport/internet"
++)
++
++func TestHrayResumeOnly(t *testing.T) {
++	cert, roots, pin := route12TestCertificate(t)
++	for _, mode := range []string{"browser", "no-1.3-offer", "bad-pin", "no-issuance", "full-direct", "other-key", "rotate", "reject-twice", "wrong-alpn", "tls13-only", "parallel"} {
++		t.Run(mode, func(t *testing.T) {
++			cfg := &tls.Config{
++				MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS12, NextProtos: []string{"h2"},
++				Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: mode == "no-issuance",
++			}
++			if mode == "wrong-alpn" {
++				cfg.NextProtos = []string{"http/1.1"}
++			}
++			if mode == "tls13-only" {
++				cfg.MinVersion, cfg.MaxVersion = tls.VersionTLS13, tls.VersionTLS13
++			}
++			var bootCount, directCount, resumed, unexpected atomic.Int32
++			var wg sync.WaitGroup
++			listen := func(bootstrap bool) xnet.Port {
++				ln, err := net.Listen("tcp", "127.0.0.1:0")
++				if err != nil {
++					t.Fatal(err)
++				}
++				t.Cleanup(func() { ln.Close() })
++				wg.Go(func() {
++					for {
++						raw, err := ln.Accept()
++						if err != nil {
++							return
++						}
++						raw.SetDeadline(time.Now().Add(3 * time.Second))
++						server := cfg
++						if bootstrap {
++							bootCount.Add(1)
++						} else {
++							attempt := directCount.Add(1)
++							if mode == "reject-twice" || mode == "rotate" && attempt == 2 {
++								// Like the dispatcher on rejection: read the Hello,
++								// then close before any bytes of the server flight.
++								var hdr [5]byte
++								if _, err := io.ReadFull(raw, hdr[:]); err == nil {
++									io.CopyN(io.Discard, raw, int64(hdr[3])<<8+int64(hdr[4]))
++								}
++								raw.Close()
++								continue
++							}
++							if mode == "other-key" {
++								server = cfg.Clone()
++								var key [32]byte
++								rand.Read(key[:])
++								server.SetSessionTicketKeys([][32]byte{key})
++							} else if mode == "full-direct" {
++								server = cfg.Clone()
++								server.SessionTicketsDisabled = true
++							}
++						}
++						c := tls.Server(raw, server)
++						if err := c.Handshake(); err == nil {
++							state := c.ConnectionState()
++							if state.ServerName != "entry.test" || state.DidResume == bootstrap {
++								unexpected.Add(1)
++							}
++							if state.DidResume {
++								resumed.Add(1)
++							}
++							var b [1]byte
++							if n, _ := c.Read(b[:]); n != 0 {
++								unexpected.Add(1)
++							}
++						}
++						c.Close()
++					}
++				})
++				return xnet.Port(ln.Addr().(*net.TCPAddr).Port)
++			}
++			t.Cleanup(func() {
++				wg.Wait()
++				if unexpected.Load() != 0 {
++					t.Error("unexpected identity, handshake type or application data")
++				}
++				if (mode == "browser" || mode == "no-1.3-offer" || mode == "rotate") && resumed.Load() != 2 {
++					t.Errorf("server confirmed %d resumptions", resumed.Load())
++				}
++				if mode == "parallel" && resumed.Load() != 12 {
++					t.Errorf("server confirmed %d resumptions", resumed.Load())
++				}
++			})
++			r := &Route12{Version: 1, Direct: route12DirectResumeOnly, Sni: "entry.test", BootstrapPort: uint32(listen(true)),
++				Key: strings.Repeat("12", 32), SpkiSha256: []string{pin}}
++			if mode == "no-1.3-offer" {
++				r.Offer = mode
++			}
++			if mode == "bad-pin" {
++				r.SpkiSha256 = []string{strings.Repeat("00", 32)}
++			}
++			dest := xnet.TCPDestination(xnet.LocalHostIP, listen(false))
++			client := &tls.Config{ServerName: "entry.test", RootCAs: roots}
++			pool := newClientSessions(r, true)
++			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++			defer cancel()
++			connect := func(ctx context.Context) (net.Conn, error) {
++				return pool.dialResumed(ctx, dest, &internet.MemoryStreamConfig{}, client, r)
++			}
++			dial := func() error {
++				c, err := connect(ctx)
++				if err != nil {
++					if c != nil {
++						t.Error("returned an unauthenticated connection")
++					}
++					return err
++				}
++				defer c.Close()
++				if !c.(*utls.UConn).ConnectionState().DidResume {
++					return errors.New("direct full handshake")
++				}
++				return nil
++			}
++			if mode == "parallel" {
++				r.TicketMaxUses = 3
++				done := make(chan error, 12)
++				for range cap(done) {
++					go func() { done <- dial() }()
++				}
++				for range cap(done) {
++					if err := <-done; err != nil {
++						t.Error(err)
++					}
++				}
++				if directCount.Load() != 12 || bootCount.Load() != 4 {
++					t.Fatalf("got %d direct, %d bootstrap", directCount.Load(), bootCount.Load())
++				}
++				return
++			}
++			// Exercise the outer VLESS retry loop too. A rejected bootstrap
++			// must not generate five new full certificate flights.
++			err := retry.ExponentialBackoff(5, 0).On(func() error {
++				if mode == "bad-pin" || mode == "reject-twice" {
++					b := breakerClient{cfg: &Config{Route12: r}, dial: connect}
++					_, err := b.open(ctx)
++					return err
++				}
++				return dial()
++			})
++			switch mode {
++			case "bad-pin", "no-issuance", "wrong-alpn", "tls13-only":
++				if err == nil || bootCount.Load() != 1 || directCount.Load() != 0 || pool.current != nil {
++					t.Fatalf("allowed direct connection without verified ticket: %v", err)
++				}
++			case "full-direct", "other-key":
++				if err == nil || !strings.Contains(err.Error(), "not resumed") || directCount.Load() != 1 {
++					t.Fatalf("accepted or retried a full direct handshake: %v", err)
++				}
++			case "reject-twice":
++				if err == nil || bootCount.Load() != 2 || directCount.Load() != 2 || pool.current != nil {
++					t.Fatalf("unbounded retry or stale ticket: %v", err)
++				}
++			default:
++				if err != nil {
++					t.Fatal(err)
++				}
++				if err = dial(); err != nil {
++					t.Fatal(err)
++				}
++				want := int32(1)
++				if mode == "rotate" {
++					want++
++				}
++				if directCount.Load() != want+1 || bootCount.Load() != want {
++					t.Fatalf("got %d direct, %d bootstrap", directCount.Load(), bootCount.Load())
++				}
++			}
++		})
++	}
++}
++
++func TestHrayTicketReservations(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		pool := new(clientSessions)
++		r := &Route12{TicketMaxUses: 3, TicketMaxAgeSeconds: 30}
++		start := make(chan struct{})
++		var issued atomic.Int32
++		fetch := func() (*routeTicket, error) {
++			issued.Add(1)
++			<-start
++			return &routeTicket{issued: time.Now()}, nil
++		}
++		got := make(chan *routeTicket, 12)
++		for range cap(got) {
++			go func() {
++				tk, err := pool.reserve(t.Context(), r, fetch)
++				if err != nil {
++					t.Error(err)
++				}
++				got <- tk
++			}()
++		}
++		synctest.Wait()
++		if issued.Load() != 1 {
++			t.Fatal("concurrent cold bootstrap")
++		}
++		ctx, cancel := context.WithCancel(t.Context())
++		done := make(chan error, 1)
++		go func() { _, err := pool.reserve(ctx, r, fetch); done <- err }()
++		synctest.Wait()
++		cancel()
++		if !errors.Is(<-done, context.Canceled) {
++			t.Fatal("waiter did not cancel independently")
++		}
++		close(start)
++		count := make(map[*routeTicket]int)
++		for range cap(got) {
++			count[<-got]++
++		}
++		if len(count) != 4 || issued.Load() != 4 {
++			t.Fatal("unexpected ticket issuance")
++		}
++		for ticket, n := range count {
++			if ticket == nil || n != 3 {
++				t.Fatal("ticket use budget violated")
++			}
++		}
++		old, _ := pool.reserve(t.Context(), r, fetch)
++		time.Sleep(30 * time.Second)
++		next, _ := pool.reserve(t.Context(), r, fetch)
++		pool.replace(old, nil)
++		last, _ := pool.reserve(t.Context(), r, fetch)
++		if old == next || next != last {
++			t.Fatal("expired ticket or late failure replaced current ticket")
++		}
++	})
 +}
 diff --git a/transport/internet/chimera/static.go b/transport/internet/chimera/static.go
 new file mode 100644
@@ -4690,10 +5475,10 @@ index 0000000..4b3b7ce
 +}
 diff --git a/transport/internet/chimera/stream_test.go b/transport/internet/chimera/stream_test.go
 new file mode 100644
-index 0000000..a9fa97d
+index 0000000..577a4ec
 --- /dev/null
 +++ b/transport/internet/chimera/stream_test.go
-@@ -0,0 +1,211 @@
+@@ -0,0 +1,210 @@
 +package chimera
 +
 +import (
@@ -4709,7 +5494,6 @@ index 0000000..a9fa97d
 +	"testing"
 +	"time"
 +
-+	utls "github.com/refraction-networking/utls"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/transport/internet"
 +	"github.com/xtls/xray-core/transport/internet/stat"
@@ -4889,7 +5673,7 @@ index 0000000..a9fa97d
 +	tc := cfg.SecuritySettings.(*xraytls.Config)
 +	for _, enabled := range []bool{false, true} {
 +		tc.EnableSessionResumption = enabled
-+		cache := utls.NewLRUClientSessionCache(1)
++		cache := newClientSessions(nil, true)
 +		for i := range 2 {
 +			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 +			c, err := dialStrictTLS(ctx, dest, cfg.ProtocolSettings.(*Config), cfg, tc, tc.GetTLSConfig(), cache)
