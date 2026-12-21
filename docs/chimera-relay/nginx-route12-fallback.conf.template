@@ -1,0 +1,33 @@
+# Optional sibling for route12d fallback_cert=0.
+# Place inside http {}, on a loopback address from the fallback route's local.
+# It receives ordinary TLS clients without SNI/with an unknown SNI and serves
+# the cover site with a certificate valid for the address visitors open.
+server {
+    listen ${CHIMERA_FALLBACK_LISTEN} ssl default_server;
+    server_name ${CHIMERA_FALLBACK_SERVER_NAME};
+    http2 on;
+    ssl_certificate ${CHIMERA_FALLBACK_CERT};
+    ssl_certificate_key ${CHIMERA_FALLBACK_KEY};
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-CHACHA20-POLY1305:ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers on;
+    ssl_buffer_size 16k;
+    ssl_session_cache shared:route12_fallback:10m;
+    ssl_session_timeout 10m;
+    ssl_session_tickets on;
+
+    location / {
+        client_max_body_size 0;
+        proxy_http_version 2;
+        proxy_set_header Host ${CHIMERA_FALLBACK_COVER_HOST};
+        proxy_set_header Authorization "";
+        proxy_pass_header Server;
+        proxy_ssl_server_name on;
+        proxy_ssl_name ${CHIMERA_FALLBACK_COVER_HOST};
+        proxy_ssl_verify on;
+        proxy_ssl_verify_depth 3;
+        proxy_ssl_trusted_certificate /etc/ssl/certs/ca-certificates.crt;
+        proxy_ssl_protocols TLSv1.2 TLSv1.3;
+        proxy_pass https://${CHIMERA_FALLBACK_COVER_IP}:${CHIMERA_FALLBACK_COVER_PORT};
+    }
+}

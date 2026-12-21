@@ -1,6 +1,7 @@
 {
   "listen": "0.0.0.0:443",
   "fallbackSni": "",
+  "fallback_cert": 1,
   "handshakeTimeout": "2s",
   "dialTimeout": "2s",
   "serverHelloTimeout": "5s",

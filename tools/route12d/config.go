@@ -21,6 +21,7 @@ const (
 type Config struct {
 	Listen              string        `json:"listen"`
 	FallbackSNI         string        `json:"fallbackSni"`
+	FallbackCert        *int          `json:"fallback_cert"`
 	FallbackMalformed   bool          `json:"fallbackMalformed"`
 	HandshakeTimeout    string        `json:"handshakeTimeout"`
 	DialTimeout         string        `json:"dialTimeout"`
@@ -209,14 +210,32 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 			resumeOnly: resumeOnly,
 		}
 	}
+	fallbackViaNginx := false
+	if c.FallbackCert != nil {
+		switch *c.FallbackCert {
+		case 0:
+			fallbackViaNginx = true
+		case 1:
+		default:
+			return nil, fmt.Errorf("fallback_cert: unsupported value %d (want 0 or 1)", *c.FallbackCert)
+		}
+	}
+	if fallbackViaNginx && c.FallbackSNI == "" {
+		return nil, errors.New("fallback_cert=0 requires fallbackSni")
+	}
 	if c.FallbackSNI != "" {
 		fallback := rc.routes[normalizeSNI(c.FallbackSNI)]
 		if fallback == nil {
 			return nil, errors.New("fallbackSni must name a configured route")
 		}
-		// Only the public target is eligible. A missing or unknown name
-		// must never select a route key or a private listener.
-		rc.fallbackTarget = fallback.target
+		// With fallback_cert omitted or 1, only the public target is eligible.
+		// With fallback_cert=0, unmatched/malformed traffic terminates at the
+		// route's local Nginx listener instead.
+		if fallbackViaNginx {
+			rc.fallbackTarget = fallback.local
+		} else {
+			rc.fallbackTarget = fallback.target
+		}
 	}
 	if c.FallbackMalformed {
 		if rc.fallbackTarget == "" {

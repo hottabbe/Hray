@@ -419,6 +419,108 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	}
 }
 
+func markerEndpoint(t *testing.T, marker string, want int) (string, <-chan []byte) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	received := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, want)
+		if _, err := io.ReadFull(c, buf); err != nil {
+			return
+		}
+		received <- buf
+		_, _ = c.Write([]byte(marker))
+	}()
+	return ln.Addr().String(), received
+}
+
+func TestFallbackCertZeroRoutesUnmatchedToNginxLocal(t *testing.T) {
+	const key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	baseHello := func(sni string) []byte {
+		return testHello(t, sni, make([]byte, 32), true, nil)
+	}
+	malformed := baseHello("")
+	msg := malformed[5:]
+	msg[len(msg)-5] = 1 // malformed supported_versions after the parsed fields
+	malformed = recordOf(22, msg)
+
+	run := func(t *testing.T, cert *int, malformedEnabled bool, wire []byte, wantMarker string) {
+		t.Helper()
+		targetAddr, targetGot := markerEndpoint(t, "target", len(wire))
+		localAddr, localGot := markerEndpoint(t, "local", len(wire))
+		cfg := Config{
+			Listen: "127.0.0.1:443", FallbackSNI: "site.test", FallbackCert: cert,
+			FallbackMalformed: malformedEnabled,
+			Routes: []RouteConfig{{
+				SNI: "site.test", Target: targetAddr, Local: localAddr, Key: key,
+			}},
+		}
+		rc, err := buildRuntimeConfig(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := newDispatcher(rc)
+		client := runDispatcherClient(t, d, wire)
+		defer client.Close()
+		marker := make([]byte, len(wantMarker))
+		if _, err := io.ReadFull(client, marker); err != nil {
+			t.Fatal(err)
+		}
+		if string(marker) != wantMarker {
+			t.Fatalf("marker = %q, want %q", marker, wantMarker)
+		}
+		gotCh, otherCh := targetGot, localGot
+		if wantMarker == "local" {
+			gotCh, otherCh = localGot, targetGot
+		}
+		select {
+		case got := <-gotCh:
+			if !bytes.Equal(got, wire) {
+				t.Fatal("fallback endpoint received altered ClientHello")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("expected fallback endpoint did not receive ClientHello")
+		}
+		select {
+		case <-otherCh:
+			t.Fatal("wrong fallback endpoint received the connection")
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+	t.Run("no-sni-direct-default", func(t *testing.T) {
+		run(t, nil, false, baseHello(""), "target")
+	})
+	t.Run("unknown-sni-direct-one", func(t *testing.T) {
+		run(t, intPtr(1), false, baseHello("other.test"), "target")
+	})
+	t.Run("no-sni-nginx-zero", func(t *testing.T) {
+		run(t, intPtr(0), false, baseHello(""), "local")
+	})
+	t.Run("unknown-sni-nginx-zero", func(t *testing.T) {
+		run(t, intPtr(0), false, baseHello("other.test"), "local")
+	})
+	t.Run("known-sni-unauthorized-still-target", func(t *testing.T) {
+		run(t, intPtr(0), false, baseHello("site.test"), "target")
+	})
+	t.Run("malformed-nginx-zero", func(t *testing.T) {
+		run(t, intPtr(0), true, malformed, "local")
+	})
+	t.Run("malformed-direct-one", func(t *testing.T) {
+		run(t, intPtr(1), true, malformed, "target")
+	})
+}
+
 func runDispatcherClient(t *testing.T, d *Dispatcher, hello []byte) net.Conn {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

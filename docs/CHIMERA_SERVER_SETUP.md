@@ -2,7 +2,7 @@
 
 Chimera — транспорт Hray на TLS 1.2/HTTP/2. Схемы ниже проверены на локальном стенде с Nginx 1.29.7. Физический ARM64, переключение Wi‑Fi/LTE и работа в сетях операторов РФ пока не проверялись.
 
-Для публичного L4-диспетчера с развилкой по SNI до `ServerHello`, `resume-only`/bootstrap, `fallbackMalformed` и отдельным Nginx-входом используйте [руководство route12](CHIMERA_ROUTE12.md): сборку `tools/route12d`, шаблоны `nginx-route12*.conf.template`, `route12-inbound.json.template` и `route12d.example.json`. Обычная схема ниже описывает базовый Nginx + Xray relay A1/A2.
+Для публичного L4-диспетчера с развилкой по SNI до `ServerHello`, `resume-only`/bootstrap, `fallbackMalformed`, гибридным fallback (`fallback_cert`) и отдельным Nginx-входом используйте [руководство route12](CHIMERA_ROUTE12.md): сборку `tools/route12d`, шаблоны `nginx-route12*.conf.template` (включая `nginx-route12-fallback.conf.template`), `route12-inbound.json.template` и `route12d.example.json`. Обычная схема ниже описывает базовый Nginx + Xray relay A1/A2.
 
 Рабочий шаблон использует фиксированный серверный буфер и поддерживает сборку Nginx с пакетным возвратом HTTP/2-кредита. На стенде эта сборка снизила медиану потоковых `WINDOW_UPDATE` при отдаче 2 МиБ с 84 до 3 в Clean и со 141 до 3 в LTE (по три прогона); входящие TLS-записи — 16–17. [Полный отчёт Раунда 2.5](CHIMERA_TSPU_BENCH.md#раунд-25-диагностика-http2-flow-control). S1 и S2 в этом шаблоне не используются. В шаблоне заданы явные `types` для HTML/CSS/JS, `map_hash_bucket_size 1024` (нужен для длинных Bearer-токенов) и TLS session cache/tickets.
 

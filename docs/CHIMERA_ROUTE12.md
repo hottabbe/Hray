@@ -272,14 +272,32 @@ route12d -check -config /etc/hray/route12d.json
 
 Необязательное поле верхнего уровня `fallbackSni` задаёт имя уже настроенного
 маршрута из `routes`. Для корректного ClientHello без SNI или с неизвестным именем
-используется **только `target`** этой записи. Исходный SNI не подменяется; ключ
-и `local` этой записи не участвуют в выборе. Пустое или отсутствующее поле сохраняет
-закрытие соединения. Несуществующий маршрут отклоняется при загрузке конфигурации.
+используется выбранный через `fallback_cert` адрес этой записи. Исходный SNI не
+подменяется; ключ записи в fallback-выборе не участвует.
+
+Необязательное поле верхнего уровня `fallback_cert` задаёт режим fallback:
+- отсутствует или `1` — прежнее поведение: используется **только `target`** записи
+  `fallbackSni`;
+- `0` — гибридный режим: используется `local` записи `fallbackSni` (локальный
+  Nginx), а не публичный `target`.
+
+Другие значения `fallback_cert` отклоняются при загрузке конфигурации; значение `0`
+требует непустой `fallbackSni`. Пустое или отсутствующее `fallbackSni` при
+значении `1`/по умолчанию сохраняет закрытие соединения. Несуществующий маршрут
+отклоняется при загрузке конфигурации. В режиме `fallback_cert: 0` на локальный
+Nginx также попадают полностью прочитанные ClientHello с ошибкой разбора, если
+включён `fallbackMalformed`. Маршрутизация по известному SNI не меняется:
+неподписанный ClientHello с SNI настроенного маршрута по-прежнему уходит на его
+`target`, а валидный SID-MAC — на его `local` через TLS 1.2 gate. Поэтому
+`fallback_cert` влияет только на fallback-ветку (без SNI/неизвестный SNI/разрешённая
+ошибка разбора) и не меняет поведение авторизованных клиентов.
+
 По умолчанию ошибка разбора тоже закрывает соединение. Настройка
-`fallbackMalformed: true` требует `fallbackSni` и позволяет передать на тот же
-публичный адрес полностью прочитанный, укладывающийся в лимиты ClientHello с
-ошибкой разбора. Частично разобранное имя не используется. Ошибки обрамления,
-обрыв при чтении, превышение лимитов и таймауты приводят к закрытию.
+`fallbackMalformed: true` требует `fallbackSni` и позволяет передать на выбранный
+fallback-адрес (`target` или `local` при `fallback_cert: 0`) полностью прочитанный,
+укладывающийся в лимиты ClientHello с ошибкой разбора. Частично разобранное имя не
+используется. Ошибки обрамления, обрыв при чтении, превышение лимитов и таймауты
+приводят к закрытию.
 
 Приватный блок Nginx слушает только loopback (`127.0.0.1:18443` и т. д.), только
 `TLSv1.2`, `http2 on`, и передаёт валидный трафик в существующий standalone Chimera
@@ -291,6 +309,63 @@ backend по h2c (`proxy_http_version 2`, проверено на Nginx 1.29.7).
 расширения ServerHello отклоняются. `serverHelloTimeout` ограничивает ожидание
 и передачу проверенного первого ответа на локальной ветке. Авторизованные
 probe/16kb пути обслуживаются существующим listener'ом Chimera.
+
+### Гибридный fallback (`fallback_cert: 0`)
+
+По умолчанию (`fallback_cert: 1` или поле отсутствует) fallback без SNI/с
+неизвестным SNI передаётся по TCP на `target` выбранного маршрута без изменения
+SNI и HTTP `Host`. Чтобы завершать такие подключения на локальном Nginx, задайте
+`fallback_cert: 0`: маршрут из `fallbackSni` должен указывать своим `local` на
+Nginx listener, который принимает обычные браузерные TLS-соединения без SNI
+(TLS 1.2/1.3), предъявляет сертификат, валидный для IP/домена, по которому
+приходят посетители, и отдаёт cover-страницу или проксирует её с нужным
+`Host`/SNI. Приватный шаблон `nginx-route12.conf.template` проверяет SNI/HTTP/2 и
+предназначен только для SID-MAC-ветки Chimera, поэтому для гибридного fallback
+используйте отдельный loopback-listener по шаблону
+[`chimera-relay/nginx-route12-fallback.conf.template`](chimera-relay/nginx-route12-fallback.conf.template).
+
+Пример конфигурации с отдельным fallback-маршрутом:
+
+```json
+{
+  "listen": "0.0.0.0:443",
+  "fallbackSni": "fallback.internal",
+  "fallback_cert": 0,
+  "fallbackMalformed": true,
+  "routes": [
+    {
+      "sni": "site.example",
+      "target": "203.0.113.10:443",
+      "local": "127.0.0.1:18443",
+      "key": "<CHIMERA_ROUTE_KEY>",
+      "direct": "full-or-resume"
+    },
+    {
+      "sni": "fallback.internal",
+      "target": "203.0.113.10:443",
+      "local": "127.0.0.1:18444",
+      "key": "<UNUSED_RANDOM_KEY>",
+      "direct": "full-or-resume"
+    }
+  ]
+}
+```
+
+`fallback.internal` — служебное DNS-имя, его не использует клиент; `target` этой
+записи обязателен по схеме маршрута, но в fallback-ветке при `fallback_cert: 0` не
+используется. Если один и тот же локальный Nginx корректно обслуживает и
+SID-MAC-ветку, и обычный fallback, можно указать `fallbackSni` на основной маршрут;
+однако шаблон `nginx-route12.conf.template` для этого не подходит.
+
+Для шаблона fallback-Nginx задаются переменные:
+`CHIMERA_FALLBACK_LISTEN` (loopback-адрес, совпадающий с `local` fallback-маршрута),
+`CHIMERA_FALLBACK_SERVER_NAME`, `CHIMERA_FALLBACK_CERT`,
+`CHIMERA_FALLBACK_KEY`, `CHIMERA_FALLBACK_COVER_IP`,
+`CHIMERA_FALLBACK_COVER_HOST`, `CHIMERA_FALLBACK_COVER_PORT`. Сертификат должен
+подтверждать адрес, по которому приходят посетители (IP SAN или DNS SAN вашего
+домена), а не только cover-хост. Такой listener доступен с публичного `443` через
+fallback-ветку, поэтому не размещайте на нём backend без отдельной авторизации:
+Chimera-backend остаётся на отдельном приватном listener с проверкой Bearer.
 
 ### Связка шаблонов
 
@@ -349,6 +424,11 @@ Bearer и VLESS UUID — три разные проверки.
 - Неавторизованный ClientHello с известным SNI уходит на настоящий сайт байт-в-байт:
   сканер/браузер получает подлинный TLS-сертификат, `ServerHello` и HTTP сайта. Меняются
   IP-источник у сайта (наш сервер), TCP-параметры и задержки.
+- Fallback-ветка (`fallback_cert`): при `1`/по умолчанию запросы без SNI или с
+  неизвестным SNI получают TLS-ответ `target` (например, сертификат настоящего сайта,
+  но с исходным `Host`). При `0` они завершаются на локальном Nginx из `local`
+  fallback-маршрута и получают его сертификат и настроенный cover-ответ. Это не
+  меняет сертификат/маршрут неподписанных запросов с известным SNI.
 - В режиме `browser` клиент предлагает браузерный набор параметров: `supported_versions`
   содержит TLS 1.3, но локальный Nginx выбирает TLS 1.2 и `h2`. Пассивно видны SNI и
   собственный сертификат входа при полном handshake, в том числе возможное расхождение
@@ -379,8 +459,8 @@ Bearer и VLESS UUID — три разные проверки.
   профиля в `infra/conf/transport_chimera.go`, тесты `route12_test.go`,
   `session_test.go`, `resume_limits_test.go` и `TestHrayRoute12ResumePolicy`.
 - `tools/route12d`: L4-диспетчер с разбором фрагментированного ClientHello, replay-cache,
-  SNI-картой, raw TCP-форвардом и фильтром локального TLS 1.2 ServerHello; тесты
-  `GO111MODULE=off go test .`.
+  SNI-картой, raw TCP-форвардом, настраиваемым `fallback_cert` гибридным fallback и
+  фильтром локального TLS 1.2 ServerHello; тесты `GO111MODULE=off go test .`.
 - Android: `Route12Settings`/`ChimeraSettings`, импорт `route12` из JSON-подписки,
   генерация `chimeraSettings.route12` в `XrayConfig`, отключение авто-16KB-пробы для
   route12-профиля; JVM-тест `Route12SettingsTest`.

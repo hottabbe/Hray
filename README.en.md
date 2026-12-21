@@ -33,7 +33,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 ## Highlights
 
 - **Xray without dumbing it down.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS are exposed as typed controls — no raw JSON editor.
-- **Chimera and route12.** A profile-driven TLS 1.2/HTTP/2 relay transport with `16KB-Breaker`, the SID-MAC `ServerHello` fork (`tools/route12d`), `resume-only`/bootstrap and weak-mobile-network tuning.
+- **Chimera and route12.** A profile-driven TLS 1.2/HTTP/2 relay transport with `16KB-Breaker`, the SID-MAC `ServerHello` fork (`tools/route12d`), configurable hybrid fallback (`fallback_cert`), `resume-only`/bootstrap and weak-mobile-network tuning.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
