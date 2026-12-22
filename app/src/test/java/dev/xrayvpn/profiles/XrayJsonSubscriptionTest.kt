@@ -604,6 +604,25 @@ class XrayJsonSubscriptionTest {
     }
 
     @Test
+    fun importsStandaloneXhttpOverHttp3FromJsonAndVlessLinks() {
+        val http3 = """"security":"tls","tlsSettings":{"alpn":["h3"]}"""
+        val xhttp = """"mode":"stream-one","path":"/api/stream""""
+        val json = config(outbound(""""network":"xhttp",$http3,"xhttpSettings":{$xhttp}"""))
+        val profile = SubscriptionParser.parse("[$json]").single()
+        val link = "vless://$uuid@edge.example:443?security=tls&type=xhttp&alpn=h3&mode=stream-one&path=%2Fapi%2Fstream"
+        assertEquals(VlessTransport.XHTTP, profile.transport)
+        assertEquals(listOf("h3"), profile.alpn)
+        assertEquals("stream-one", profile.xhttpMode)
+        assertEquals(profile.id, SubscriptionParser.parse(link).single().id)
+        assertTrue(SubscriptionParser.parse(link.replace("alpn=h3", "alpn=h3,h2")).isEmpty())
+        assertTrue(SubscriptionParser.parse(json.replace("""["h3"]""", """["h3","h2"]""")).isEmpty())
+        val relay = config(outbound(
+            """"network":"xhttp",$http3,"xhttpSettings":{$xhttp,"headers":{"Authorization":"Bearer test-credential"}}""",
+        ))
+        assertTrue(SubscriptionParser.parse(relay).isEmpty())
+    }
+
+    @Test
     fun rejectsUnrepresentableTransportAndSecurityOverrides() {
         val invalidStreams = listOf(
             """"network":"grpc","grpcSettings":{"unknown":true},$tls""",

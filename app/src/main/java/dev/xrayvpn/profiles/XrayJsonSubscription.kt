@@ -510,7 +510,7 @@ internal object XrayJsonSubscription {
             is List<*> -> raw
             else -> throw UnsupportedConfig
         }
-        checkSupported(protocols.all { it == "h2" || it == "http/1.1" })
+        checkSupported(protocols.all { it is String && it in SubscriptionParser.supportedAlpn })
         return protocols.joinToString(",")
     }
 

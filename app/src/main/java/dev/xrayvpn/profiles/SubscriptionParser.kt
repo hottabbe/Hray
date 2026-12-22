@@ -27,6 +27,7 @@ object SubscriptionParser {
     internal val fingerprints = setOf(
         "chrome", "yandex", "firefox", "safari", "ios", "android", "edge", "360", "qq", "random", "randomized",
     )
+    internal val supportedAlpn = setOf("h2", "http/1.1", "h3")
     private val parameters = setOf(
         "type", "security", "encryption", "flow", "sni", "pbk", "sid", "fp", "spx", "pqv", "headerType",
         "alpn", "allowInsecure", "host", "path", "mode", "extra", "packetEncoding", "serviceName", "authority",
@@ -246,7 +247,9 @@ object SubscriptionParser {
                 publicKey = ""
                 shortId = ""
                 alpn = query["alpn"].orEmpty().takeIf { it.isNotEmpty() }?.split(',').orEmpty()
-                if (alpn.size != alpn.toSet().size || alpn.any { it != "h2" && it != "http/1.1" }) return null
+                if (alpn.size != alpn.toSet().size || alpn.any { it !in supportedAlpn }) return null
+                // Xray selects the QUIC dialer only when h3 is the sole ALPN.
+                if ("h3" in alpn && (transport != VlessTransport.XHTTP || alpn.size != 1)) return null
                 if (usesHttp1Upgrade && "h2" in alpn) return null
                 if (transport == VlessTransport.GRPC && alpn.isNotEmpty() && alpn != listOf("h2")) return null
                 if (transport == VlessTransport.CHIMERA && alpn.isNotEmpty() && alpn != listOf("h2")) return null
