@@ -18,6 +18,7 @@ One subscription, typed Xray controls, no extra noise.
 
 [**Download APK**](https://github.com/hottabbe/Hray/releases/latest/download/Hray-arm64.apk) ·
 [All releases](https://github.com/hottabbe/Hray/releases) ·
+[Documentation](docs/README.md) ·
 [Xray compatibility](docs/XRAY_COMPATIBILITY.md) ·
 [Русский](README.md)
 
@@ -28,19 +29,19 @@ One subscription, typed Xray controls, no extra noise.
 > [A1 and A2 profiles](docs/CHIMERA.md) · [Server setup](docs/CHIMERA_SERVER_SETUP.md) · [Route12](docs/CHIMERA_ROUTE12.md) · [16 KB diagnostics](docs/CHIMERA_16KB.md) (Russian)
 
 > [!IMPORTANT]
-> Requires Android 8.0+ and ARM64. Hray uses Android's `VpnService`, so the system asks for VPN permission on the first connection. APKs from **Releases** are signed with the Hray release key; debug builds must be uninstalled before installing a release build.
+> Requires Android 8.0+ and ARM64. Android asks for VPN permission on the first connection. APKs from **Releases** update Hray installations with the same signing key. **Hray Preview** uses a separate package so it can be installed alongside Hray.
 
-Hray imports a subscription or a single node from one field: `vless://`, `https://`, Xray JSON, YAML, `happ://add/` and `v2raytun://import/`. The format is detected from the content, not the file extension. The engine is a native Xray-core build with Hray patches: warm Telegram transports, accurate flow metrics, lazy dialing and careful ICMP handling for UDP/443.
+Hray imports a subscription or a single node from one field: `vless://`, `https://`, Xray JSON, YAML using the Xray schema, and [link wrappers](docs/SUBSCRIPTION_REFRESH.md#importing-links). The response format is detected from the content, not the file extension.
 
 ## Highlights
 
-- **Xray without dumbing it down.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS are exposed as typed controls — no raw JSON editor.
+- **Xray options.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS. The [compatibility guide](docs/XRAY_COMPATIBILITY.md) lists what profiles and imports support.
 - **Chimera and route12.** A profile-driven TLS 1.2/HTTP/2 relay transport with `16KB-Breaker`, the SID-MAC `ServerHello` fork (`tools/route12d`), configurable hybrid fallback (`fallback_cert`), `resume-only`/bootstrap and weak-mobile-network tuning.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
 - **Live status.** Ongoing notification with the current node, ping and speed; ping and subscription refresh work without dropping the tunnel.
-- **Updates.** Hray checks GitHub releases every 12 hours, downloads the APK in advance and installs it only when you press “Update”. Android asks once to allow installs from Hray.
+- **Updates.** Background GitHub checks are scheduled every 12 hours. Hray can download the APK in advance; you confirm installation.
 - **Privacy.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only.
 
 <table>
@@ -62,7 +63,7 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 2. Tap **+** and paste a subscription URL, a `vless://` link, JSON or YAML — or scan a QR code.
 3. Pick a server and tap the power button. Allow Android to create the VPN connection.
 4. Use **Settings → Traffic settings** when needed: the Balanced, Anti-TSPU and Speed presets only change acceleration fields.
-5. When a new version is available, open **Settings → Updates**: the APK is already downloaded, press “Update”. Android asks once to allow installs from this source.
+5. When a new version is available, open **Settings → Updates**. Download the APK there if it is not already cached. Android may ask you to allow installs from Hray.
 
 ## Build
 
@@ -71,6 +72,9 @@ Requires JDK 21, Android SDK 36 and the Gradle wrapper from the repository.
 ```bash
 # Debug (ARM64)
 ./gradlew :app:assembleDebug -PfieldAbi=arm64-v8a
+
+# Optimized Hray Preview, installed alongside Hray
+./gradlew :app:assembleDebug -PfieldAbi=arm64-v8a -PhraySideBySide=true -PhrayMinify=true
 
 # Unsigned release (CI signs it)
 ./gradlew :app:assembleRelease -PfieldAbi=arm64-v8a
@@ -108,8 +112,8 @@ Third-party components and licenses are listed in
 ## Compatibility
 
 - Android 8.0 (API 26) or newer, `arm64-v8a` only.
-- Every Xray option applicable to an Android client is available in the UI;
-  the full coverage matrix is in [`docs/XRAY_COMPATIBILITY.md`](docs/XRAY_COMPATIBILITY.md).
+- Hray still imports supported legacy VLESS subscriptions with Xray-core 26.12.22.
+  It does not run arbitrary provider configs. See the [compatibility guide](docs/XRAY_COMPATIBILITY.md).
 - Hray does not replace the system VPN and cannot run without `VpnService` permission.
 - Battery usage depends on the core, transport and enabled ping checks.
 

@@ -25,7 +25,8 @@ backend. [Как задаётся режим 16 КБ](../CHIMERA_16KB.md).
 
 ## Вход через Route12
 
-[Пример route12d](route12d.example.json) описывает выбор TCP-адреса.
+[Пример route12d](route12d.example.json) рассчитан на
+[диспетчер из текущих исходников](../CHIMERA_ROUTE12.md#сервер-route12d).
 В варианте из этих шаблонов [приватный Nginx](nginx-route12.conf.template)
 передаёт `Authorization` дальше: токен обязательно проверяет **Xray**.
 Для этого используйте `route12-inbound.json.template` в массиве `inbounds`.

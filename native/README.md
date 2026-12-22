@@ -30,8 +30,8 @@ restart any service. For a live relay, follow the
 
 Requirements are Bash, Go **1.27.3**, `curl`, `tar`, `patch`, an internet
 connection and several GiB of free space. Binary and AAR builds also use
-`sha256sum`. Android needs JDK 21, the
-Android SDK and NDK 29.0.14206865, with `JAVA_HOME`, `ANDROID_HOME` and
+`sha256sum`. Android needs JDK 21, the Android SDK and NDK 29.0.14206865,
+with `JAVA_HOME`, `ANDROID_HOME` and
 `ANDROID_NDK_HOME` set. Sources and Linux builds do not need the Android SDK.
 
 ## Builds
@@ -106,7 +106,8 @@ per-flow byte counters, duration and Linux `TCP_INFO` at close. The fast
 dial option reduces five VLESS attempts to three and the TCP budget from
 16 s to 6 s, including the RAW TLS/REALITY handshake. `hray.uplink.kibps`
 paces TUN TCP payload across routes in chunks up to 8 KiB; `0` disables it.
-See the [field results](../docs/PERF_FIELD_2026-12-08.md).
+See the [traffic settings](../docs/TRAFFIC_SETTINGS.md) and the
+[historical field results](../docs/PERF_FIELD_2026-12-08.md).
 
 ## Native checks
 

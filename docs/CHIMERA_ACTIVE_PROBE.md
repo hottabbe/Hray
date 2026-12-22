@@ -17,11 +17,14 @@
 | `GET /api/stream/probe/64k` | Проверка передачи | `200`, 65 536 байт |
 | `/api/stream/16kb/` | [Режим 16 КБ](CHIMERA_16KB.md) | Короткие запросы одной сессии |
 
-В [шаблонах A1/A2](chimera-relay/README.md#nginx-перед-a1a2) Nginx проверяет
+В [шаблонах A1/A2](chimera-relay/README.md#nginx-перед-a1a2) и на рабочем
+входе Hray Nginx проверяет
 `Authorization: Bearer …` и удаляет заголовок перед передачей на loopback.
 В [шаблоне Route12](chimera-relay/nginx-route12.conf.template) Nginx сохраняет
 заголовок. В этом случае и при прямом TLS на Xray проверку выполняет
-`chimeraSettings.token` на сервере. Пустое значение отключает эту проверку.
+`chimeraSettings.token` на сервере. Пустое значение отключает эту проверку:
+такой h2c-backend должен оставаться приватным и принимать трафик только от
+входа, который уже проверил токен.
 UUID внутри потока проверяет VLESS.
 
 ## Варианты Nginx
