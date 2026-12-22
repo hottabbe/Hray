@@ -5,6 +5,35 @@ After a native change, rebuild the AAR and update its checksum here. Android
 and Linux use the same engine patches. The Linux binary includes both the
 client and the server for `network: "chimera"`.
 
+## Interactive patch installer
+
+Clone Hray or download **Code → Download ZIP** from GitHub and extract it.
+Run from the repository root:
+
+```sh
+bash native/install-hray-patches.sh
+```
+
+In the menu, select **1** to prepare patched sources (the default), **2** or
+**3** to build `xray-chimera` for Linux amd64 or arm64, or **4** to build
+`libXray.aar` for Android. Enter a new output directory, or accept
+`hray-patched` in the current directory, then confirm with `y` or `д`.
+
+The installer downloads the [pinned sources](#pinned-sources-and-patches)
+and applies the same patch set as the regular build. Source-only mode leaves
+`core/`, `lib/` and `xnet/` in the selected directory; their Go modules use
+relative paths to one another. Build modes put the artifact at the top
+level and keep the build tree in a `hray-libxray.*` subdirectory.
+Run as a regular user: the installer does not install a system binary or
+restart any service. For a live relay, follow the
+[A1/A2 setup guide](../docs/CHIMERA_SERVER_SETUP.md).
+
+Requirements are Bash, Go **1.27.3**, `curl`, `tar`, `patch`, an internet
+connection and several GiB of free space. Binary and AAR builds also use
+`sha256sum`. Android needs JDK 21, the
+Android SDK and NDK 29.0.14206865, with `JAVA_HOME`, `ANDROID_HOME` and
+`ANDROID_NDK_HOME` set. Sources and Linux builds do not need the Android SDK.
+
 ## Builds
 
 From the repository root, use Bash, Go **1.27.3**, `curl`, `tar`, `patch`
@@ -18,6 +47,9 @@ bash native/build-hray-libxray.sh "$PWD/app/libs/libXray.aar"
 
 # Linux: use linux-arm64 instead on ARM64.
 HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$PWD/xray"
+
+# Patched sources only: the destination must not exist.
+HRAY_BUILD_TARGET=sources bash native/build-hray-libxray.sh "$PWD/hray-patched"
 ```
 
 The Linux-only `HRAY_BUILD_SAME_STACK=1` option builds the loopback

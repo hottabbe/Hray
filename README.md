@@ -92,6 +92,11 @@ Hray импортирует подписку или отдельный узел 
 ICMP port-unreachable и настраиваемый бюджет dial. Подробности сборки и
 контрольные суммы AAR — в [`native/README.md`](native/README.md).
 
+Чтобы применить патчи у себя, запустите из корня репозитория
+`bash native/install-hray-patches.sh`. В меню можно подготовить исходники
+или сразу собрать Xray для Linux либо `libXray.aar` для Android.
+[Требования и результаты сборки](native/README.md#interactive-patch-installer).
+
 Сторонние компоненты и лицензии перечислены в
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 

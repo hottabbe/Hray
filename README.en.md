@@ -97,6 +97,11 @@ lazy TCP dialing, early rejection of Vision UDP/443, optional ICMP
 port-unreachable and a configurable dial budget. Build details and AAR
 checksums are in [`native/README.md`](native/README.md).
 
+To apply the patches yourself, run `bash native/install-hray-patches.sh` from
+the repository root. The menu can prepare patched sources or build Xray for
+Linux or `libXray.aar` for Android.
+[Requirements and outputs](native/README.md#interactive-patch-installer).
+
 Third-party components and licenses are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 

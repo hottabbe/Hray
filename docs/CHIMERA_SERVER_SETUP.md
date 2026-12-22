@@ -27,18 +27,21 @@ Xray проверяет UUID VLESS. Оба режима Chimera работают
 
 ## 2. Соберите ядро
 
-Из корня Hray с Go **1.27.3** выполните:
+Из корня Hray с Go **1.27.3** запустите
+`bash native/install-hray-patches.sh` и выберите **2** для Linux amd64 или **3**
+для Linux arm64. Установщик положит `xray-chimera` в выбранный каталог.
+Чтобы продолжить по инструкции, укажите этот каталог в `work`
+(по умолчанию `$PWD/hray-patched`):
 
 ```sh
 repo="$PWD"
-work=$(mktemp -d)
-HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$work/xray-chimera"
+work="$PWD/hray-patched"
 sudo install -m 0755 "$work/xray-chimera" /usr/local/bin/xray-chimera
 XRAY=/usr/local/bin/xray-chimera
 ```
 
-Для ARM64 замените `linux-amd64` на `linux-arm64`. Используйте
-[полную сборку](../native/README.md): штатный Xray не регистрирует `network: "chimera"`.
+Для автоматизации доступны [команды сборки без меню](../native/README.md#builds).
+Штатный Xray не регистрирует `network: "chimera"`.
 Если `run -test` сообщает `unknown transport protocol: chimera`, проверьте
 путь к бинарнику, включая путь в конфигурации службы.
 
