@@ -17,7 +17,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.MaterialTheme
@@ -763,13 +762,13 @@ internal fun TrafficSettingsScreen(
             }
         }
     }
-    if (!showGlobal && editError != null) AlertDialog(
+    if (!showGlobal && editError != null) HrayAlertDialog(
         onDismissRequest = { editError = null },
         title = { Text("Не удалось применить") },
         text = { Text(editError.orEmpty()) },
         confirmButton = { TextButton(onClick = { editError = null }) { Text("Закрыть") } },
     )
-    if (reset) AlertDialog(
+    if (reset) HrayAlertDialog(
         onDismissRequest = { reset = false },
         title = { Text("Восстановить настройки?") },
         text = {
@@ -1022,7 +1021,7 @@ private fun TrafficValue(
         enabled = enabled,
         onClick = { opened = true },
     )
-    if (opened) AlertDialog(
+    if (opened) HrayAlertDialog(
         onDismissRequest = { opened = false },
         title = { Text(title) },
         text = {
@@ -1098,7 +1097,7 @@ private fun TrafficDnsPicker(
             opened = true
         },
     )
-    if (opened) AlertDialog(
+    if (opened) HrayAlertDialog(
         onDismissRequest = { opened = false },
         title = { Text(if (manual) "$title: свой адрес" else title) },
         text = {

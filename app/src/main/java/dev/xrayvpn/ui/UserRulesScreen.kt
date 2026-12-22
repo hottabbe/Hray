@@ -27,7 +27,6 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -729,7 +728,7 @@ private fun RuleDialog(model: HomeModel, initial: UserRouteRule?, close: () -> U
         duplicate -> "Такое правило уже есть"
         else -> null
     }
-    AlertDialog(
+    HrayAlertDialog(
         onDismissRequest = close,
         title = { Text(if (initial == null) "Новое правило" else "Изменить правило") },
         text = {

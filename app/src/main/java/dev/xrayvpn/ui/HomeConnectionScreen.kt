@@ -3,12 +3,9 @@
 package dev.xrayvpn.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,6 +17,7 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -50,11 +48,10 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
@@ -68,7 +65,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -83,14 +80,16 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -151,11 +150,11 @@ internal fun HomeConnectionScreen(
     canProbe: Boolean,
     onAdd: () -> Unit,
     onSettings: (ProfileGroup, VlessProfile?) -> Unit,
+    screenVisible: Boolean = true,
 ) {
     val context = LocalContext.current
     val favoritesStore = remember(context) { VpnFavoritesStore(context) }
     var favorites by remember(favoritesStore) { mutableStateOf(favoritesStore.load()) }
-    val liveTelemetry = rememberTunnelTelemetry()
     var sortByProbe by rememberSaveable { mutableStateOf(false) }
     var expandedNode by remember { mutableStateOf<Pair<ProfileGroup, VlessProfile>?>(null) }
     var a2RealityProfile by remember { mutableStateOf<VlessProfile?>(null) }
@@ -163,6 +162,7 @@ internal fun HomeConnectionScreen(
     var switchSubscriptions by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
+    val animatorsEnabled = LocalMotionPolicy.current.animatorsEnabled
 
     val subscriptions = remember(model.groups) { model.groups.filter { it.source.url.isNotEmpty() } }
     val selectedGroup = remember(model.groups, model.selected) {
@@ -173,7 +173,7 @@ internal fun HomeConnectionScreen(
     val hasTun = status == TunnelStatus.Active || status == TunnelStatus.Switching || status == TunnelStatus.Blocked
     val selectedKey = selectedGroup?.source?.id?.let { groupId -> selectedProfile?.id?.let { "$groupId/$it" } }
     val selectedProbe = selectedProfile?.let { model.probeResults[it.id] }
-    val livePingMillis = (if (hasTun) liveTelemetry.pingMillis else null) ?: probeLatency(selectedProbe)
+    val fallbackPingMillis = probeLatency(selectedProbe)
     val profiles = activeGroup?.profiles.orEmpty()
     val sections = remember(profiles) {
         profiles.mapNotNull { it.section?.trim()?.takeIf(String::isNotEmpty) }.distinct()
@@ -194,7 +194,8 @@ internal fun HomeConnectionScreen(
         }
     }
 
-    val visibleProfiles = remember(activeGroup?.source?.id, profiles, category, favorites, sortByProbe, model.probing, model.probeResults) {
+    val sortResults = if (sortByProbe && !model.probing) model.probeResults else null
+    val visibleProfiles = remember(activeGroup?.source?.id, profiles, category, favorites, sortResults) {
         val filtered = when (category) {
             null -> profiles
             FavoriteCategory -> profiles.filter { profile ->
@@ -202,7 +203,7 @@ internal fun HomeConnectionScreen(
             }
             else -> profiles.filter { it.section == category }
         }
-        if (sortByProbe && !model.probing) filtered.sortedWithinSections(model.probeResults) else filtered
+        if (sortResults != null) filtered.sortedWithinSections(sortResults) else filtered
     }
 
     val density = LocalDensity.current
@@ -211,6 +212,9 @@ internal fun HomeConnectionScreen(
         derivedStateOf {
             listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > collapseThreshold
         }
+    }
+    val heroVisible by remember(listState) {
+        derivedStateOf { listState.layoutInfo.visibleItemsInfo.any { it.key == "hero" } }
     }
 
     Box(
@@ -227,8 +231,8 @@ internal fun HomeConnectionScreen(
                     ConnectionHero(
                         status = status,
                         selectedProfile = selectedProfile,
-                        livePingMillis = livePingMillis,
-                        liveSpeedLabel = liveTelemetry.speedLabel,
+                        fallbackPingMillis = fallbackPingMillis,
+                        visible = screenVisible && heroVisible,
                         active = hasTun,
                         canConnect = canConnect,
                         action = connect,
@@ -237,11 +241,7 @@ internal fun HomeConnectionScreen(
             }
             if (model.busy) item("busy") {
                 Box(Modifier.padding(bottom = 12.dp)) {
-                    LinearProgressIndicator(
-                        Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceContainer,
-                    )
+                    HomeBusyProgress()
                 }
             }
             model.error?.let { issue ->
@@ -372,19 +372,24 @@ internal fun HomeConnectionScreen(
         AnimatedVisibility(
             visible = collapsed,
             modifier = Modifier.widthIn(max = 680.dp).fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-            enter = fadeIn(tween(280)) +
-                slideInVertically(tween(280)) { -it / 3 } +
-                scaleIn(tween(280), initialScale = 0.95f),
-            exit = fadeOut(tween(180)) +
-                slideOutVertically(tween(220)) { -it / 3 } +
-                scaleOut(tween(220), targetScale = 0.95f),
+            enter = fadeIn(HrayMotion.enter()) +
+                slideInVertically(HrayMotion.enter()) { -it / 3 } +
+                scaleIn(HrayMotion.enter(), initialScale = 0.95f),
+            exit = fadeOut(HrayMotion.exit()) +
+                slideOutVertically(HrayMotion.exit()) { -it / 3 } +
+                scaleOut(HrayMotion.exit(), targetScale = 0.95f),
         ) {
+            val livePingMillis = if (hasTun) rememberTunnelPing(screenVisible && collapsed) else null
             StickyPowerPill(
                 status = status,
                 profile = selectedProfile,
-                pingMillis = livePingMillis,
+                pingMillis = livePingMillis ?: fallbackPingMillis,
                 enabled = canConnect,
-                onExpand = { scope.launch { listState.animateScrollToItem(0) } },
+                onExpand = {
+                    scope.launch {
+                        if (animatorsEnabled) listState.animateScrollToItem(0) else listState.scrollToItem(0)
+                    }
+                },
                 onPower = connect,
             )
         }
@@ -464,15 +469,19 @@ internal fun HomeConnectionScreen(
 private fun ConnectionHero(
     status: TunnelStatus,
     selectedProfile: VlessProfile?,
-    livePingMillis: Int?,
-    liveSpeedLabel: String?,
+    fallbackPingMillis: Int?,
+    visible: Boolean,
     active: Boolean,
     canConnect: Boolean,
     action: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val seconds = rememberTunnelSessionSeconds(active)
-    val haptic = LocalHapticFeedback.current
+    val motion = LocalMotionPolicy.current
+    val seconds = rememberTunnelSessionSeconds(active, visible)
+    val telemetry = if (active) rememberTunnelTelemetry(visible) else HomeTunnelTelemetry()
+    val livePingMillis = telemetry.pingMillis ?: fallbackPingMillis
+    val view = LocalView.current
+    val interaction = remember { MutableInteractionSource() }
     val dark = colors.surface.luminance() < 0.5f
     val heroStart = if (dark) Color(0xFF1D4ED8) else Color(0xFF2563EB)
     val heroEnd = if (dark) Color(0xFF4338CA) else Color(0xFF4F46E5)
@@ -486,19 +495,23 @@ private fun ConnectionHero(
         TunnelStatus.Stopping -> "Остановка туннеля…"
         TunnelStatus.Failed -> "Не удалось подключиться"
     }
-    val nodeLine = selectedProfile?.let { "${nodeLeadingLabel(it)} ${nodeDisplayName(it)}" } ?: "Узел не выбран"
-    val speedLine = when {
-        active -> liveSpeedLabel ?: "↓ 0.0 МБ/с · ↑ 0.0 МБ/с"
-        else -> "↓ 0.0 МБ/с · ↑ 0.0 МБ/с"
+    val nodeLine = remember(selectedProfile?.name) {
+        selectedProfile?.let { "${nodeLeadingLabel(it)} ${nodeDisplayName(it)}" } ?: "Узел не выбран"
     }
+    val speedLine = telemetry.speedLabel ?: "↓ 0.0 МБ/с · ↑ 0.0 МБ/с"
     // The connected gradient grows from the power button instead of replacing the card at once.
     val reveal = remember { Animatable(if (active) 1f else 0f) }
     val geometry = remember { HeroRevealGeometry() }
-    LaunchedEffect(active) {
+    LaunchedEffect(active, motion.resumed, motion.animatorsEnabled) {
+        val target = if (active) 1f else 0f
+        if (!motion.resumed || !motion.animatorsEnabled) {
+            reveal.snapTo(target)
+            return@LaunchedEffect
+        }
         reveal.animateTo(
-            targetValue = if (active) 1f else 0f,
+            targetValue = target,
             animationSpec = tween(
-                durationMillis = if (active) 540 else 320,
+                durationMillis = if (active) HrayMotion.Reveal else HrayMotion.Conceal,
                 easing = FastOutSlowInEasing,
             ),
         )
@@ -521,30 +534,30 @@ private fun ConnectionHero(
         Box(
             Modifier
                 .matchParentSize()
-                .drawWithContent {
-                    val contentScope = this
-                    val hero = geometry.hero
-                    val power = geometry.power
-                    val center = if (hero != null && power != null) {
-                        val heroOrigin = hero.positionInRoot()
-                        val powerOrigin = power.positionInRoot()
-                        Offset(
-                            powerOrigin.x - heroOrigin.x + power.size.width / 2f,
-                            powerOrigin.y - heroOrigin.y + power.size.height / 2f,
-                        )
-                    } else {
-                        // Fallback mirrors the power button slot: right side of the header row.
-                        Offset(size.width - 46.dp.toPx(), 47.dp.toPx())
-                    }
-                    val radius = maxRevealRadius(center, size.width, size.height) * fraction
-                    if (radius > 0.5f) {
-                        clipPath(Path().apply { addOval(Rect(center = center, radius = radius)) }) {
-                            contentScope.drawContent()
+                .drawWithCache {
+                    val gradient = Brush.linearGradient(listOf(heroStart, heroEnd))
+                    val path = Path()
+                    onDrawWithContent {
+                        val progress = reveal.value
+                        if (progress >= 1f) {
+                            drawRect(gradient)
+                        } else if (progress > 0f) {
+                            val hero = geometry.hero
+                            val power = geometry.power
+                            val center = if (hero != null && power != null && hero.isAttached && power.isAttached) {
+                                hero.localPositionOf(power, Offset(power.size.width / 2f, power.size.height / 2f))
+                            } else {
+                                Offset(size.width - 46.dp.toPx(), 47.dp.toPx())
+                            }
+                            val radius = maxRevealRadius(center, size.width, size.height) * progress
+                            path.reset()
+                            path.addOval(Rect(center = center, radius = radius))
+                            clipPath(path) { drawRect(gradient) }
                         }
                     }
-                }
-                .background(Brush.linearGradient(listOf(heroStart, heroEnd))),
+                },
         )
+        ConnectionAmbient(status, visible, Modifier.matchParentSize())
         Column(
             Modifier.fillMaxWidth().padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -585,6 +598,8 @@ private fun ConnectionHero(
                 Box(
                     Modifier
                         .size(56.dp)
+                        .onGloballyPositioned { geometry.power = it }
+                        .pressScale(interaction, 0.91f)
                         .then(
                             if (active) Modifier
                             else Modifier.shadow(
@@ -596,9 +611,8 @@ private fun ConnectionHero(
                         )
                         .clip(CircleShape)
                         .background(powerColor)
-                        .onGloballyPositioned { geometry.power = it }
-                        .clickable(enabled = canConnect, role = Role.Button) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        .clickable(interaction, ripple(), enabled = canConnect, role = Role.Button) {
+                            view.toggleTick(!active)
                             action()
                         },
                     contentAlignment = Alignment.Center,
@@ -666,7 +680,8 @@ private fun StickyPowerPill(
     onPower: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val haptic = LocalHapticFeedback.current
+    val view = LocalView.current
+    val interaction = remember { MutableInteractionSource() }
     val active = status == TunnelStatus.Active || status == TunnelStatus.Switching || status == TunnelStatus.Blocked
     val textColor = if (active) Color.White else colors.onSurface
     Surface(
@@ -701,10 +716,11 @@ private fun StickyPowerPill(
                 Modifier
                     .padding(end = 10.dp)
                     .size(32.dp)
+                    .pressScale(interaction, 0.91f)
                     .clip(CircleShape)
                     .background(if (active) Color.White.copy(alpha = 0.22f) else colors.primary)
-                    .clickable(enabled = enabled, role = Role.Button) {
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    .clickable(interaction, ripple(), enabled = enabled, role = Role.Button) {
+                        view.toggleTick(!active)
                         onPower()
                     },
                 contentAlignment = Alignment.Center,
@@ -799,13 +815,6 @@ private fun SubscriptionDock(
                     )
                 }
             }
-            if (busy) {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth().height(3.dp).clip(CircleShape),
-                    color = colors.primary,
-                    trackColor = colors.surfaceContainer,
-                )
-            }
         }
     }
 }
@@ -863,16 +872,16 @@ private fun HomeChip(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    val background = when {
+    val background by animateColorAsState(when {
         accentSoft -> colors.primaryContainer
         selected -> colors.primary
         else -> colors.surface
-    }
-    val foreground = when {
+    }, tween(HrayMotion.Feedback), label = "chip background")
+    val foreground by animateColorAsState(when {
         accentSoft -> colors.primary
         selected -> colors.onPrimary
         else -> colors.onSurfaceVariant
-    }
+    }, tween(HrayMotion.Feedback), label = "chip label")
     Box(
         Modifier
             .heightIn(min = 32.dp)
@@ -925,6 +934,18 @@ private fun HomeProbeSummary(model: HomeModel, sorted: Boolean, toggleSort: () -
 }
 
 @Composable
+private fun HomeBusyProgress() {
+    val colors = MaterialTheme.colorScheme
+    val bar = Modifier.fillMaxWidth().height(3.dp).clip(CircleShape)
+    if (LocalMotionPolicy.current.decorativeMotion) {
+        LinearProgressIndicator(bar, color = colors.primary, trackColor = colors.surfaceContainer)
+    } else {
+        Box(bar.background(colors.primary.copy(alpha = 0.6f))
+            .semantics { progressBarRangeInfo = ProgressBarRangeInfo.Indeterminate })
+    }
+}
+
+@Composable
 private fun CleanNodeRow(
     profile: VlessProfile,
     selected: Boolean,
@@ -936,6 +957,10 @@ private fun CleanNodeRow(
     onMore: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val rowColor by animateColorAsState(
+        if (selected) colors.primaryContainer else colors.surface, tween(HrayMotion.Feedback),
+        label = "node selection",
+    )
     val haptic = LocalHapticFeedback.current
     val shape = RoundedCornerShape(18.dp)
     Surface(
@@ -958,7 +983,7 @@ private fun CleanNodeRow(
                 this.selected = selected
                 role = Role.RadioButton
             },
-        color = if (selected) colors.primaryContainer else colors.surface,
+        color = rowColor,
         contentColor = colors.onSurface,
         shape = shape,
     ) {
@@ -1095,12 +1120,14 @@ private fun CompactIconButton(
     content: @Composable () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
     Box(
         Modifier
             .size(34.dp)
+            .pressScale(interaction, 0.9f)
             .clip(CircleShape)
             .background(colors.surfaceContainer)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(interaction, ripple(), enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         CompositionLocalProvider(
@@ -1114,20 +1141,15 @@ private fun CompactIconButton(
 
 @Composable
 private fun RefreshGlyph(spinning: Boolean) {
-    if (!spinning) {
+    if (!spinning || !LocalMotionPolicy.current.decorativeMotion) {
         Text("↻", fontSize = 17.sp, lineHeight = 17.sp)
         return
     }
-    val transition = rememberInfiniteTransition(label = "refresh")
-    val angle by transition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(tween(900, easing = LinearEasing)),
-        label = "refresh angle",
-    )
+    val angle = remember { Animatable(0f) }
+    LaunchedEffect(Unit) { angle.animateTo(360f, HrayMotion.enter()) }
     Text(
         "↻",
-        Modifier.graphicsLayer { rotationZ = angle },
+        Modifier.graphicsLayer { rotationZ = angle.value },
         fontSize = 17.sp,
         lineHeight = 17.sp,
     )
@@ -1150,14 +1172,7 @@ private fun NodeActionsSheet(
     var isFavorite by remember(profile.id) { mutableStateOf(favorite) }
     // JSON subscriptions must never expose the server address in the details screen.
     val detailsHidden = profile.sourceFormat == VlessSourceFormat.XRAY_JSON
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        dragHandle = null,
-        containerColor = colors.surface,
-        scrimColor = sheetScrim(),
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-    ) {
+    ActionSheet(onDismiss) { exit ->
         Column(
             Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
@@ -1197,17 +1212,17 @@ private fun NodeActionsSheet(
                 SheetAction(
                     Modifier.weight(1f),
                     label = "QR-код",
-                    enabled = canShare,
+                    enabled = canShare && !exit.pending,
                     accent = true,
-                    onClick = {
+                    onClick = { exit.then {
                         onDismiss()
                         onQr(profile)
-                    },
+                    } },
                 )
                 SheetAction(
                     Modifier.weight(1f),
                     label = if (isFavorite) "В избранном" else "В избранное",
-                    enabled = true,
+                    enabled = !exit.pending,
                     onClick = {
                         isFavorite = !isFavorite
                         onToggleFavorite()
@@ -1218,20 +1233,20 @@ private fun NodeActionsSheet(
                 SheetAction(
                     Modifier.weight(1f),
                     label = "Настройки",
-                    enabled = true,
-                    onClick = {
+                    enabled = !exit.pending,
+                    onClick = { exit.then {
                         onDismiss()
                         onSettings(profile)
-                    },
+                    } },
                 )
                 SheetAction(
                     Modifier.weight(1f),
                     label = "Детали",
-                    enabled = !detailsHidden,
-                    onClick = {
+                    enabled = !detailsHidden && !exit.pending,
+                    onClick = { exit.then {
                         onDismiss()
                         onDetails(profile)
-                    },
+                    } },
                 )
             }
             if (profile.chimeraMode != null) {
@@ -1239,11 +1254,11 @@ private fun NodeActionsSheet(
                     SheetAction(
                         Modifier.weight(1f),
                         label = "REALITY-сервер для A2",
-                        enabled = true,
-                        onClick = {
+                        enabled = !exit.pending,
+                        onClick = { exit.then {
                             onDismiss()
                             onChooseA2Reality(profile)
-                        },
+                        } },
                     )
                 }
             }
@@ -1272,14 +1287,7 @@ private fun A2RealitySheet(
 ) {
     val colors = MaterialTheme.colorScheme
     val mode = profile.chimeraMode ?: return
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        dragHandle = null,
-        containerColor = colors.surface,
-        scrimColor = sheetScrim(),
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-    ) {
+    ActionSheet(onDismiss) { exit ->
         Column(
             Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                 .padding(start = 18.dp, end = 18.dp, top = 12.dp, bottom = 26.dp),
@@ -1300,7 +1308,7 @@ private fun A2RealitySheet(
             )
             Surface(
                 Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                    .clickable(role = Role.RadioButton) { onReset() },
+                    .clickable(enabled = !exit.pending, role = Role.RadioButton) { exit.then(onReset) },
                 color = if (selectedRealityId == null) colors.primaryContainer else colors.surfaceContainer,
                 shape = RoundedCornerShape(14.dp),
             ) {
@@ -1326,7 +1334,9 @@ private fun A2RealitySheet(
                     val selected = candidate.id == selectedRealityId
                     Surface(
                         Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp))
-                            .clickable(role = Role.RadioButton) { onSelect(candidate) },
+                            .clickable(enabled = !exit.pending, role = Role.RadioButton) {
+                                exit.then { onSelect(candidate) }
+                            },
                         color = if (selected) colors.primaryContainer else colors.surfaceContainer,
                         shape = RoundedCornerShape(14.dp),
                     ) {
@@ -1364,14 +1374,7 @@ private fun SubscriptionInfoSheet(
     val limit = metadata.totalBytes?.takeIf { it > 0L }
     val expiry = expiryDate(metadata.expiresAtEpochSeconds)
     val title = group.displayTitle(index)
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        dragHandle = null,
-        containerColor = colors.surface,
-        scrimColor = sheetScrim(),
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-    ) {
+    ActionSheet(onDismiss) { exit ->
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1454,12 +1457,17 @@ private fun SubscriptionInfoSheet(
                     }
                 }
             }
-            SheetButton(label = "Настройки", enabled = true, accent = true, onClick = onSettings)
+            SheetButton(
+                label = "Настройки",
+                enabled = !exit.pending,
+                accent = true,
+                onClick = { exit.then(onSettings) },
+            )
             SheetButton(
                 label = if (group.source.url.isEmpty()) "Удалить конфигурацию" else "Удалить подписку",
-                enabled = canDelete,
+                enabled = canDelete && !exit.pending,
                 destructive = true,
-                onClick = onDelete,
+                onClick = { exit.then(onDelete) },
             )
         }
     }
@@ -1475,14 +1483,7 @@ private fun SubscriptionSwitchSheet(
     onDismiss: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-        dragHandle = null,
-        containerColor = colors.surface,
-        scrimColor = sheetScrim(),
-        shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
-    ) {
+    ActionSheet(onDismiss) { exit ->
         Column(
             Modifier
                 .fillMaxWidth()
@@ -1504,8 +1505,8 @@ private fun SubscriptionSwitchSheet(
                     Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(18.dp))
-                        .clickable(enabled = selectable && group.profiles.isNotEmpty(), role = Role.Button) {
-                            onSelect(group)
+                        .clickable(enabled = !exit.pending && selectable && group.profiles.isNotEmpty(), role = Role.Button) {
+                            exit.then { onSelect(group) }
                         },
                     color = if (selected) colors.primaryContainer else colors.surfaceContainer,
                     contentColor = colors.onSurface,
@@ -1557,9 +1558,9 @@ private fun SubscriptionSwitchSheet(
             }
             SheetButton(
                 label = "+ Добавить подписку",
-                enabled = true,
+                enabled = !exit.pending,
                 accent = true,
-                onClick = onAdd,
+                onClick = { exit.then(onAdd) },
             )
         }
     }
@@ -1574,11 +1575,13 @@ private fun SheetAction(
     onClick: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
     Surface(
         modifier = modifier
             .height(36.dp)
+            .pressScale(interaction)
             .clip(CircleShape)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .clickable(interaction, ripple(), enabled = enabled, role = Role.Button, onClick = onClick)
             .semantics { if (!enabled) disabled() },
         shape = CircleShape,
         color = if (accent) colors.primary else colors.surfaceContainer,
@@ -1619,13 +1622,15 @@ internal fun SheetButton(
         accent -> colors.onPrimary
         else -> colors.onSurface
     }
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier
             .fillMaxWidth()
             .height(40.dp)
+            .pressScale(interaction)
             .clip(CircleShape)
             .background(background)
-            .clickable(enabled = enabled, role = Role.Button, onClick = onClick),
+            .clickable(interaction, ripple(), enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
         Text(

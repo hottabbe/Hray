@@ -35,6 +35,8 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -76,6 +78,7 @@ internal object TunnelSession {
     val status = mutableStatus.asStateFlow()
     private val mutableTelemetry = MutableStateFlow(TunnelTelemetry())
     val telemetry = mutableTelemetry.asStateFlow()
+    val telemetrySubscribers = mutableTelemetry.subscriptionCount
 
     fun updateTelemetry(speed: String?, pingMillis: Int?) {
         mutableTelemetry.value = TunnelTelemetry(speed, pingMillis)
@@ -110,6 +113,7 @@ class TunnelService : VpnService() {
     private var statusScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var statusJob: Job? = null
     private val notificationSettingsStore by lazy { NotificationSettingsStore(this) }
+    private val liveNotificationSettings by lazy { MutableStateFlow(notificationSettingsStore.read()) }
     private var foregroundRoutingMode: AppRoutingMode? = null // Main-thread only.
     private var lastNotificationDetails: String? = null // Main-thread only.
     private var underlayCallback: ConnectivityManager.NetworkCallback? = null // Main-thread only.
@@ -532,7 +536,7 @@ class TunnelService : VpnService() {
             NotificationChannel(CHANNEL, getString(R.string.app_name), NotificationManager.IMPORTANCE_LOW),
         )
         val details = vpnNotificationDetails(
-            notificationSettingsStore.read(), TunnelSession.serverName, mode, TunnelTelemetry(),
+            liveNotificationSettings.value, TunnelSession.serverName, mode, TunnelTelemetry(),
         )
         startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification(details))
         foregroundRoutingMode = mode
@@ -577,14 +581,16 @@ class TunnelService : VpnService() {
             var lastPing: Int? = null
             var lastServer: Pair<String?, Int?>? = null
             var probe: Deferred<Int?>? = null
-            var lastRx = uidRx()
-            var lastTx = uidTx()
+            var lastRx = -1L
+            var lastTx = -1L
             var lastAt = SystemClock.elapsedRealtime()
             while (isActive) {
-                val settings = notificationSettingsStore.read()
+                val settings = liveNotificationSettings.value
+                val sampleSpeed = settings.speed || TunnelSession.telemetrySubscribers.value > 0
                 val now = SystemClock.elapsedRealtime()
-                val server = withContext(Dispatchers.Main) {
-                    if (TunnelSession.status.value == TunnelStatus.Active) TunnelSession.serverHost to TunnelSession.serverPort else null
+                val (observedStatus, server) = withContext(Dispatchers.Main) {
+                    val status = TunnelSession.status.value
+                    status to if (status == TunnelStatus.Active) TunnelSession.serverHost to TunnelSession.serverPort else null
                 }
                 if (!settings.ping || server == null || server != lastServer) {
                     probe?.cancel()
@@ -609,8 +615,8 @@ class TunnelService : VpnService() {
                     }
                 }
                 val sampleAt = SystemClock.elapsedRealtime()
-                val rx = uidRx()
-                val tx = uidTx()
+                val rx = if (server != null && sampleSpeed) uidRx() else -1L
+                val tx = if (server != null && sampleSpeed) uidTx() else -1L
                 val elapsed = (sampleAt - lastAt).coerceAtLeast(1L)
                 val speed = if (elapsed >= 500 && rx >= 0 && tx >= 0 && lastRx >= 0 && lastTx >= 0) {
                     val down = (rx - lastRx).coerceAtLeast(0L) * 1000L / elapsed
@@ -625,10 +631,21 @@ class TunnelService : VpnService() {
                         server == (TunnelSession.serverHost to TunnelSession.serverPort)
                     ) {
                         TunnelSession.updateTelemetry(speed, lastPing)
-                        refreshForegroundNotification(notificationSettingsStore.read())
+                        refreshForegroundNotification(liveNotificationSettings.value)
                     }
                 }
-                delay(1000L)
+                if (server != null && (settings.ping || sampleSpeed)) {
+                    delay(1_000L)
+                } else {
+                    // This pass still refreshes static notification fields on a node change.
+                    // Wait for either a dynamic field, a visible consumer, or a status change.
+                    combine(
+                        TunnelSession.status, liveNotificationSettings, TunnelSession.telemetrySubscribers,
+                    ) { status, latest, subscribers ->
+                        status != observedStatus ||
+                            (status == TunnelStatus.Active && (latest.ping || latest.speed || subscribers > 0))
+                    }.first { it }
+                }
             }
         }
     }
@@ -701,7 +718,10 @@ class TunnelService : VpnService() {
 
         fun refreshNotification(settings: NotificationSettings) {
             check(Looper.myLooper() == Looper.getMainLooper())
-            currentService?.refreshForegroundNotification(settings)
+            currentService?.let { service ->
+                service.liveNotificationSettings.value = settings
+                service.refreshForegroundNotification(settings)
+            }
         }
 
         private fun finishStartupJournal(outcome: TunnelStartOutcome) {
