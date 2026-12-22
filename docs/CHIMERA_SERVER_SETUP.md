@@ -1,6 +1,6 @@
 # Установка ретранслятора Chimera на Linux
 
-Chimera — транспорт Hray на TLS 1.2/HTTP/2. Схемы ниже проверены на локальном стенде с Nginx 1.29.7. Физический ARM64, переключение Wi‑Fi/LTE и работа в сетях операторов РФ пока не проверялись.
+Chimera — транспорт Hray на TLS 1.2/HTTP/2. Схемы ниже проверены на локальном стенде с Nginx 1.29.7; Hray с Chimera используется на физическом Android-устройстве в повседневном режиме несколько суток.
 
 Для публичного L4-диспетчера с развилкой по SNI до `ServerHello`, `resume-only`/bootstrap, `fallbackMalformed`, гибридным fallback (`fallback_cert`) и отдельным Nginx-входом используйте [руководство route12](CHIMERA_ROUTE12.md): сборку `tools/route12d`, шаблоны `nginx-route12*.conf.template` (включая `nginx-route12-fallback.conf.template`), `route12-inbound.json.template` и `route12d.example.json`. Обычная схема ниже описывает базовый Nginx + Xray relay A1/A2.
 
