@@ -390,7 +390,7 @@ class TraceLoggerTest {
         assertTrue(header.contains("Xiaomi 2510DPC44G"))
         assertTrue(header.contains("Android 16 (API 36); abi arm64-v8a"))
         assertTrue(header.contains("libXray v26.11.9"))
-        assertTrue(header.contains("Xray-core v1.260327.1-0.20261109052709-676eaf66f8f0"))
+        assertTrue(header.contains("Xray-core v26.12.22"))
         assertTrue(header.contains("# mode: NORMAL"))
         assertTrue(header.contains("protocol=vless transport=ws network=tcp"))
         assertTrue(header.contains("no causal claims"))

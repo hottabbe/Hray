@@ -3,11 +3,11 @@
   "outbounds": [{
     "tag": "proxy",
     "protocol": "vless",
-    "settings": {"vnext": [{
+    "settings": {
       "address": "${CHIMERA_HOST}",
       "port": 443,
-      "users": [{"id": "${CHIMERA_RELAY_UUID}", "encryption": "none"}]
-    }]},
+      "id": "${CHIMERA_RELAY_UUID}", "encryption": "none"
+    },
     "streamSettings": {
       "network": "chimera",
       "security": "tls",

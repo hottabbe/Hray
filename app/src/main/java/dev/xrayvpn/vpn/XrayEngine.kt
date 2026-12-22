@@ -231,9 +231,10 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
     val vless = all.filter { it.optString("protocol") == "vless" }
     val proxy = vless.firstOrNull { it.optString("tag") == "proxy" } ?: vless.firstOrNull()
     val stream = proxy?.optJSONObject("streamSettings")
-    val mux = proxy?.optJSONObject("mux")?.takeIf { it.optBoolean("enabled") }
-    val tcpMux = mux?.optInt("concurrency", -1)?.let { it >= 0 } == true
-    val udpMux = mux?.optInt("xudpConcurrency", -1)?.let { it >= 0 } == true
+    val user = proxy?.optJSONObject("settings")
+    val mux = user?.optJSONObject("multiplex")
+    val tcpMux = (mux?.optInt("maxInnerConns") ?: 0) > 0
+    val udpMux = (mux?.optInt("xudpMaxInnerConns") ?: 0) > 0
     val keepalive = stream?.optJSONObject("sockopt")
     val dialerTag = keepalive?.optString("dialerProxy").orEmpty()
     val relay = if (dialerTag.isEmpty()) stream else
@@ -243,8 +244,6 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
         dialerTag.isNotEmpty() -> JournalChimera.A2
         else -> JournalChimera.A1
     }
-    val user = proxy?.optJSONObject("settings")?.optJSONArray("vnext")?.optJSONObject(0)
-        ?.optJSONArray("users")?.optJSONObject(0)
     val idle = keepalive?.optInt("tcpKeepAliveIdle") ?: 0
     val interval = keepalive?.optInt("tcpKeepAliveInterval") ?: 0
     val sniffing = optJSONArray("inbounds")?.optJSONObject(0)?.optJSONObject("sniffing")

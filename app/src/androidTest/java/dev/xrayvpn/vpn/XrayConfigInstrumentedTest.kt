@@ -63,8 +63,7 @@ class XrayConfigInstrumentedTest {
             CoreTrafficOptions(tcpUserTimeoutMs = 12_000),
         )).getJSONArray("outbounds")
         val noVisionEdge = noVisionOutbounds.getJSONObject(0)
-        val noVisionUser = noVisionEdge.getJSONObject("settings").getJSONArray("vnext")
-            .getJSONObject(0).getJSONArray("users").getJSONObject(0)
+        val noVisionUser = noVisionEdge.getJSONObject("settings")
         assertEquals("", noVisionUser.optString("flow"))
         assertEquals(edge.toString(), noVisionEdge.getJSONObject("streamSettings").toString())
         assertEquals(12_000, noVisionOutbounds.getJSONObject(1).getJSONObject("streamSettings")
@@ -505,21 +504,22 @@ class XrayConfigInstrumentedTest {
         val config = JSONObject(XrayConfig.create(profile))
         assertEquals(1400, config.tun().getJSONObject("settings").getInt("mtu"))
         assertFalse(config.tun().has("sniffing"))
-        assertFalse(config.proxy().has("mux"))
+        assertFalse(config.proxy().getJSONObject("settings").has("multiplex"))
         assertFalse(config.proxy().getJSONObject("streamSettings").has("sockopt"))
         assertFalse(config.proxy().getJSONObject("streamSettings").has("finalmask"))
         assertFalse(config.has("routing"))
         assertFalse(config.has("dns"))
 
         val imported = profile.copy(xudp = true)
-        val mux = JSONObject(XrayConfig.create(imported)).proxy().getJSONObject("mux")
-        assertEquals(-1, mux.getInt("concurrency"))
-        assertEquals(1, mux.getInt("xudpConcurrency"))
+        val mux = JSONObject(XrayConfig.create(imported)).proxy().getJSONObject("settings").getJSONObject("multiplex")
+        assertEquals(0, mux.getInt("maxInnerConns"))
+        assertEquals(1, mux.getInt("xudpMaxInnerConns"))
         assertEquals("allow", mux.getString("xudpProxyUDP443"))
         val vision = imported.copy(flow = "xtls-rprx-vision")
         assertEquals(
             "reject",
-            JSONObject(XrayConfig.create(vision)).proxy().getJSONObject("mux").getString("xudpProxyUDP443"),
+            JSONObject(XrayConfig.create(vision)).proxy().getJSONObject("settings")
+                .getJSONObject("multiplex").getString("xudpProxyUDP443"),
         )
     }
 
@@ -535,9 +535,9 @@ class XrayConfigInstrumentedTest {
         assertEquals("true", env.getString("hray.dial.fast"))
         assertEquals("true", env.getString("hray.icmp.reject443"))
         assertTrue(env.getString("hray.settings").contains("udpmux=true"))
-        val mux = config.proxy().getJSONObject("mux")
-        assertEquals(-1, mux.getInt("concurrency"))
-        assertEquals(1, mux.getInt("xudpConcurrency"))
+        val mux = config.proxy().getJSONObject("settings").getJSONObject("multiplex")
+        assertEquals(0, mux.getInt("maxInnerConns"))
+        assertEquals(1, mux.getInt("xudpMaxInnerConns"))
         assertEquals("reject", mux.getString("xudpProxyUDP443"))
 
         val tls = JSONObject(XrayConfig.create(profile, options))
@@ -563,9 +563,9 @@ class XrayConfigInstrumentedTest {
         val proxy = config.proxy()
         assertEquals(1, config.getJSONArray("outbounds").length())
         assertEquals("vless", proxy.getString("protocol"))
-        val mux = proxy.getJSONObject("mux")
-        assertEquals(32, mux.getInt("concurrency"))
-        assertEquals(64, mux.getInt("xudpConcurrency"))
+        val mux = proxy.getJSONObject("settings").getJSONObject("multiplex")
+        assertEquals(128, mux.getInt("maxInnerConns"))
+        assertEquals(64, mux.getInt("xudpMaxInnerConns"))
         assertEquals("skip", mux.getString("xudpProxyUDP443"))
         val stream = proxy.getJSONObject("streamSettings")
         val sockopt = stream.getJSONObject("sockopt")
@@ -584,9 +584,9 @@ class XrayConfigInstrumentedTest {
         val config = JSONObject(
             XrayConfig.create(profile.copy(flow = "xtls-rprx-vision"), CoreTrafficOptions(muxEnabled = true)),
         )
-        val mux = config.proxy().getJSONObject("mux")
-        assertEquals(-1, mux.getInt("concurrency"))
-        assertEquals(8, mux.getInt("xudpConcurrency"))
+        val mux = config.proxy().getJSONObject("settings").getJSONObject("multiplex")
+        assertEquals(0, mux.getInt("maxInnerConns"))
+        assertEquals(8, mux.getInt("xudpMaxInnerConns"))
         assertEquals("reject", mux.getString("xudpProxyUDP443"))
         assertThrows(IllegalArgumentException::class.java) { XrayConfig.create(profile, mtu = 1279) }
     }

@@ -9,7 +9,7 @@
 [![Последний релиз](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Скачивания](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
 [![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#совместимость)
-[![Xray](https://img.shields.io/badge/core-Xray%20v1.260327.1-5c6bc0?style=flat-square)](https://github.com/XTLS/Xray-core)
+[![Xray](https://img.shields.io/badge/core-Xray%20v26.12.22-5c6bc0?style=flat-square)](https://github.com/XTLS/Xray-core)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
@@ -82,8 +82,8 @@ Hray импортирует подписку или отдельный узел 
 Ядро собрано из
 [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
 (коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
-[XTLS/Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
-`v1.260327.1-0.20261109052709-676eaf66f8f0` и патчами Hray
+[XTLS/Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
+и патчами Hray
 ([`native/`](native/README.md), включая [`hray-core.patch`](native/hray-core.patch),
 строгий TLS 1.2, Chimera/HTTP/2 и `route12`).
 

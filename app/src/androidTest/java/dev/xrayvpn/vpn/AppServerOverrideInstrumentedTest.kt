@@ -60,8 +60,7 @@ class AppServerOverrideInstrumentedTest {
         assertTrue(override.toString(), !override.getJSONObject("streamSettings").has("finalmask"))
     }
 
-    private fun JSONObject.host(): String = getJSONObject("settings").getJSONArray("vnext")
-        .getJSONObject(0).getString("address")
+    private fun JSONObject.host(): String = getJSONObject("settings").getString("address")
 
     private fun profile(host: String) = VlessProfile(
         id = host, name = host, host = host, port = 443,

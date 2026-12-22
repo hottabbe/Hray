@@ -2,7 +2,7 @@
 
 Gradle packages **[`app/libs/libXray.aar`](../app/libs/libXray.aar)** directly.
 After a native change, rebuild the AAR and update its checksum here. Android
-and Linux use the same five patches. The Linux binary includes both the
+and Linux use the same engine patches. The Linux binary includes both the
 client and the server for `network: "chimera"`.
 
 ## Builds
@@ -31,7 +31,7 @@ The app's minimum API and packaged ABI are set in [Gradle](../app/build.gradle.k
 
 | Artifact | SHA-256 |
 | --- | --- |
-| **Hray `app/libs/libXray.aar`** | `eabf825e4873ecf892b10813b20c7b229c6ace5d696edeec3ed3a84fd87f1f54` |
+| **Hray `app/libs/libXray.aar`** | `b8367ba4dba9165ff236c8db476ecdbbaa192eaf50cb74456de29fc108285e23` |
 | Upstream `libxray-android.zip` | `1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48` |
 | Upstream `libXray.aar` | `4ddb0608ffee6e642ab9cda056c37df0b420a6b1e2be7292de33a1a3f3ca7a9a` |
 
@@ -43,10 +43,10 @@ These are artifact digests, not a byte-for-byte reproducibility guarantee.
 
 - [libXray v26.11.9](https://github.com/XTLS/libXray/tree/5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3)
   (`5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`, [MIT](LICENSE-libXray)).
-- [Xray-core](https://github.com/XTLS/Xray-core/tree/676eaf66f8f0)
-  `v1.260327.1-0.20261109052709-676eaf66f8f0` ([MPL-2.0](LICENSE-Xray-core)).
-- `golang.org/x/net v0.62.0` ([BSD-3-Clause](LICENSE-x-net)),
-  `h1:18ELalfM5+XNRwzM2nYqXsZQ9ByS1uhj2O/U7+5jqRY=`.
+- [Xray-core v26.12.22](https://github.com/XTLS/Xray-core/tree/cb0b20ee851d7fd68a903756b0c6ae3cd6486349)
+  ([MPL-2.0](LICENSE-Xray-core)).
+- `golang.org/x/net v0.65.0` ([BSD-3-Clause](LICENSE-x-net)),
+  `h1:NiZK95UyWpPSIeZVsl5H2z+a8qIkbdgqW0FklA2Bpmw=`.
 
 [`build-hray-libxray.sh`](build-hray-libxray.sh) patches local copies of the
 pinned sources, leaving the Go module cache untouched.
@@ -58,6 +58,8 @@ pinned sources, leaving the Go module cache untouched.
 | [hray-yandex-fingerprint](hray-yandex-fingerprint.patch) | Maps `yandex` to the measured uTLS `HelloChrome_155` preset. |
 | [hray-chimera-transport](hray-chimera-transport.patch) | Registers `chimera` and `chimeraSettings`. Implements the client, server, streaming and breaker modes, session handling and Route12. Only Chimera retains the `yandex`/`h2` preset with strict version bounds and checks the actual TLS result before HTTP. |
 | [hray-chimera-h2](hray-chimera-h2.patch) | Patches a private copy under `golang.org/x/net/http2/chimera`. Go 1.27's normal HTTP/2 wrappers remain in place. |
+| [hray-multiplex](hray-multiplex.patch) | Preserves explicit UDP mux opt-out and UDP/443 policy when per-protocol pools are disabled. |
+| [hray-libxray-26.12.22](hray-libxray-26.12.22.patch) | Adapts the pinned Android wrapper's share conversion and validation to the new core. |
 
 `transport/internet/splithttp` and `infra/conf/transport_method.go` come
 directly from upstream. Ordinary XHTTP uses its own modes and XMUX. For

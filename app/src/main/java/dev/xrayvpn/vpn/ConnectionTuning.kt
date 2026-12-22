@@ -153,9 +153,8 @@ internal fun List<AppTcpPolicy>.applyTo(
         primaryStream?.optString("network") == "tcp" &&
         primaryStream.optJSONObject("finalmask") == null &&
         primarySocket?.optString("dialerProxy").isNullOrEmpty()
-    val primaryTcpMux = primary.optJSONObject("mux")?.let {
-        it.optBoolean("enabled") && it.optInt("concurrency") >= 0
-    } == true
+    val primaryTcpMux = (primary.optJSONObject("settings")?.optJSONObject("multiplex")
+        ?.optInt("maxInnerConns") ?: 0) > 0
     var index = 0
     val grouped = filter { it.uid >= 10000 }
         .distinctBy { it.uid }
@@ -189,7 +188,7 @@ internal fun List<AppTcpPolicy>.applyTo(
         } else {
             JSONObject(primary.toString()).put("tag", tag)
         }
-        if (key.withoutMux) variant.optJSONObject("mux")?.put("concurrency", -1)
+        if (key.withoutMux) variant.optJSONObject("settings")?.optJSONObject("multiplex")?.put("maxInnerConns", 0)
         if (key.keepAlive) {
             val stream = variant.getJSONObject("streamSettings")
             val socket = stream.optJSONObject("sockopt") ?: JSONObject().also { stream.put("sockopt", it) }

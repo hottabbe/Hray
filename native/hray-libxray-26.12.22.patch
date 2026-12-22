@@ -1,0 +1,137 @@
+diff --git a/invoke_test.go b/invoke_test.go
+index 7aee0dc..4922e6f 100644
+--- a/invoke_test.go
++++ b/invoke_test.go
+@@ -164,30 +164,9 @@ func testXrayConfig(t *testing.T) any {
+ 				Settings any    `json:"settings"`
+ 			}{
+ 				Protocol: "vmess",
+-				Settings: struct {
+-					Vnext []any `json:"vnext"`
+-				}{
+-					Vnext: []any{
+-						struct {
+-							Address string `json:"address"`
+-							Port    int    `json:"port"`
+-							Users   []any  `json:"users"`
+-						}{
+-							Address: vmessConfig.Add,
+-							Port:    vmessConfig.Port,
+-							Users: []any{
+-								struct {
+-									ID       string `json:"id"`
+-									AlterID  int    `json:"alterId"`
+-									Security string `json:"security"`
+-								}{
+-									ID:       vmessConfig.ID,
+-									AlterID:  vmessConfig.AID,
+-									Security: vmessConfig.Scy,
+-								},
+-							},
+-						},
+-					},
++				Settings: map[string]any{
++					"address": vmessConfig.Add, "port": vmessConfig.Port,
++					"id": vmessConfig.ID, "security": vmessConfig.Scy,
+ 				},
+ 			},
+ 		},
+diff --git a/share/hysteria2.go b/share/hysteria2.go
+index f6af5cc..d84f11d 100644
+--- a/share/hysteria2.go
++++ b/share/hysteria2.go
+@@ -187,7 +187,7 @@ func hysteria2ShareLink(outbound conf.OutboundDetourConfig) (*url.URL, error) {
+ 		return nil, err
+ 	}
+ 	stream := outbound.StreamSetting
+-	if settings.Version != 2 || settings.Address == nil || settings.Port == 0 || stream == nil ||
++	if settings.Version != 2 || settings.Address.Address == nil || settings.Port == 0 || stream == nil ||
+ 		stream.Security != "tls" || stream.HysteriaSettings == nil || stream.HysteriaSettings.Version != 2 {
+ 		return nil, errHysteria2Link
+ 	}
+diff --git a/share/hysteria2_test.go b/share/hysteria2_test.go
+index 1b0cb78..c2b1baa 100644
+--- a/share/hysteria2_test.go
++++ b/share/hysteria2_test.go
+@@ -15,7 +15,7 @@ import (
+ 	"github.com/stretchr/testify/require"
+ 	xnet "github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/infra/conf"
+-	"github.com/xtls/xray-core/transport/internet/finalmask"
++	"github.com/xtls/xray-core/transport/internet"
+ )
+ 
+ func TestHysteria2ImportAndRoundTrip(t *testing.T) {
+@@ -195,11 +195,7 @@ func TestHysteria2PortHoppingReceivesAfterHop(t *testing.T) {
+ 	mask := config.OutboundConfigs[0].StreamSetting.FinalMask.Udp[0]
+ 	built, err := mask.Build(false)
+ 	require.NoError(t, err)
+-	manager := finalmask.NewFinalMask(nil, []finalmask.UDPMask{built.(finalmask.UDPMask)}, nil, nil,
+-		func(context.Context, xnet.Destination) (net.PacketConn, net.Addr, error) {
+-			raw, err := net.ListenPacket("udp", "127.0.0.1:0")
+-			return raw, server.LocalAddr(), err
+-		}, nil)
++	manager := internet.NewFinalMask(nil, []internet.UDPMask{built.(internet.UDPMask)}, nil)
+ 	dest := xnet.UDPDestination(xnet.IPAddress(net.IPv4(127, 0, 0, 1)), xnet.Port(port))
+ 	conn, err := manager.DialUDP(context.Background(), dest)
+ 	require.NoError(t, err)
+diff --git a/share/parse_share.go b/share/parse_share.go
+index 0ef5bf6..65833be 100644
+--- a/share/parse_share.go
++++ b/share/parse_share.go
+@@ -158,7 +158,7 @@ func (proxy xrayShareLink) vmessOutbound() (*conf.OutboundDetourConfig, error) {
+ 	setOutboundName(outbound, proxy.link.Fragment)
+ 	query := proxy.link.Query()
+ 
+-	settings := conf.VMessOutboundConfig{}
++	settings := &conf.VMessOutboundConfig{}
+ 	settings.Address = parseAddress(proxy.link.Hostname())
+ 	port, err := strconv.Atoi(proxy.link.Port())
+ 	if err != nil {
+diff --git a/share/validate_outbound.go b/share/validate_outbound.go
+index d0fa295..4b72e86 100644
+--- a/share/validate_outbound.go
++++ b/share/validate_outbound.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"reflect"
+ 
++	_ "github.com/xtls/xray-core/core" // registers built-in transport configs before validation
+ 	"github.com/xtls/xray-core/infra/conf"
+ )
+ 
+diff --git a/share/xray_json.go b/share/xray_json.go
+index 449c7c4..a5d5a39 100644
+--- a/share/xray_json.go
++++ b/share/xray_json.go
+@@ -35,10 +35,8 @@ func getOutboundName(outbound conf.OutboundDetourConfig) string {
+ 	return ""
+ }
+ 
+-func parseAddress(addr string) *conf.Address {
+-	address := &conf.Address{}
+-	address.Address = net.ParseAddress(addr)
+-	return address
++func parseAddress(addr string) conf.Address {
++	return conf.Address{Address: net.ParseAddress(addr)}
+ }
+ 
+ func convertJsonToRawMessage(v any) (json.RawMessage, error) {
+@@ -46,5 +44,16 @@ func convertJsonToRawMessage(v any) (json.RawMessage, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	return json.RawMessage(vBytes), nil
++	// Xray's flat settings structs marshal removed fields as null. Their
++	// presence is rejected by the current loader, so omit those placeholders.
++	var fields map[string]json.RawMessage
++	if err := json.Unmarshal(vBytes, &fields); err != nil {
++		return nil, err
++	}
++	for _, key := range []string{"vnext", "servers"} {
++		if string(fields[key]) == "null" {
++			delete(fields, key)
++		}
++	}
++	return json.Marshal(fields)
+ }

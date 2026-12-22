@@ -1,6 +1,8 @@
+diff --git a/transport/internet/tls/tls.go b/transport/internet/tls/tls.go
+index 4340924..729dd79 100644
 --- a/transport/internet/tls/tls.go
 +++ b/transport/internet/tls/tls.go
-@@ -255,6 +255,8 @@
+@@ -265,6 +265,8 @@ func GetFingerprint(name string) (fingerprint *utls.ClientHelloID) {
  var PresetFingerprints = map[string]*utls.ClientHelloID{
  	// Recommended preset options in GUI clients
  	"chrome":           &utls.HelloChrome_Auto,

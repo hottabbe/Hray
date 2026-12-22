@@ -22,19 +22,18 @@ mkdir -p "$work/lib" "$work/core" "$GOTMPDIR" "$GOBIN"
 curl -fsSL --retry 2 \
   https://codeload.github.com/XTLS/libXray/tar.gz/5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3 |
   tar -xz --strip-components=1 -C "$work/lib"
-cd "$work/lib"
-go mod download
-core_version=v1.260327.1-0.20261109052709-676eaf66f8f0
-core_dir="$(go env GOMODCACHE)/github.com/xtls/xray-core@$core_version"
-cp -a "$core_dir/." "$work/core/"
-chmod -R u+w "$work/core"
-for name in core tls12 yandex-fingerprint chimera-transport; do
+core_revision=cb0b20ee851d7fd68a903756b0c6ae3cd6486349
+curl -fsSL --retry 2 "https://codeload.github.com/XTLS/Xray-core/tar.gz/$core_revision" |
+  tar -xz --strip-components=1 -C "$work/core"
+for name in core tls12 yandex-fingerprint chimera-transport multiplex; do
   patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-$name.patch"
 done
 cp "$root/hray-chimera-probe.go" "$work/core/transport/internet/chimera/hray_probe.go"
 cp "$root/hray-chimera-probe_test.go" "$work/core/transport/internet/chimera/hray_probe_test.go"
-xnet_version=v0.62.0
+xnet_version=v0.65.0
+cd "$work/core"
 [[ "$(go list -m -f '{{.Version}}' golang.org/x/net)" = "$xnet_version" ]]
+go mod download "golang.org/x/net@$xnet_version"
 cp -a "$(go env GOMODCACHE)/golang.org/x/net@$xnet_version/." "$work/xnet/"
 chmod -R u+w "$work/xnet"
 # Leave Go 1.27's HTTP/2 wrappers intact. Only Chimera imports this private copy.
@@ -57,9 +56,12 @@ if [[ "$target" = linux-* ]]; then
   sha256sum "$out"
   exit
 fi
+cd "$work/lib"
+patch --batch --fuzz=0 -p1 < "$root/hray-libxray-26.12.22.patch"
+cp "$root/hray-route12-probe.go" "$work/lib/hray_route12_probe_android.go"
 go mod edit -replace="golang.org/x/net=$work/xnet"
 go mod edit -replace="github.com/xtls/xray-core=$work/core"
-cp "$root/hray-route12-probe.go" "$work/lib/hray_route12_probe_android.go"
+go mod tidy
 go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 gomobile bind -target android/arm64,android/amd64,android/arm,android/386 -androidapi 21 -trimpath \
   '-ldflags=-checklinkname=0 -s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384' -o "$out" .

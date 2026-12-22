@@ -24,10 +24,10 @@ class AppTcpPolicyInstrumentedTest {
         val json = JSONObject(config)
         val outbounds = json.getJSONArray("outbounds")
         assertEquals(3, outbounds.length())
-        assertEquals(8, outbounds.getJSONObject(0).getJSONObject("mux").getInt("concurrency"))
+        assertEquals(128, outbounds.getJSONObject(0).getJSONObject("settings").getJSONObject("multiplex").getInt("maxInnerConns"))
         val variant = outbounds.getJSONObject(2)
         assertEquals("vless", variant.getString("protocol"))
-        assertEquals(-1, variant.getJSONObject("mux").getInt("concurrency"))
+        assertEquals(0, variant.getJSONObject("settings").getJSONObject("multiplex").getInt("maxInnerConns"))
         assertEquals(90, variant.getJSONObject("streamSettings").getJSONObject("sockopt").getInt("tcpKeepAliveIdle"))
         val rules = json.getJSONObject("routing").getJSONArray("rules")
         assertEquals("core-dns", rules.getJSONObject(1).getString("outboundTag"))
@@ -70,7 +70,7 @@ class AppTcpPolicyInstrumentedTest {
         val outbounds = config.getJSONArray("outbounds")
         val warm = (0 until outbounds.length()).map { outbounds.getJSONObject(it) }
             .first { it.optString("tag") == "hray-telegram-warm" }
-        val address = warm.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0).getString("address")
+        val address = warm.getJSONObject("settings").getString("address")
         assertEquals("second.example", address)
     }
 

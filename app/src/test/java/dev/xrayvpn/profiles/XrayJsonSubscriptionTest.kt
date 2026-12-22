@@ -188,6 +188,23 @@ class XrayJsonSubscriptionTest {
         """{"remarks":"$name","outbounds":[$outbounds]$extra}"""
 
     @Test
+    fun oldAndNewXudpSubscriptionsKeepTheSameProfileIdentity() {
+        val legacy = config(outbound(
+            extra = ""","mux":{"enabled":true,"concurrency":-1,"xudpConcurrency":1,"xudpProxyUDP443":"allow"}""",
+        ))
+        val current = config(outbound(
+            nodeSettings = """{"address":"Edge.Example","port":443,"id":"$uuid","encryption":"none",
+                "multiplex":{"maxInnerConns":0,"xudpMaxInnerConns":1,"xudpProxyUDP443":"allow"}}""",
+        ))
+        val oldProfile = SubscriptionParser.parse(legacy).single()
+        val newProfile = SubscriptionParser.parse(current).single()
+        assertTrue(oldProfile.xudp)
+        assertTrue(newProfile.xudp)
+        assertEquals(oldProfile.id, newProfile.id)
+        assertTrue(SubscriptionParser.parse(current.replace("\"xudpMaxInnerConns\":1", "\"xudpMaxInnerConns\":-1")).isEmpty())
+    }
+
+    @Test
     fun usesFollowedIncompleteDescriptionsAsSectionsButKeepsStandaloneBrokenRecordsVisible() {
         val broken = outbound(nodeSettings = """{"vnext":[${node.replace(uuid, "secret")}]}""")
         val second = outbound(nodeSettings = """{"vnext":[${node.replace(":443", ":8443")}]}""")

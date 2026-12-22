@@ -14,6 +14,12 @@ A standalone incomplete record remains a visible rejection.
 
 Target the Xray-core revision embedded in `app/libs/libXray.aar` (see [native build](../native/README.md)), not a moving upstream schema. A core feature, a supported subscription field, and an editable Hray setting are three separate capabilities.
 
+With Xray-core 26.12.22, Hray generates flat VLESS `settings` and, when needed,
+`settings.multiplex`. Existing subscriptions may still use `settings.vnext`
+and the supported subset of the old top-level `mux`. Hray normalizes either
+format after import; the client config change does not require the remote
+server to change its format or upgrade its core.
+
 | Area | Hray today | Expansion to validate |
 |---|---|---|
 | Profiles and transports | Typed VLESS; RAW/TCP, WebSocket, XHTTP, gRPC, HTTPUpgrade, mKCP and Hray's [Chimera](CHIMERA.md); security modes depend on the transport | Add remaining applicable transports and outbound protocols |

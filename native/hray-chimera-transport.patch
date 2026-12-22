@@ -1,4 +1,5 @@
 diff --git a/common/retry/retry.go b/common/retry/retry.go
+index 02dcbfb..0a1324c 100644
 --- a/common/retry/retry.go
 +++ b/common/retry/retry.go
 @@ -1,6 +1,7 @@
@@ -9,7 +10,7 @@ diff --git a/common/retry/retry.go b/common/retry/retry.go
  	"time"
  
  	"github.com/xtls/xray-core/common/errors"
-@@ -8,6 +9,10 @@
+@@ -8,6 +9,10 @@ import (
  
  var ErrRetryFailed = errors.New("all retry attempts failed")
  
@@ -20,7 +21,7 @@ diff --git a/common/retry/retry.go b/common/retry/retry.go
  // Strategy is a way to retry on a specific function.
  type Strategy interface {
  	// On performs a retry on a specific function, until it doesn't return any error.
-@@ -25,8 +30,8 @@
+@@ -25,8 +30,8 @@ func (r *retryer) On(method func() error) error {
  	accumulatedError := make([]error, 0, r.totalAttempt)
  	for attempt < r.totalAttempt {
  		err := method()
@@ -31,6 +32,26 @@ diff --git a/common/retry/retry.go b/common/retry/retry.go
  		}
  		numErrors := len(accumulatedError)
  		if numErrors == 0 || err.Error() != accumulatedError[numErrors-1].Error() {
+diff --git a/core/transports.go b/core/transports.go
+index 79c6d42..7f319d9 100644
+--- a/core/transports.go
++++ b/core/transports.go
+@@ -2,6 +2,7 @@ package core
+ 
+ import (
+ 	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/chimera"
+ 	"github.com/xtls/xray-core/transport/internet/grpc"
+ 	"github.com/xtls/xray-core/transport/internet/httpupgrade"
+ 	"github.com/xtls/xray-core/transport/internet/hysteria"
+@@ -20,6 +21,7 @@ var Transports = map[string]internet.Transport{
+ 	"websocket":      {NewConfig: func() interface{} { return new(websocket.Config) }, NewDialer: internet.DialerFromFunc(websocket.Dial), Listen: websocket.ListenWS},
+ 	"httpupgrade":    {NewConfig: func() interface{} { return new(httpupgrade.Config) }, NewDialer: internet.DialerFromFunc(httpupgrade.Dial), Listen: httpupgrade.ListenHTTPUpgrade},
+ 	"xhttp":          {NewConfig: func() interface{} { return new(splithttp.Config) }, NewDialer: splithttp.NewDialer, Listen: splithttp.ListenXH},
++	"chimera":        {NewConfig: func() interface{} { return new(chimera.Config) }, NewDialer: internet.DialerFromFunc(chimera.Dial), Listen: chimera.Listen},
+ 	"grpc":           {NewConfig: func() interface{} { return new(grpc.Config) }, NewDialer: grpc.NewDialer, Listen: grpc.Listen},
+ 	kcp.ProtocolName: {NewConfig: kcp.NewConfig, NewDialer: internet.DialerFromFunc(kcp.DialKCP), Listen: kcp.ListenKCP},
+ 	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen},
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
 index 0000000..759f2a2
@@ -393,12 +414,13 @@ index 0000000..951e48c
 +	return chimera.CheckRoute12Identity(r.Sni, tls.ServerName, c.Host, r.Direct == "resume-only", tls.EnableSessionResumption)
 +}
 diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
+index 5db5740..bb137f1 100644
 --- a/infra/conf/transport_internet.go
 +++ b/infra/conf/transport_internet.go
 @@ -21,6 +21,8 @@ func (p TransportProtocol) Build() (string, error) {
- 		return "tcp", nil
+ 		return "raw", nil
  	case "xhttp", "splithttp":
- 		return "splithttp", nil
+ 		return "xhttp", nil
 +	case "chimera":
 +		return "chimera", nil
  	case "kcp", "mkcp":
@@ -412,7 +434,12 @@ diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
  	KCPSettings         *KCPConfig         `json:"kcpSettings"`
  	GRPCSettings        *GRPCConfig        `json:"grpcSettings"`
  	WSSettings          *WebSocketConfig   `json:"wsSettings"`
-@@ -103,7 +106,11 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+@@ -99,11 +102,15 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 			tlsSettings = &TLSConfig{}
+ 		}
+ 		if tlsSettings.MinVersion == "1.2" && tlsSettings.MaxVersion == "1.2" &&
+-			config.ProtocolName == "splithttp" && tlsSettings.ALPN != nil &&
++			config.ProtocolName == "xhttp" && tlsSettings.ALPN != nil &&
  			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
  			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
  		}
@@ -500,7 +527,7 @@ index 0000000..3f810e3
 +}
 diff --git a/transport/internet/chimera/breaker.go b/transport/internet/chimera/breaker.go
 new file mode 100644
-index 0000000..8390e19
+index 0000000..12520b6
 --- /dev/null
 +++ b/transport/internet/chimera/breaker.go
 @@ -0,0 +1,548 @@
@@ -881,7 +908,7 @@ index 0000000..8390e19
 +	s := &breakerSession{worker: worker, changed: make(chan struct{}), done: make(chan struct{})}
 +	s.touch.Store(time.Now().UnixNano())
 +	h.breakers[id] = s
-+	go h.addConn(stat.Connection(&splitConn{reader: peer, writer: peer, remote: remote}))
++	go h.addConn(h.ctx, stat.Connection(&splitConn{reader: peer, writer: peer, remote: remote}))
 +	go s.produce()
 +	go func() {
 +		ticker := time.NewTicker(breakerIdle)
@@ -1054,7 +1081,7 @@ index 0000000..8390e19
 +}
 diff --git a/transport/internet/chimera/breaker_test.go b/transport/internet/chimera/breaker_test.go
 new file mode 100644
-index 0000000..96f715b
+index 0000000..2f93987
 --- /dev/null
 +++ b/transport/internet/chimera/breaker_test.go
 @@ -0,0 +1,226 @@
@@ -1146,7 +1173,7 @@ index 0000000..96f715b
 +	cert, key := testCertificate(t)
 +	accepted := make(chan stat.Connection, 1)
 +	l, err := Listen(t.Context(), xnet.LocalHostIP, xnet.Port(freeTCPPort(t)),
-+		transportSettings(true, "", cert, key), func(c stat.Connection) { accepted <- c })
++		transportSettings(true, "", cert, key), func(_ context.Context, c stat.Connection) { accepted <- c })
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1175,7 +1202,7 @@ index 0000000..96f715b
 +	certPEM, keyPEM := testCertificate(t)
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(conn stat.Connection) { accepted <- conn })
++		func(_ context.Context, conn stat.Connection) { accepted <- conn })
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1235,7 +1262,7 @@ index 0000000..96f715b
 +	certPEM, keyPEM := testCertificate(t)
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(stat.Connection) {})
++		func(context.Context, stat.Connection) {})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1286,7 +1313,7 @@ index 0000000..96f715b
 +}
 diff --git a/transport/internet/chimera/chimera_test.go b/transport/internet/chimera/chimera_test.go
 new file mode 100644
-index 0000000..bbe05b2
+index 0000000..3fd17b1
 --- /dev/null
 +++ b/transport/internet/chimera/chimera_test.go
 @@ -0,0 +1,204 @@
@@ -1388,7 +1415,7 @@ index 0000000..bbe05b2
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
 +	serverSettings.ProtocolSettings.(*Config).RedirectUrl = "https://max.ru/"
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(conn stat.Connection) { accepted <- conn })
++		func(_ context.Context, conn stat.Connection) { accepted <- conn })
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1454,7 +1481,7 @@ index 0000000..bbe05b2
 +	certPEM, keyPEM := testCertificate(t)
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(stat.Connection) {})
++		func(context.Context, stat.Connection) {})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -1496,10 +1523,10 @@ index 0000000..bbe05b2
 +}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..c386a02
+index 0000000..561c3ac
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,205 @@
+@@ -0,0 +1,197 @@
 +package chimera
 +
 +import (
@@ -1507,9 +1534,7 @@ index 0000000..c386a02
 +	"net/url"
 +	"strings"
 +
-+	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
-+	"github.com/xtls/xray-core/transport/internet"
 +	"golang.org/x/net/http/httpguts"
 +)
 +
@@ -1698,12 +1723,6 @@ index 0000000..c386a02
 +		return false
 +	}
 +	return true
-+}
-+
-+func init() {
-+	common.Must(internet.RegisterProtocolConfigCreator(protocolName, func() interface{} {
-+		return new(Config)
-+	}))
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
@@ -2266,10 +2285,10 @@ index 0000000..659a2e9
 +}
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..9157e56
+index 0000000..f930048
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,384 @@
+@@ -0,0 +1,376 @@
 +package chimera
 +
 +import (
@@ -2287,7 +2306,6 @@ index 0000000..9157e56
 +	"time"
 +	"weak"
 +
-+	"github.com/xtls/xray-core/common"
 +	"github.com/xtls/xray-core/common/errors"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	"github.com/xtls/xray-core/common/retry"
@@ -2375,10 +2393,7 @@ index 0000000..9157e56
 +}
 +
 +func dialTCP(ctx context.Context, dest xnet.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
-+	if streamSettings.FinalMask != nil {
-+		return streamSettings.FinalMask.DialTCP(ctx, dest)
-+	}
-+	return internet.DialSystem(ctx, dest, streamSettings.SocketSettings)
++	return streamSettings.FinalMask.DialTCP(ctx, dest)
 +}
 +
 +func dialStrictTLS(ctx context.Context, dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
@@ -2649,10 +2664,6 @@ index 0000000..9157e56
 +		remote: remoteAddr,
 +		local:  localAddr,
 +	}), nil
-+}
-+
-+func init() {
-+	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
 +}
 diff --git a/transport/internet/chimera/downlink_test.go b/transport/internet/chimera/downlink_test.go
 new file mode 100644
@@ -3092,10 +3103,10 @@ index 0000000..1aaa8e2
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..c3b4897
+index 0000000..8eab80b
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,444 @@
+@@ -0,0 +1,440 @@
 +package chimera
 +
 +import (
@@ -3110,7 +3121,7 @@ index 0000000..c3b4897
 +	"sync"
 +	"time"
 +
-+	"github.com/xtls/xray-core/common"
++	xctx "github.com/xtls/xray-core/common/ctx"
 +	"github.com/xtls/xray-core/common/errors"
 +	xnet "github.com/xtls/xray-core/common/net"
 +	http_proto "github.com/xtls/xray-core/common/protocol/http"
@@ -3121,6 +3132,7 @@ index 0000000..c3b4897
 +)
 +
 +type requestHandler struct {
++	ctx            context.Context
 +	config         *Config
 +	path           string
 +	breakerPath    string
@@ -3280,10 +3292,12 @@ index 0000000..c3b4897
 +		remote:     remote,
 +		local:      local,
 +	}
-+	h.addConn(stat.Connection(conn))
++	connCtx, cancel := xctx.ContextWithParents(h.ctx, request.Context())
++	defer cancel()
++	h.addConn(connCtx, stat.Connection(conn))
 +
 +	select {
-+	case <-request.Context().Done():
++	case <-connCtx.Done():
 +	case <-response.done:
 +	}
 +	conn.Close()
@@ -3463,11 +3477,7 @@ index 0000000..c3b4897
 +	}
 +	var ln net.Listener
 +	var err error
-+	if streamSettings.FinalMask != nil {
-+		ln, err = streamSettings.FinalMask.Listen(ctx, addr)
-+	} else {
-+		ln, err = internet.ListenSystem(ctx, addr, streamSettings.SocketSettings)
-+	}
++	ln, err = streamSettings.FinalMask.ListenTCP(ctx, addr)
 +	if err != nil {
 +		return nil, errors.New("failed to listen ", addr.Network(), " for Chimera on ", address, ":", port).Base(err)
 +	}
@@ -3491,6 +3501,7 @@ index 0000000..c3b4897
 +	}
 +
 +	handler := &requestHandler{
++		ctx:            ctx,
 +		config:         cfg,
 +		path:           cfg.GetNormalizedPath(),
 +		breakerPath:    cfg.GetBreakerPath(),
@@ -3536,13 +3547,9 @@ index 0000000..c3b4897
 +	}
 +	return nil
 +}
-+
-+func init() {
-+	common.Must(internet.RegisterTransportListener(protocolName, Listen))
-+}
 diff --git a/transport/internet/chimera/lifecycle_test.go b/transport/internet/chimera/lifecycle_test.go
 new file mode 100644
-index 0000000..0b7b2b1
+index 0000000..6b6efb7
 --- /dev/null
 +++ b/transport/internet/chimera/lifecycle_test.go
 @@ -0,0 +1,371 @@
@@ -3576,7 +3583,7 @@ index 0000000..0b7b2b1
 +	port := xnet.Port(freeTCPPort(t))
 +	accepted := make(chan stat.Connection, 2)
 +	l, err := Listen(t.Context(), xnet.LocalHostIP, port, transportSettings(true, "", cert, key),
-+		func(c stat.Connection) { accepted <- c })
++		func(_ context.Context, c stat.Connection) { accepted <- c })
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -4195,7 +4202,7 @@ index 0000000..8729dc2
 +}
 diff --git a/transport/internet/chimera/queue_linux.go b/transport/internet/chimera/queue_linux.go
 new file mode 100644
-index 0000000..14dffac
+index 0000000..57e6c5e
 --- /dev/null
 +++ b/transport/internet/chimera/queue_linux.go
 @@ -0,0 +1,24 @@
@@ -4205,7 +4212,7 @@ index 0000000..14dffac
 +	"net"
 +	"syscall"
 +
-+	"github.com/xtls/xray-core/transport/internet/finalmask"
++	"github.com/xtls/xray-core/transport/internet"
 +	"golang.org/x/sys/unix"
 +)
 +
@@ -4213,7 +4220,7 @@ index 0000000..14dffac
 +// clamping the in-flight window. Kernels and wrappers without support keep
 +// normal TCP behaviour. Android also builds the linux implementation.
 +func setNotSentLowat(conn net.Conn, n int) {
-+	c, ok := finalmask.UnwrapTcpMask(conn).(syscall.Conn)
++	c, ok := internet.UnwrapTcpMask(conn).(syscall.Conn)
 +	if !ok {
 +		return
 +	}
@@ -4225,7 +4232,7 @@ index 0000000..14dffac
 +}
 diff --git a/transport/internet/chimera/queue_linux_test.go b/transport/internet/chimera/queue_linux_test.go
 new file mode 100644
-index 0000000..236d40b
+index 0000000..5fd515e
 --- /dev/null
 +++ b/transport/internet/chimera/queue_linux_test.go
 @@ -0,0 +1,48 @@
@@ -4239,7 +4246,7 @@ index 0000000..236d40b
 +	"testing"
 +	"weak"
 +
-+	"github.com/xtls/xray-core/transport/internet/finalmask"
++	"github.com/xtls/xray-core/transport/internet"
 +	"github.com/xtls/xray-core/transport/internet/tls"
 +	"golang.org/x/sys/unix"
 +)
@@ -4259,7 +4266,7 @@ index 0000000..236d40b
 +		t.Fatal(err)
 +	}
 +	defer conn.Close()
-+	socket := finalmask.UnwrapTcpMask(conn.(interface{ NetConn() net.Conn }).NetConn())
++	socket := internet.UnwrapTcpMask(conn.(interface{ NetConn() net.Conn }).NetConn())
 +	fd, err := socket.(syscall.Conn).SyscallConn()
 +	if err != nil {
 +		t.Fatal(err)
@@ -4292,10 +4299,10 @@ index 0000000..4f21e1b
 +func setNotSentLowat(net.Conn, int) {}
 diff --git a/transport/internet/chimera/resume_limits_test.go b/transport/internet/chimera/resume_limits_test.go
 new file mode 100644
-index 0000000..8105683
+index 0000000..7a3392d
 --- /dev/null
 +++ b/transport/internet/chimera/resume_limits_test.go
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,85 @@
 +package chimera
 +
 +import (
@@ -4309,8 +4316,6 @@ index 0000000..8105683
 +	"time"
 +
 +	xnet "github.com/xtls/xray-core/common/net"
-+	"github.com/xtls/xray-core/transport/internet"
-+	"github.com/xtls/xray-core/transport/internet/finalmask"
 +)
 +
 +func TestHrayBreakerResumeDialFailure(t *testing.T) {
@@ -4370,11 +4375,10 @@ index 0000000..8105683
 +		}
 +		return c, nil
 +	}
-+	stream := &internet.MemoryStreamConfig{FinalMask: finalmask.NewFinalMask(nil, nil, dial, nil, nil, nil)}
 +	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 +	defer cancel()
 +	dest := xnet.TCPDestination(xnet.LocalHostIP, 443)
-+	_, err := pool.dialResumed(ctx, dest, stream, cfg, r)
++	_, err := pool.dialResumedWith(ctx, dest, cfg, r, dial)
 +	if boots != 2 || directs != 2 || !errors.Is(err, errRoute12NoSession) || pool.current != nil {
 +		t.Fatalf("bootstrap=%d direct=%d error=%v", boots, directs, err)
 +	}
@@ -5170,10 +5174,10 @@ index 0000000..8df6085
 +}
 diff --git a/transport/internet/chimera/session.go b/transport/internet/chimera/session.go
 new file mode 100644
-index 0000000..9814e88
+index 0000000..c8f84f2
 --- /dev/null
 +++ b/transport/internet/chimera/session.go
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,202 @@
 +package chimera
 +
 +import (
@@ -5236,12 +5240,12 @@ index 0000000..9814e88
 +	return s
 +}
 +
-+func bootstrapTicket(ctx context.Context, dest xnet.Destination, stream *internet.MemoryStreamConfig,
++func bootstrapTicket(ctx context.Context, dest xnet.Destination, dial func(context.Context, xnet.Destination) (net.Conn, error),
 +	config *tls.Config, plan route12Plan) (*routeTicket, error) {
 +	// A full, unsigned TLS handshake with the same identity and ALPN.
 +	// No HTTP preface, Bearer, UUID or application bytes go to this port.
 +	plan.direct = route12DirectFullResume
-+	raw, err := dialTCP(ctx, dest, stream)
++	raw, err := dial(ctx, dest)
 +	if err != nil {
 +		return nil, err
 +	}
@@ -5315,6 +5319,13 @@ index 0000000..9814e88
 +
 +func (s *clientSessions) dialResumed(ctx context.Context, dest xnet.Destination, stream *internet.MemoryStreamConfig,
 +	config *tls.Config, r *Route12) (net.Conn, error) {
++	return s.dialResumedWith(ctx, dest, config, r, func(ctx context.Context, dest xnet.Destination) (net.Conn, error) {
++		return dialTCP(ctx, dest, stream)
++	})
++}
++
++func (s *clientSessions) dialResumedWith(ctx context.Context, dest xnet.Destination, config *tls.Config, r *Route12,
++	dial func(context.Context, xnet.Destination) (net.Conn, error)) (net.Conn, error) {
 +	if config.SessionTicketsDisabled || r.BootstrapPort == uint32(dest.Port) {
 +		return nil, errors.New("chimera: resume-only needs tickets and a distinct bootstrap port")
 +	}
@@ -5325,14 +5336,14 @@ index 0000000..9814e88
 +	boot := dest
 +	boot.Port = xnet.Port(r.BootstrapPort)
 +	fetch := func() (*routeTicket, error) {
-+		return bootstrapTicket(ctx, boot, stream, config, *plan)
++		return bootstrapTicket(ctx, boot, dial, config, *plan)
 +	}
 +	for attempt := 0; ; attempt++ {
 +		t, err := s.reserve(ctx, r, fetch)
 +		if err != nil {
 +			return nil, err
 +		}
-+		raw, err := dialTCP(ctx, dest, stream)
++		raw, err := dial(ctx, dest)
 +		if err != nil {
 +			return nil, err
 +		}
@@ -5800,7 +5811,7 @@ index 0000000..fe394f7
 +}
 diff --git a/transport/internet/chimera/static_test.go b/transport/internet/chimera/static_test.go
 new file mode 100644
-index 0000000..4b3b7ce
+index 0000000..69fdc1d
 --- /dev/null
 +++ b/transport/internet/chimera/static_test.go
 @@ -0,0 +1,218 @@
@@ -5836,7 +5847,7 @@ index 0000000..4b3b7ce
 +	cfg.NotFoundFile = "404.html"
 +	cfg.ServerHeader = "nginx"
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(stat.Connection) {})
++		func(context.Context, stat.Connection) {})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -5923,7 +5934,7 @@ index 0000000..4b3b7ce
 +	cfg.ServerHeader = "nginx"
 +	cfg.RedirectUrl = "https://max.ru/"
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(stat.Connection) {})
++		func(context.Context, stat.Connection) {})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -5997,7 +6008,7 @@ index 0000000..4b3b7ce
 +	certPEM, keyPEM := testCertificate(t)
 +	serverSettings := transportSettings(true, "secret-token", certPEM, keyPEM)
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(stat.Connection) {})
++		func(context.Context, stat.Connection) {})
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -6024,7 +6035,7 @@ index 0000000..4b3b7ce
 +}
 diff --git a/transport/internet/chimera/stream_test.go b/transport/internet/chimera/stream_test.go
 new file mode 100644
-index 0000000..577a4ec
+index 0000000..c019e61
 --- /dev/null
 +++ b/transport/internet/chimera/stream_test.go
 @@ -0,0 +1,210 @@
@@ -6129,7 +6140,7 @@ index 0000000..577a4ec
 +	accepted := make(chan stat.Connection, 2)
 +	port := xnet.Port(freeTCPPort(t))
 +	l, err := Listen(t.Context(), xnet.LocalHostIP, port, transportSettings(true, "", cert, key),
-+		func(c stat.Connection) { accepted <- c })
++		func(_ context.Context, c stat.Connection) { accepted <- c })
 +	if err != nil {
 +		t.Fatal(err)
 +	}
@@ -6240,7 +6251,7 @@ index 0000000..577a4ec
 +}
 diff --git a/transport/internet/chimera/tls13_test.go b/transport/internet/chimera/tls13_test.go
 new file mode 100644
-index 0000000..8beb205
+index 0000000..98434b1
 --- /dev/null
 +++ b/transport/internet/chimera/tls13_test.go
 @@ -0,0 +1,87 @@
@@ -6278,7 +6289,7 @@ index 0000000..8beb205
 +		},
 +	}
 +	listener, err := Listen(context.Background(), xnet.LocalHostIP, xnet.Port(port), serverSettings,
-+		func(conn stat.Connection) { accepted <- conn })
++		func(_ context.Context, conn stat.Connection) { accepted <- conn })
 +	if err != nil {
 +		t.Fatal(err)
 +	}

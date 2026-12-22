@@ -216,7 +216,7 @@ internal object XrayJsonSubscription {
             account.only("id", "encryption", "flow", "level", "email")
         } else {
             // The pinned Xray core also supports these fields directly under settings.
-            settings.only("address", "port", "id", "encryption", "flow", "level", "email")
+            settings.only("address", "port", "id", "encryption", "flow", "level", "email", "multiplex")
             endpoint = settings
             account = settings
         }
@@ -264,7 +264,12 @@ internal object XrayJsonSubscription {
             val inheritedHost = query["sni"].orEmpty().ifEmpty { address }
             if (inheritedHost.startsWith('[') || inheritedHost.endsWith('.')) query["host"] = inheritedHost
         }
-        if (obj("mux")?.usesAppXudp(flow) == true) query["packetEncoding"] = "xudp"
+        val mux = obj("mux")
+        val multiplex = settings.obj("multiplex")
+        checkSupported(mux == null || multiplex == null)
+        if (mux?.usesAppXudp(flow) == true || multiplex?.usesAppXudpMultiplex(flow) == true) {
+            query["packetEncoding"] = "xudp"
+        }
         val profile = section(Rejection.VLESS_PARAMS) {
             SubscriptionParser.validatedProfile(
                 address, endpoint.int("port"), account.string("id"), query, name, VlessSourceFormat.XRAY_JSON, grpcOverrides,
@@ -518,6 +523,18 @@ internal object XrayJsonSubscription {
         checkSupported(udp443 in setOf("reject", "allow", "skip"))
         if (!bool("enabled")) return false
         checkSupported(tcp == -1 && udp == 1 && udp443 == if (flow.isEmpty()) "allow" else "reject")
+        return true
+    }
+
+    private fun Object.usesAppXudpMultiplex(flow: String): Boolean {
+        only("maxInnerConns", "xudpMaxInnerConns", "xudpProxyUDP443", "maxReuseTimes", "xudpMaxReuseTimes")
+        val tcp = int("maxInnerConns")
+        val udp = int("xudpMaxInnerConns")
+        val udp443 = string("xudpProxyUDP443").ifEmpty { "reject" }
+        checkSupported(int("maxReuseTimes") in setOf(0, 1024) && int("xudpMaxReuseTimes") in setOf(0, 1024))
+        checkSupported(udp443 in setOf("reject", "allow", "skip") && tcp == 0)
+        if (udp == 0) return false
+        checkSupported(udp == 1 && udp443 == if (flow.isEmpty()) "allow" else "reject")
         return true
     }
 

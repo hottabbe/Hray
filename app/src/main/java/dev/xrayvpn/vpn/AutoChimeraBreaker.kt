@@ -38,7 +38,7 @@ internal suspend fun CoreConfig.chimeraDownloadStalls(): Boolean {
     val node = JSONObject(json).outerChimera() ?: return false
     val stream = node.getJSONObject("streamSettings")
     if (stream.getJSONObject("chimeraSettings").has("route12")) {
-        val endpoint = node.getJSONObject("settings").getJSONArray("vnext").getJSONObject(0)
+        val endpoint = node.getJSONObject("settings")
         return LibXray.probeHrayRoute12(endpoint.getString("address"), endpoint.getLong("port"), stream.toString())
     }
     val target = state.httpsTarget ?: return false

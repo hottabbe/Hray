@@ -11,6 +11,7 @@ if (fieldAbi != null) {
 
 val hrayMinify = providers.gradleProperty("hrayMinify").orNull?.toBoolean() ?: false
 val hrayCompressNativeLibs = providers.gradleProperty("hrayCompressNativeLibs").orNull?.toBoolean() ?: true
+val hraySideBySide = providers.gradleProperty("hraySideBySide").orNull?.toBoolean() ?: false
 val releaseKeystore = System.getenv("HRAY_KEYSTORE")
 
 android {
@@ -33,6 +34,11 @@ android {
 
     buildTypes {
         debug {
+            if (hraySideBySide) {
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-preview"
+                manifestPlaceholders["launcherLabel"] = "Hray Preview"
+            }
             // Instrumentation and day-to-day debug builds stay unminified. Size-checked
             // field builds opt in with -PhrayMinify=true; AGP disables R8 optimization and
             // obfuscation for debuggable variants, so the size build is not debuggable.
@@ -80,6 +86,7 @@ android {
 
     defaultConfig {
         applicationId = "dev.xrayvpn"
+        manifestPlaceholders["launcherLabel"] = "@string/app_name"
         minSdk = 26
         targetSdk = 36
         versionCode = 65

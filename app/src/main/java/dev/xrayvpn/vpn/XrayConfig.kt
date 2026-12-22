@@ -313,25 +313,26 @@ internal object XrayConfig {
             )
             stream.put("finalmask", json("tcp" to array(json("type" to "fragment", "settings" to fragment))))
         }
-        val user = json("id" to profile.uuid, "encryption" to "none")
-        if (profile.flow.isNotEmpty()) user.put("flow", profile.flow)
-        val node = json("address" to profile.host, "port" to profile.port, "users" to array(user))
+        val vless = json(
+            "address" to profile.host, "port" to profile.port, "id" to profile.uuid, "encryption" to "none",
+        )
+        if (profile.flow.isNotEmpty()) vless.put("flow", profile.flow)
         val outbound = json(
             "tag" to tag,
             "protocol" to "vless",
-            "settings" to json("vnext" to array(node)),
+            "settings" to vless,
             "streamSettings" to stream,
         )
         options.muxFor(profile)?.let { mux ->
-            outbound.put(
-                "mux",
-                json(
-                    "enabled" to true,
-                    "concurrency" to mux.tcp,
-                    "xudpConcurrency" to mux.xudp,
-                    "xudpProxyUDP443" to mux.udp443,
-                ),
-            )
+            // The previous core used 128 for every enabled TCP setting in 0..128.
+            val tcp = if (mux.tcp < 0) 0 else 128
+            vless.put("multiplex", json(
+                "maxInnerConns" to tcp,
+                "xudpMaxInnerConns" to mux.xudp.coerceAtLeast(0),
+                "xudpProxyUDP443" to mux.udp443,
+            ).apply {
+                if (mux.xudp < 0 || tcp == 0 && mux.xudp == 0) put("hrayNoUdpMux", true)
+            })
         }
         return outbound
     }

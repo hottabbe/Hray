@@ -1,48 +1,7 @@
---- a/infra/conf/transport_security.go
-+++ b/infra/conf/transport_security.go
-@@ -321,6 +321,10 @@
- 
- // Build implements Buildable.
- func (c *TLSConfig) Build() (proto.Message, error) {
-+	return c.build(false)
-+}
-+
-+func (c *TLSConfig) build(preserveBrowserHello bool) (proto.Message, error) {
- 	config := new(tls.Config)
- 	config.Certificate = make([]*tls.Certificate, len(c.Certs))
- 	for idx, certConf := range c.Certs {
-@@ -356,6 +360,16 @@
- 	if config.Fingerprint != "unsafe" && tls.GetFingerprint(config.Fingerprint) == nil {
- 		return nil, errors.New(`unknown "fingerprint": `, config.Fingerprint)
- 	}
-+	if c.MinVersion == "1.2" && c.MaxVersion == "1.2" {
-+		if c.ECHConfigList != "" {
-+			return nil, errors.New("ECH requires TLS 1.3")
-+		}
-+		// Browser presets build their own ClientHello and can ignore the version
-+		// bounds. Use the standard TLS dialer, with normal certificate verification.
-+		if !preserveBrowserHello {
-+			config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
-+		}
-+	}
- 	config.RejectUnknownSni = c.RejectUnknownSNI
- 	config.MasterKeyLog = c.MasterKeyLog
- 
---- a/infra/conf/transport_internet.go
-+++ b/infra/conf/transport_internet.go
-@@ -98,6 +98,11 @@
- 		if tlsSettings == nil {
- 			tlsSettings = &TLSConfig{}
- 		}
-+		if tlsSettings.MinVersion == "1.2" && tlsSettings.MaxVersion == "1.2" &&
-+			config.ProtocolName == "splithttp" && tlsSettings.ALPN != nil &&
-+			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
-+			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
-+		}
- 		ts, err := tlsSettings.Build()
- 		if err != nil {
- 			return nil, errors.New("Failed to build TLS config.").Base(err)
---- a/infra/conf/hray_tls12_test.go
+diff --git a/infra/conf/hray_tls12_test.go b/infra/conf/hray_tls12_test.go
+new file mode 100644
+index 0000000..ff9dff3
+--- /dev/null
 +++ b/infra/conf/hray_tls12_test.go
 @@ -0,0 +1,114 @@
 +package conf
@@ -159,3 +118,54 @@
 +		t.Fatal("XHTTP/3 unexpectedly accepted TLS 1.2")
 +	}
 +}
+diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
+index aed514d..5db5740 100644
+--- a/infra/conf/transport_internet.go
++++ b/infra/conf/transport_internet.go
+@@ -98,6 +98,11 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 		if tlsSettings == nil {
+ 			tlsSettings = &TLSConfig{}
+ 		}
++		if tlsSettings.MinVersion == "1.2" && tlsSettings.MaxVersion == "1.2" &&
++			config.ProtocolName == "splithttp" && tlsSettings.ALPN != nil &&
++			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
++			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
++		}
+ 		ts, err := tlsSettings.Build()
+ 		if err != nil {
+ 			return nil, errors.New("Failed to build TLS config.").Base(err)
+diff --git a/infra/conf/transport_security.go b/infra/conf/transport_security.go
+index 00e5387..105e004 100644
+--- a/infra/conf/transport_security.go
++++ b/infra/conf/transport_security.go
+@@ -321,6 +321,10 @@ type TLSConfig struct {
+ 
+ // Build implements Buildable.
+ func (c *TLSConfig) Build() (proto.Message, error) {
++	return c.build(false)
++}
++
++func (c *TLSConfig) build(preserveBrowserHello bool) (proto.Message, error) {
+ 	config := new(tls.Config)
+ 	config.Certificate = make([]*tls.Certificate, len(c.Certs))
+ 	for idx, certConf := range c.Certs {
+@@ -356,9 +360,19 @@ func (c *TLSConfig) Build() (proto.Message, error) {
+ 	if config.Fingerprint != "unsafe" && tls.GetFingerprint(config.Fingerprint) == nil {
+ 		return nil, errors.New(`unknown "fingerprint": `, config.Fingerprint)
+ 	}
++	if c.MinVersion == "1.2" && c.MaxVersion == "1.2" {
++		if c.ECHConfigList != "" {
++			return nil, errors.New("ECH requires TLS 1.3")
++		}
++		// Browser presets build their own ClientHello and can ignore the version
++		// bounds. Use the standard TLS dialer, with normal certificate verification.
++		if !preserveBrowserHello {
++			config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
++		}
++	}
+ 	config.RejectUnknownSni = c.RejectUnknownSNI
+ 	config.MasterKeyLog = c.MasterKeyLog
+ 
+ 	if c.AllowInsecure {
+ 		return nil, errors.PrintRemovedFeatureError(`"allowInsecure"`, `"pinnedPeerCertSha256"(pcs) and "verifyPeerCertByName"(vcn)`)
+ 	}

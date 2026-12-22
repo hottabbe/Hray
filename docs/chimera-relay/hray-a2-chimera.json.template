@@ -4,11 +4,11 @@
     {
       "tag": "edge",
       "protocol": "vless",
-      "settings": {"vnext": [{
+      "settings": {
         "address": "${CHIMERA_EDGE_IP}",
         "port": ${CHIMERA_EDGE_PORT},
-        "users": [{"id": "${CHIMERA_EDGE_UUID}", "encryption": "none"}]
-      }]},
+        "id": "${CHIMERA_EDGE_UUID}", "encryption": "none"
+      },
       "streamSettings": {
         "network": "tcp",
         "security": "reality",
@@ -24,11 +24,11 @@
     {
       "tag": "relay",
       "protocol": "vless",
-      "settings": {"vnext": [{
+      "settings": {
         "address": "${CHIMERA_HOST}",
         "port": 443,
-        "users": [{"id": "${CHIMERA_RELAY_UUID}", "encryption": "none"}]
-      }]},
+        "id": "${CHIMERA_RELAY_UUID}", "encryption": "none"
+      },
       "streamSettings": {
         "network": "chimera",
         "security": "tls",
