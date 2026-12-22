@@ -112,6 +112,7 @@ import dev.xrayvpn.vpn.TraceLayer
 import dev.xrayvpn.vpn.TraceLogger
 import dev.xrayvpn.vpn.TraceMode
 import dev.xrayvpn.vpn.TunnelStatus
+import dev.xrayvpn.vpn.TunnelSession
 import dev.xrayvpn.vpn.fragmentFor
 import dev.xrayvpn.vpn.primaryHop
 import kotlinx.coroutines.launch
@@ -380,7 +381,8 @@ internal fun VpnScreen(
                         }
                     }
                 }
-                model.breakerNotice?.let { notice ->
+                val breakerNotice by TunnelSession.breakerNotice.collectAsState()
+                breakerNotice?.let { notice ->
                     Surface(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
                         color = MaterialTheme.colorScheme.primaryContainer,
@@ -404,7 +406,7 @@ internal fun VpnScreen(
                                 lineHeight = 16.sp,
                                 color = MaterialTheme.colorScheme.onPrimaryContainer,
                             )
-                            TextButton(onClick = model::dismissBreakerNotice) { Text("Закрыть") }
+                            TextButton(onClick = { TunnelSession.breakerNotice.value = null }) { Text("Закрыть") }
                         }
                     }
                 }

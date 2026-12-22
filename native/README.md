@@ -31,7 +31,7 @@ The app's minimum API and packaged ABI are set in [Gradle](../app/build.gradle.k
 
 | Artifact | SHA-256 |
 | --- | --- |
-| **Hray `app/libs/libXray.aar`** | `e37509824e72f18d85180105be4e7df4079ad5a926bab342a598e3fb367fd2da` |
+| **Hray `app/libs/libXray.aar`** | `eabf825e4873ecf892b10813b20c7b229c6ace5d696edeec3ed3a84fd87f1f54` |
 | Upstream `libxray-android.zip` | `1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48` |
 | Upstream `libXray.aar` | `4ddb0608ffee6e642ab9cda056c37df0b420a6b1e2be7292de33a1a3f3ca7a9a` |
 
@@ -63,6 +63,8 @@ pinned sources, leaving the Go module cache untouched.
 directly from upstream. Ordinary XHTTP uses its own modes and XMUX. For
 Chimera, see the [profile reference](../docs/CHIMERA.md),
 [16 KiB mode](../docs/CHIMERA_16KB.md) and [Route12](../docs/CHIMERA_ROUTE12.md).
+The Android binding also exposes `probeHrayRoute12`, which checks the relay
+over authenticated, protected Route12 sockets using the existing probe paths.
 
 The dedicated Telegram pool holds up to three single-use sockets for 20 s.
 Optional refill runs for 60 s. With debug logging armed, `hray.flow` reports

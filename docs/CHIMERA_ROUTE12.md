@@ -446,8 +446,9 @@ Bearer и VLESS UUID — три разные проверки.
   сравнивает сертификат, ALPN, статус и тело ответа напрямую и через `route12d`
   для HTTP/1.1 и HTTP/2 при полном и возобновлённом рукопожатии TLS 1.2.
 - Android: `Route12Settings`/`ChimeraSettings`, импорт `route12` из JSON-подписки,
-  генерация `chimeraSettings.route12` в `XrayConfig`, отключение авто-16KB-пробы для
-  route12-профиля; JVM-тест `Route12SettingsTest`.
+  генерация `chimeraSettings.route12` в `XrayConfig`, автоматическая проверка
+  16 КБ через Route12 в ядре; JVM-тест `Route12SettingsTest` и нативный
+  `TestHrayRoute12AutomaticProbe`.
 - В каталоге `core` чистой [Linux-сборки](../native/build-hray-libxray.sh) проверьте
   бюджет открытия, отмену, тишину и прогресс соседнего потока, порядок POST и
   потерю подтверждения. Микробенчмарк моделирует задержки установки соединения и

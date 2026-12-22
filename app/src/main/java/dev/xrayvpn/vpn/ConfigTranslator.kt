@@ -2,6 +2,8 @@ package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.UserRouteRule
 import dev.xrayvpn.profiles.VlessProfile
+import dev.xrayvpn.profiles.chimeraBreakerConfigured
+import dev.xrayvpn.profiles.chimeraMode
 import org.json.JSONObject
 
 /** Validated app state needed to build a core config. Never log its default representation. */
@@ -34,6 +36,9 @@ internal object XrayConfigTranslator {
             userRules = input.userRules,
             chimeraAutoBreaker = input.chimeraAutoBreaker,
         ),
+        breaker = input.profile.takeIf { it.chimeraMode != null && !it.chimeraBreakerConfigured }?.let {
+            AutoChimeraBreaker(it.id, autoProbeTarget(it), input.chimeraAutoBreaker)
+        },
     )
 }
 

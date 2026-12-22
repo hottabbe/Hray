@@ -1,6 +1,6 @@
 package dev.xrayvpn.vpn
 
-internal data class CoreConfig(val json: String) {
+internal data class CoreConfig(val json: String, val breaker: AutoChimeraBreaker? = null) {
     override fun toString(): String = "Xray([redacted])"
 }
 

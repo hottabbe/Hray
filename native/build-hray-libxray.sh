@@ -31,6 +31,8 @@ chmod -R u+w "$work/core"
 for name in core tls12 yandex-fingerprint chimera-transport; do
   patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-$name.patch"
 done
+cp "$root/hray-chimera-probe.go" "$work/core/transport/internet/chimera/hray_probe.go"
+cp "$root/hray-chimera-probe_test.go" "$work/core/transport/internet/chimera/hray_probe_test.go"
 xnet_version=v0.62.0
 [[ "$(go list -m -f '{{.Version}}' golang.org/x/net)" = "$xnet_version" ]]
 cp -a "$(go env GOMODCACHE)/golang.org/x/net@$xnet_version/." "$work/xnet/"
@@ -57,6 +59,7 @@ if [[ "$target" = linux-* ]]; then
 fi
 go mod edit -replace="golang.org/x/net=$work/xnet"
 go mod edit -replace="github.com/xtls/xray-core=$work/core"
+cp "$root/hray-route12-probe.go" "$work/lib/hray_route12_probe_android.go"
 go install golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
 gomobile bind -target android/arm64,android/amd64,android/arm,android/386 -androidapi 21 -trimpath \
   '-ldflags=-checklinkname=0 -s -w -buildid= -extldflags=-Wl,-z,max-page-size=16384' -o "$out" .

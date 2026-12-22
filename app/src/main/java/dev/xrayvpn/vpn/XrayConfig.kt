@@ -1,6 +1,7 @@
 package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.chimeraOuterProfile
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.SubscriptionFragment
@@ -40,6 +41,7 @@ internal object XrayConfig {
         val balancingTags = plan?.balancers.orEmpty().mapIndexed { i, item -> item.tag to "subscription-balancer-$i" }.toMap()
         val needsDirect = userRules.any { it.action == UserRouteAction.DIRECT }
         val needsBlock = userRules.any { it.action == UserRouteAction.BLOCK }
+        val breakerHop = if (chimeraAutoBreaker) profile.chimeraOuterProfile else null
         val outbounds = if (plan == null) JSONArray().apply {
             put(outbound(
                 profile, options, "proxy", advanced = advanced,
@@ -59,7 +61,7 @@ internal object XrayConfig {
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
                 put(outbound(
                     node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
-                    chimeraAutoBreaker = chimeraAutoBreaker,
+                    chimeraAutoBreaker = node.profile === breakerHop,
                 ))
             }
             plan.blockTags.forEach { put(json("tag" to tags.getValue(it), "protocol" to "blackhole")) }

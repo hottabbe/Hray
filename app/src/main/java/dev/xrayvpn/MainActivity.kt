@@ -34,7 +34,6 @@ import dev.xrayvpn.profiles.NodeProbe
 import dev.xrayvpn.profiles.NodeProbeResult
 import dev.xrayvpn.profiles.SubscriptionParser
 import dev.xrayvpn.profiles.VlessProfile
-import dev.xrayvpn.profiles.chimeraBreakerConfigured
 import dev.xrayvpn.profiles.isA2RealityCandidate
 import dev.xrayvpn.profiles.withA2Reality
 import dev.xrayvpn.profiles.XrayJsonSubscription
@@ -78,9 +77,6 @@ import dev.xrayvpn.vpn.TunnelService
 import dev.xrayvpn.vpn.TunnelRequest
 import dev.xrayvpn.vpn.TunnelSession
 import dev.xrayvpn.vpn.TunnelStatus
-import dev.xrayvpn.vpn.DownloadProbeStatus
-import dev.xrayvpn.vpn.LatencyProbe
-import dev.xrayvpn.vpn.autoProbeTarget
 import dev.xrayvpn.vpn.CoreConfig
 import dev.xrayvpn.vpn.CoreConfigInput
 import dev.xrayvpn.vpn.XrayConfigTranslator
@@ -89,7 +85,6 @@ import dev.xrayvpn.vpn.primaryHop
 import dev.xrayvpn.update.UpdateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
@@ -562,19 +557,7 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     private var loaded by mutableStateOf(false)
     val canImport: Boolean get() = loaded && !busy && !probing
     private var loadedRevision = -1L
-    private var autoBreakerJob: Job? = null
-    private var breakerReconnectPending = false
-    private var breakerReconnectProfileId: String? = null
-    // Runtime-only per-profile fallback; never persisted into global traffic settings.
-    private val autoBreakerProfiles = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
-    var breakerNotice by mutableStateOf<String?>(null)
-        private set
-
-    fun dismissBreakerNotice() {
-        breakerNotice = null
-    }
-
-    fun autoBreakerFor(profileId: String): Boolean = profileId in autoBreakerProfiles
+    fun autoBreakerFor(profileId: String): Boolean = profileId in TunnelSession.autoBreakerProfiles
 
     init {
         viewModelScope.launch {
@@ -584,24 +567,6 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                 if (status == TunnelStatus.Starting || status == TunnelStatus.Switching ||
                     status == TunnelStatus.Stopping || status == TunnelStatus.Blocked
                 ) cancelProbes()
-                if (status == TunnelStatus.Active) {
-                    if (breakerReconnectPending) {
-                        breakerReconnectPending = false
-                        val profileId = breakerReconnectProfileId
-                        breakerReconnectProfileId = null
-                        if (profileId != null && profileId in autoBreakerProfiles) {
-                            breakerNotice = "Обнаружено ограничение 16 КБ. 16KB-Breaker включён автоматически для этого профиля, туннель переподключён."
-                        }
-                    }
-                    scheduleAutoBreakerCheck()
-                } else {
-                    if (status == TunnelStatus.Failed && breakerReconnectPending) {
-                        breakerReconnectPending = false
-                        breakerReconnectProfileId = null
-                        breakerNotice = "Не удалось переподключить туннель с 16KB-Breaker. Проверьте профиль или сеть."
-                    }
-                    if (status != TunnelStatus.Idle && status != TunnelStatus.Failed) autoBreakerJob?.cancel()
-                }
             }
         }
         runOperation("Не удалось открыть сохранённые подписки") {
@@ -630,37 +595,6 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
                     error = "Не удалось прочитать обновлённые подписки"
                 }
             }
-        }
-    }
-
-    private fun scheduleAutoBreakerCheck() {
-        val selectedPair = selected ?: return
-        val profile = groups.firstOrNull { it.source.id == selectedPair.first }
-            ?.profiles?.firstOrNull { it.id == selectedPair.second } ?: return
-        if (profile.chimeraBreakerConfigured || profile.id in autoBreakerProfiles) return
-        val target = autoProbeTarget(profile) ?: return
-        if (autoBreakerJob?.isActive == true) return
-        val profileId = profile.id
-        autoBreakerJob = viewModelScope.launch {
-            delay(1200)
-            if (TunnelSession.status.value != TunnelStatus.Active) return@launch
-            val report = withContext(Dispatchers.IO) {
-                runCatching {
-                    LatencyProbe.checkDownload(
-                        target.origin, target.healthPath, target.payloadPath, target.authorization,
-                    )
-                }.getOrNull()
-            } ?: return@launch
-            if (TunnelSession.status.value != TunnelStatus.Active || selected != selectedPair) return@launch
-            if (report.status != DownloadProbeStatus.FROZEN_16KB) return@launch
-            if (profileId in autoBreakerProfiles) return@launch
-            TraceLogger.event(TraceLayer.APP, "auto_16kb_breaker_enabled", level = TraceLevel.WARN)
-            autoBreakerProfiles += profileId
-            breakerReconnectPending = true
-            breakerReconnectProfileId = profileId
-            breakerNotice = "Обнаружено ограничение 16 КБ. Включаю автоматический обход 16KB-Breaker для этого профиля и переподключаю туннель…"
-            reconnectRequest = true
-            TunnelService.stop(getApplication())
         }
     }
 

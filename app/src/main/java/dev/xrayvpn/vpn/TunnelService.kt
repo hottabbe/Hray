@@ -19,6 +19,9 @@ import android.os.Looper
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.os.SystemClock
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import dev.xrayvpn.MainActivity
 import dev.xrayvpn.R
 import dev.xrayvpn.storage.NotificationSettings
@@ -79,6 +82,9 @@ internal object TunnelSession {
     private val mutableTelemetry = MutableStateFlow(TunnelTelemetry())
     val telemetry = mutableTelemetry.asStateFlow()
     val telemetrySubscribers = mutableTelemetry.subscriptionCount
+    val breakerNotice = MutableStateFlow<String?>(null)
+    var autoBreakerProfiles by mutableStateOf(emptySet<String>()) // Main-thread only.
+    val disabledBreakerProfiles = mutableSetOf<String>() // Main-thread only.
 
     fun updateTelemetry(speed: String?, pingMillis: Int?) {
         mutableTelemetry.value = TunnelTelemetry(speed, pingMillis)
@@ -116,6 +122,8 @@ class TunnelService : VpnService() {
     private val liveNotificationSettings by lazy { MutableStateFlow(notificationSettingsStore.read()) }
     private var foregroundRoutingMode: AppRoutingMode? = null // Main-thread only.
     private var lastNotificationDetails: String? = null // Main-thread only.
+    private var activeConfig: CoreConfig? = null // Main-thread only.
+    private var breakerProbe: Job? = null
     private var underlayCallback: ConnectivityManager.NetworkCallback? = null // Main-thread only.
     private var underlayMonitor: UnderlayNetworkMonitor? = null // Main-thread only.
     private val recovery = UnderlayRecovery<Network>(MIN_UNDERLAY_RECOVERY_INTERVAL_MS)
@@ -159,6 +167,7 @@ class TunnelService : VpnService() {
                 }
             }
             ACTION_STOP -> finish(TunnelStatus.Idle)
+            ACTION_DISABLE_BREAKER -> disableAutoBreaker()
             else -> finish(TunnelStatus.Idle)
         }
         return START_NOT_STICKY
@@ -189,6 +198,7 @@ class TunnelService : VpnService() {
                 if (!closing.get()) {
                     TunnelJournal.finishPhase(dispatch, JournalPhase.StartResultDispatch)
                     TunnelSession.update(TunnelStatus.Active)
+                    onConfigCommitted(request.config)
                     startUnderlayMonitor()
                     finishStartupJournal(TunnelStartOutcome.Started)
                 }
@@ -266,12 +276,14 @@ class TunnelService : VpnService() {
 
     private fun queueSwitch(
         config: CoreConfig,
+        probeOnCommit: Boolean = true,
         onResult: (SwitchResult) -> Unit,
     ): Boolean {
         val status = TunnelSession.status.value
         if (closing.get() || (status != TunnelStatus.Active && status != TunnelStatus.Blocked)) return false
 
         val switching = TunnelJournal.begin()
+        breakerProbe?.cancel()
         TunnelSession.update(TunnelStatus.Switching)
         val queue = TraceLogger.begin(TraceLayer.VPN_SVC, "switch_worker_queue")
         worker.execute {
@@ -301,10 +313,61 @@ class TunnelService : VpnService() {
                     scheduleUnderlayRecovery()
                     if (switching != null) TunnelJournal.finish(switching) { TunnelJournalEvent.SwitchFinished(result, it) }
                     onResult(result)
+                    if (result == SwitchResult.Committed) onConfigCommitted(config, probeOnCommit)
                 }
             }
         }
         return true
+    }
+
+    private fun onConfigCommitted(config: CoreConfig, probe: Boolean = true) {
+        activeConfig = config
+        val state = config.breaker
+        TunnelSession.breakerNotice.value = if (state?.enabled == true) {
+            "16KB-Breaker включён автоматически для этого профиля."
+        } else null
+        refreshForegroundNotification(liveNotificationSettings.value)
+        if (!probe || state == null || state.enabled || state.profileId in TunnelSession.disabledBreakerProfiles) return
+        breakerProbe = journalScope.launch {
+            delay(1_200)
+            val stalled = withContext(Dispatchers.IO) {
+                try {
+                    config.chimeraDownloadStalls()
+                } catch (_: IllegalArgumentException) {
+                    false
+                } catch (_: org.json.JSONException) {
+                    false
+                } catch (_: LinkageError) {
+                    false
+                }
+            }
+            if (!stalled || closing.get() || activeConfig !== config ||
+                TunnelSession.status.value != TunnelStatus.Active
+            ) return@launch
+            val candidate = config.withAutoChimeraBreaker(true) ?: return@launch
+            queueSwitch(candidate, probeOnCommit = false) { result ->
+                if (result == SwitchResult.Committed) {
+                    TunnelSession.autoBreakerProfiles += state.profileId
+                    TraceLogger.event(TraceLayer.APP, "auto_16kb_breaker_enabled")
+                } else if (result == SwitchResult.RolledBack || result == SwitchResult.Blocked) {
+                    TunnelSession.breakerNotice.value = "Не удалось включить 16KB-Breaker."
+                }
+            }
+        }
+    }
+
+    private fun disableAutoBreaker() {
+        val config = activeConfig ?: return
+        val state = config.breaker?.takeIf { it.enabled } ?: return
+        val candidate = config.withAutoChimeraBreaker(false) ?: return
+        queueSwitch(candidate, probeOnCommit = false) { result ->
+            if (result == SwitchResult.Committed) {
+                TunnelSession.autoBreakerProfiles -= state.profileId
+                TunnelSession.disabledBreakerProfiles += state.profileId
+            } else if (result == SwitchResult.RolledBack || result == SwitchResult.Blocked) {
+                TunnelSession.breakerNotice.value = "Не удалось отключить 16KB-Breaker."
+            }
+        }
     }
 
     private data class BootstrapDns(val address: String, val fromNetwork: Boolean)
@@ -483,6 +546,7 @@ class TunnelService : VpnService() {
 
     private fun finishOnMain(finalStatus: TunnelStatus, stopService: Boolean = true) {
         journalScope.cancel()
+        TunnelSession.breakerNotice.value = null
         statusJob?.cancel()
         statusJob = null
         stopUnderlayObservation()
@@ -547,7 +611,10 @@ class TunnelService : VpnService() {
     private fun refreshForegroundNotification(settings: NotificationSettings) {
         val mode = foregroundRoutingMode ?: return
         if (closing.get()) return
-        val details = vpnNotificationDetails(settings, TunnelSession.serverName, mode, TunnelSession.telemetry.value)
+        val base = vpnNotificationDetails(settings, TunnelSession.serverName, mode, TunnelSession.telemetry.value)
+        val details = if (activeConfig?.breaker?.enabled == true) {
+            listOfNotNull("16KB-Breaker включён", base).joinToString("\n")
+        } else base
         if (details == lastNotificationDetails) return
         getSystemService(NotificationManager::class.java).notify(FOREGROUND_NOTIFICATION_ID, buildNotification(details))
         lastNotificationDetails = details
@@ -570,6 +637,15 @@ class TunnelService : VpnService() {
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setContentIntent(open)
+            .apply {
+                if (activeConfig?.breaker?.enabled == true) {
+                    val disable = PendingIntent.getService(
+                        this@TunnelService, 2, Intent(this@TunnelService, TunnelService::class.java)
+                            .setAction(ACTION_DISABLE_BREAKER), PendingIntent.FLAG_IMMUTABLE,
+                    )
+                    addAction(Notification.Action.Builder(null, "Выключить 16KB-Breaker", disable).build())
+                }
+            }
             .addAction(Notification.Action.Builder(null, "Отключить", stop).build())
             .build()
     }
@@ -712,6 +788,7 @@ class TunnelService : VpnService() {
         private const val FOREGROUND_NOTIFICATION_ID = 1
         private const val ACTION_START = "dev.xrayvpn.START_TUNNEL"
         internal const val ACTION_STOP = "dev.xrayvpn.STOP_TUNNEL"
+        private const val ACTION_DISABLE_BREAKER = "dev.xrayvpn.DISABLE_BREAKER"
         private const val MIN_UNDERLAY_RECOVERY_INTERVAL_MS = 2_500L
         private val worker = Executors.newSingleThreadExecutor()
         private var currentService: TunnelService? = null // Main-thread only.
@@ -759,7 +836,7 @@ class TunnelService : VpnService() {
             onResult: (SwitchResult) -> Unit,
         ): Boolean {
             check(Looper.myLooper() == Looper.getMainLooper())
-            return currentService?.queueSwitch(config, onResult) ?: false
+            return currentService?.queueSwitch(config, onResult = onResult) ?: false
         }
 
         fun stop(context: Context) {

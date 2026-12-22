@@ -77,6 +77,18 @@ class XrayConfigInstrumentedTest {
         val breakerRelay = breakerOutbounds.getJSONObject(1).getJSONObject("streamSettings").getJSONObject("chimeraSettings")
         assertEquals("/api/stream/?site=1", breakerRelay.getString("path"))
         assertEquals("chimera-16kb", breakerRelay.getString("mode"))
+        val running = CoreConfig(
+            XrayConfig.create(withoutVision, chimeraAutoBreaker = true),
+            AutoChimeraBreaker(withoutVision.id, autoProbeTarget(withoutVision), enabled = true),
+        )
+        val disabled = requireNotNull(running.withAutoChimeraBreaker(false))
+        val disabledOutbounds = JSONObject(disabled.json).getJSONArray("outbounds")
+        val disabledRelay = disabledOutbounds.getJSONObject(1).getJSONObject("streamSettings")
+            .getJSONObject("chimeraSettings")
+        assertEquals(edge.toString(), disabledOutbounds.getJSONObject(0).getJSONObject("streamSettings").toString())
+        assertEquals("stream-one", disabledRelay.getString("mode"))
+        assertEquals("/api/stream/?site=1", disabledRelay.getString("path"))
+        assertFalse(requireNotNull(disabled.breaker).enabled)
         val plan = requireNotNull(profile.subscriptionPlan)
         val invalidPlan = plan.copy(nodes = plan.nodes.map { node ->
             if (node.tag == "relay") node.copy(profile = node.profile.copy(security = "none")) else node
