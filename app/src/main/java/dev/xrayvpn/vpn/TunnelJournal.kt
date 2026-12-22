@@ -23,7 +23,7 @@ internal enum class JournalLan { RoutedThroughVpn, Bypassed, BypassUnsupported }
 internal enum class JournalTransport { Tcp, WebSocket, XHttp, Chimera, Other }
 internal enum class JournalSecurity { Tls, Reality, Other }
 internal enum class JournalChimera(val label: String) {
-    Off("off"), A1("A1"), A2("A2"), Breaker("16KB-Breaker"),
+    Off("off"), A1("A1"), A2("A2"),
 }
 internal enum class JournalVision { Off, Standard, Udp443Allowed }
 internal enum class JournalMux { Off, TcpAndUdp, TcpOnly, UdpOnly, EnabledWithoutConcurrency }

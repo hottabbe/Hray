@@ -393,7 +393,6 @@ index 0000000..951e48c
 +	return chimera.CheckRoute12Identity(r.Sni, tls.ServerName, c.Host, r.Direct == "resume-only", tls.EnableSessionResumption)
 +}
 diff --git a/infra/conf/transport_internet.go b/infra/conf/transport_internet.go
-index 0cdc267..ddbd256 100644
 --- a/infra/conf/transport_internet.go
 +++ b/infra/conf/transport_internet.go
 @@ -21,6 +21,8 @@ func (p TransportProtocol) Build() (string, error) {
@@ -413,16 +412,20 @@ index 0cdc267..ddbd256 100644
  	KCPSettings         *KCPConfig         `json:"kcpSettings"`
  	GRPCSettings        *GRPCConfig        `json:"grpcSettings"`
  	WSSettings          *WebSocketConfig   `json:"wsSettings"`
-@@ -105,7 +108,7 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+@@ -103,7 +106,11 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 			slices.Equal(*tlsSettings.ALPN, StringList{"h3"}) {
+ 			return nil, errors.New("XHTTP over HTTP/3 requires TLS 1.3")
  		}
- 		// XHTTP over H2 can offer an unmodified browser ClientHello and enforce
- 		// TLS 1.2 on the resulting connection before sending any HTTP request.
--		ts, err := tlsSettings.build(config.ProtocolName == "splithttp" &&
-+		ts, err := tlsSettings.build((config.ProtocolName == "splithttp" || config.ProtocolName == "chimera") &&
- 			strings.EqualFold(tlsSettings.Fingerprint, "yandex") && tlsSettings.ALPN != nil &&
- 			slices.Equal(*tlsSettings.ALPN, StringList{"h2"}))
+-		ts, err := tlsSettings.Build()
++		// Only Chimera validates the negotiated TLS version and ALPN itself
++		// before sending HTTP with this browser preset.
++		ts, err := tlsSettings.build(config.ProtocolName == "chimera" &&
++			strings.EqualFold(tlsSettings.Fingerprint, "yandex") && tlsSettings.ALPN != nil &&
++			slices.Equal(*tlsSettings.ALPN, StringList{"h2"}))
  		if err != nil {
-@@ -169,6 +172,22 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
+ 			return nil, errors.New("Failed to build TLS config.").Base(err)
+ 		}
+@@ -165,6 +172,22 @@ func (c *StreamConfig) Build() (*internet.StreamConfig, error) {
  			Settings:     serial.ToTypedMessage(hs),
  		})
  	}

@@ -30,11 +30,9 @@ http {
         "Bearer ${CHIMERA_HTTP_TOKEN}" 1;
     }
 
-    # Every unauthenticated/fallback request is reverse-proxied byte-for-byte
-    # (method, path, query and body preserved) to the real whitelist origin.
-    # The origin is reached by its pinned IP while Host and TLS SNI stay the
-    # whitelist domain from its certificate. Authorized tunnel requests use
-    # the loopback Chimera backend instead.
+    # Nginx terminates TLS. Fallback requests use a separate TLS connection
+    # with the configured upstream Host and SNI, without Authorization.
+    # Authorized tunnel requests use the loopback Chimera backend.
     map "$request_method:$relay_authorized" $stream_target {
         "~^POST:1$" "http://127.0.0.1:${CHIMERA_BACKEND_PORT}";
         default "https://${CHIMERA_COVER_IP}:${CHIMERA_COVER_PORT}";
@@ -59,10 +57,6 @@ http {
         "~^(GET|HEAD):1$" "$http_host";
         default "${CHIMERA_COVER_HOST}";
     }
-
-    # Port 80 is deliberately not exposed. For HTTP-01 certificate renewal,
-    # stop this Nginx briefly, let lego bind :80 with --no-random-sleep, then
-    # start Nginx again (see docs/CHIMERA_SERVER_SETUP.md).
 
     # Strict TLS 1.2 profile: the browser-shaped ClientHello offers TLS 1.3,
     # so this listener must remain TLS 1.2-only to force the expected choice.
@@ -165,8 +159,7 @@ http {
         }
     }
 
-    # Optional TLS 1.3 profiles. Accepting both versions here masks the listener
-    # like the whitelist origin; clients with maxVersion 1.3 negotiate TLS 1.3.
+    # For profiles with chimeraSettings.tls13 enabled.
     server {
         listen ${CHIMERA_LISTEN_TLS13} ssl;
         server_name _;

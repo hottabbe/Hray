@@ -7,7 +7,6 @@ import dev.xrayvpn.profiles.SubscriptionFragment
 import dev.xrayvpn.profiles.RoutingDomainStrategy
 import dev.xrayvpn.profiles.SocketDomainStrategy
 import dev.xrayvpn.profiles.SubscriptionParser
-import dev.xrayvpn.profiles.XhttpSettings
 import dev.xrayvpn.profiles.MkcpSettings
 import dev.xrayvpn.profiles.UserRouteAction
 import dev.xrayvpn.profiles.UserRouteKind
@@ -53,14 +52,14 @@ internal object XrayConfig {
                 val dialer = node.dialerTag?.let(tags::getValue)
                 val local = when {
                     node.tag == plan.defaultTag -> options
-                    node.dialerTag == null && node.profile.isChimeraStrictProfile ->
+                    node.dialerTag == null && node.profile.transport == VlessTransport.CHIMERA ->
                         CoreTrafficOptions(tcpUserTimeoutMs = options.tcpUserTimeoutMs)
                     else -> CoreTrafficOptions()
                 }
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
                 put(outbound(
                     node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
-                    chimeraAutoBreaker = chimeraAutoBreaker && node.profile.isChimeraStrictProfile,
+                    chimeraAutoBreaker = chimeraAutoBreaker,
                 ))
             }
             plan.blockTags.forEach { put(json("tag" to tags.getValue(it), "protocol" to "blackhole")) }
@@ -197,7 +196,6 @@ internal object XrayConfig {
         chimeraAutoBreaker: Boolean = false,
     ): JSONObject {
         profile.validateChimeraProfile()
-        val strictChimera = profile.isChimeraStrictProfile
         val stream = json("security" to profile.security)
         when (profile.transport) {
             VlessTransport.TCP -> stream.put("network", "tcp")
@@ -227,26 +225,21 @@ internal object XrayConfig {
             }
             VlessTransport.XHTTP -> {
                 stream.put("network", "xhttp")
-                val imported = profile.xhttpSettings ?: XhttpSettings()
-                val effective = advanced.xhttpFor(imported, primary = tag == "proxy")
-                val mode = profile.xhttpModeFor(effective, chimeraAutoBreaker)
-                var path = profile.transportPath
-                if (strictChimera && mode == XhttpSettings.CHIMERA_BREAKER_MODE) {
-                    val queryIndex = path.indexOf('?')
-                    val query = if (queryIndex >= 0) path.substring(queryIndex) else ""
-                    path = path.substringBefore('?').trimEnd('/') + "/16kb/" + query
-                }
-                stream.put("xhttpSettings", JSONObject().apply {
+                val effective = advanced.xhttpFor(profile, primary = tag == "proxy")
+                stream.put("xhttpSettings", JSONObject(effective.wireFields()).apply {
                     put("host", profile.transportHost)
-                    put("path", path)
-                    put("mode", mode)
-                    effective.wireFields().forEach { (key, value) ->
-                        if (key != "mode") put(key, value)
-                    }
+                    put("path", profile.transportPath)
                 })
             }
             VlessTransport.CHIMERA -> {
                 stream.put("network", "chimera")
+                val chimera = profile.chimeraSettings ?: ChimeraSettings()
+                val host = chimera.host.ifEmpty { profile.transportHost.ifEmpty { profile.serverName } }
+                chimera.route12?.let { require(it.acceptsEndpoint(profile.port, profile.serverName, host)) }
+                stream.put("chimeraSettings", JSONObject(chimera.wireFields()).apply {
+                    put("host", host)
+                    if (chimeraAutoBreaker) put("mode", ChimeraSettings.BREAKER_MODE)
+                })
             }
             VlessTransport.GRPC -> {
                 val grpc = advanced.grpcFor(requireNotNull(profile.grpc), primary = tag == "proxy")
@@ -260,33 +253,6 @@ internal object XrayConfig {
             }
         }
         val settings = json("serverName" to profile.serverName)
-        val clampTls = strictChimera
-        val browserTls12 = strictChimera
-        val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
-        if (browserTls12 && profile.transport == VlessTransport.CHIMERA) {
-            val chimera = profile.chimeraSettings ?: ChimeraSettings()
-            val host = chimera.host.ifEmpty { profile.transportHost.ifEmpty { profile.serverName } }
-            val path = chimera.path.ifEmpty { profile.transportPath.ifEmpty { "/" } }
-            val breaker = chimera.mode == XhttpSettings.CHIMERA_BREAKER_MODE || chimeraAutoBreaker
-            chimera.route12?.let { require(it.acceptsEndpoint(profile.port, profile.serverName, host)) }
-            stream.put("chimeraSettings", JSONObject(chimera.wireFields()).apply {
-                put("host", host)
-                put("path", path)
-                if (breaker) put("mode", XhttpSettings.CHIMERA_BREAKER_MODE)
-            })
-        } else if (browserTls12) {
-            val xhttp = stream.getJSONObject("xhttpSettings")
-            val xmux = xhttp.optJSONObject("xmux") ?: JSONObject().also { xhttp.put("xmux", it) }
-            xmux.put("hKeepAlivePeriod", -1)
-            if (relayToken.isNotEmpty()) {
-                if (!xmux.has("maxConcurrency") && !xmux.has("maxConnections")) {
-                    xmux.put("maxConcurrency", "8-16")
-                }
-                if (!xmux.has("hMaxRequestTimes")) xmux.put("hMaxRequestTimes", "100-300")
-                if (!xmux.has("hMaxReusableSecs")) xmux.put("hMaxReusableSecs", "300-600")
-                xhttp.put("headers", json("Authorization" to "Bearer $relayToken"))
-            }
-        }
         val fingerprint = profile.clientHello(advanced, primary = tag == "proxy")
         if (fingerprint.isNotEmpty()) settings.put("fingerprint", fingerprint)
         when (profile.security) {
@@ -298,17 +264,13 @@ internal object XrayConfig {
                 stream.put("realitySettings", settings)
             }
             "tls" -> {
-                if (browserTls12) {
+                if (profile.transport == VlessTransport.CHIMERA) {
                     settings.put("alpn", JSONArray(listOf("h2")))
-                } else if (profile.alpn.isNotEmpty()) {
-                    settings.put("alpn", JSONArray(profile.alpn))
-                }
-                if (clampTls) {
                     settings.put("minVersion", "1.2")
                     settings.put("maxVersion", if (profile.allowsChimeraTls13) "1.3" else "1.2")
-                }
-                if (profile.transport == VlessTransport.CHIMERA) {
                     settings.put("enableSessionResumption", profile.chimeraSettings?.enableSessionResumption ?: true)
+                } else if (profile.alpn.isNotEmpty()) {
+                    settings.put("alpn", JSONArray(profile.alpn))
                 }
                 stream.put("tlsSettings", settings)
             }

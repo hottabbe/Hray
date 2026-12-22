@@ -77,21 +77,26 @@ class ConnectionSettingsTargetTest {
         assertEquals("stream-one", link.xhttp(XrayAdvancedOptions()).mode)
     }
 
-    @Test fun legacyBearerRelayIsNotAnEditableXhttpOrTlsEndpoint() {
-        val legacy = node.copy(
-            transport = VlessTransport.XHTTP,
-            xhttpSettings = XhttpSettings(mode = "auto", relayBearerToken = "test-only"),
+    @Test fun automaticBreakerAndFixedTlsOnlyApplyToChimera() {
+        val xhttp = node.copy(
+            transport = VlessTransport.XHTTP, fingerprint = "yandex", alpn = listOf("h2"),
+            xhttpSettings = XhttpSettings(mode = "stream-one"),
         )
-        val target = target(legacy)
+        val advanced = XrayAdvancedOptions(tlsFingerprint = "firefox")
+        val ordinary = ConnectionSettingsTarget(listOf(xhttp), xhttp, autoBreaker = true)
+        assertEquals(VlessTransport.XHTTP, ordinary.transport)
+        assertTrue(ordinary.tlsFingerprint)
+        assertTrue(ordinary.chimeraDetails(advanced).isEmpty())
+        assertEquals("stream-one", ordinary.xhttp(advanced).mode)
+        val target = target(relay)
         assertEquals(VlessTransport.CHIMERA, target.transport)
         assertFalse(target.tlsFingerprint)
-        val advanced = XrayAdvancedOptions(tlsFingerprint = "firefox")
         val normal = target.chimeraDetails(advanced).toMap()
         assertEquals("stream-one", normal["Режим"])
-        assertEquals("Только 1.2", normal["Версии TLS"])
+        assertEquals("1.2–1.3", normal["Версии TLS"])
         assertEquals("yandex", normal["Отпечаток TLS"])
         assertFalse(normal.toString().contains("test-only"))
-        val runtime = ConnectionSettingsTarget(listOf(legacy), legacy, autoBreaker = true)
+        val runtime = ConnectionSettingsTarget(listOf(relay), relay, autoBreaker = true)
         assertEquals("chimera-16kb", runtime.chimeraDetails(advanced).toMap()["Режим"])
     }
 

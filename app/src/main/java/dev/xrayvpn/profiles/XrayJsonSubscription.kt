@@ -411,6 +411,7 @@ internal object XrayJsonSubscription {
                 only("network", "method", "security", securityField, "xhttpSettings", "splithttpSettings")
                 oneObject("xhttpSettings", "splithttpSettings")?.apply {
                     only("host", "path", "mode", "extra", "headers", *advancedKeys.toTypedArray())
+                    checkSupported(obj("headers")?.fields.orEmpty().isEmpty())
                     options["host"] = string("host")
                     options["path"] = string("path")
                     options["mode"] = string("mode")
@@ -421,18 +422,12 @@ internal object XrayJsonSubscription {
                         fields.filterKeys { it in advancedKeys }
                     } else {
                         checkSupported(extra.fields.keys.all { it in advancedKeys || it in setOf("host", "path", "mode") })
+                        checkSupported(extra.string("mode").ifEmpty { "auto" } in XhttpSettings.MODES)
                         extra.fields.filterKeys { it in advancedKeys }
                     }
                     try {
-                        val token = XhttpSettings.readRelayAuthorization(obj("headers"))
-                        checkSupported(token.isEmpty() || (security == "tls" && extra == null))
-                        readXhttpSettings(
-                            XhttpSettings.read(Object(source), string("mode").ifEmpty { "auto" })
-                                .copy(relayBearerToken = token),
-                        )
+                        readXhttpSettings(XhttpSettings.read(Object(source), string("mode").ifEmpty { "auto" }))
                     } catch (_: UnsupportedXhttp) {
-                        throw UnsupportedConfig
-                    } catch (_: IllegalArgumentException) {
                         throw UnsupportedConfig
                     }
                 }
@@ -441,7 +436,7 @@ internal object XrayJsonSubscription {
                 only("network", "method", "security", securityField, "chimeraSettings")
                 val settings = try {
                     ChimeraSettings.read(obj("chimeraSettings"))
-                } catch (_: UnsupportedXhttp) {
+                } catch (_: UnsupportedChimera) {
                     throw UnsupportedConfig
                 } ?: ChimeraSettings()
                 options["host"] = settings.host

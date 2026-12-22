@@ -4,6 +4,7 @@ import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MkcpSettings
 import dev.xrayvpn.profiles.MAX_WEB_SOCKET_HEARTBEAT_SECONDS
 import dev.xrayvpn.profiles.SubscriptionParser
+import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.XhttpSettings
 
@@ -42,8 +43,12 @@ internal data class XrayAdvancedOptions(
             authority = SubscriptionParser.normalizeHttpAuthority(grpc.authority).orEmpty(),
         ) else imported
 
-    fun xhttpFor(imported: XhttpSettings, primary: Boolean): XhttpSettings =
-        if (primary) imported.overlay(xhttp) else imported
+    fun xhttpFor(profile: VlessProfile, primary: Boolean): XhttpSettings {
+        val imported = profile.xhttpSettings ?: XhttpSettings()
+        val effective = if (primary) imported.overlay(xhttp) else imported
+        return if (effective.mode.isNotEmpty()) effective
+        else effective.copy(mode = profile.xhttpMode.ifEmpty { "auto" })
+    }
 
     fun webSocketHeartbeat(imported: Int, primary: Boolean): Int =
         if (primary) webSocketHeartbeatOverride ?: imported else imported

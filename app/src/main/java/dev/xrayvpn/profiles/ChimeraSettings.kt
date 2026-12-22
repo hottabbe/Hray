@@ -4,6 +4,8 @@ import dev.xrayvpn.profiles.StrictSubscriptionJson.Number
 import dev.xrayvpn.profiles.StrictSubscriptionJson.Object
 import java.util.Base64
 
+internal object UnsupportedChimera : RuntimeException(null, null, false, false)
+
 /**
  * Client-side SID-MAC route selection for Chimera (TLS 1.2 only).
  * The route key and pins are subscription secrets and are never displayed.
@@ -97,26 +99,26 @@ data class Route12Settings(
                 "version", "sni", "key", "spkiSha256", "direct", "offer",
                 "bootstrapPort", "ticketMaxUses", "ticketMaxAgeSeconds", "requireSameName",
             )
-            if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
+            if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedChimera
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
                 is String -> raw
-                else -> throw UnsupportedXhttp
+                else -> throw UnsupportedChimera
             }
             fun limit(key: String): Int {
                 if (key !in obj.fields) return 0
-                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedXhttp
+                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedChimera
             }
             val version = when (val raw = obj.fields["version"]) {
                 null -> 1
-                is Number -> raw.literal.toIntOrNull() ?: throw UnsupportedXhttp
-                is String -> raw.toIntOrNull() ?: throw UnsupportedXhttp
-                else -> throw UnsupportedXhttp
+                is Number -> raw.literal.toIntOrNull() ?: throw UnsupportedChimera
+                is String -> raw.toIntOrNull() ?: throw UnsupportedChimera
+                else -> throw UnsupportedChimera
             }
             val pins = when (val raw = obj.fields["spkiSha256"]) {
                 null -> emptyList()
-                is List<*> -> raw.map { it as? String ?: throw UnsupportedXhttp }
-                else -> throw UnsupportedXhttp
+                is List<*> -> raw.map { it as? String ?: throw UnsupportedChimera }
+                else -> throw UnsupportedChimera
             }
             try {
                 Route12Settings(
@@ -130,11 +132,11 @@ data class Route12Settings(
                     ticketMaxUses = limit("ticketMaxUses"),
                     ticketMaxAgeSeconds = limit("ticketMaxAgeSeconds"),
                     requireSameName = if ("requireSameName" in obj.fields) {
-                        obj.fields["requireSameName"] as? Boolean ?: throw UnsupportedXhttp
+                        obj.fields["requireSameName"] as? Boolean ?: throw UnsupportedChimera
                     } else false,
                 )
             } catch (_: IllegalArgumentException) {
-                throw UnsupportedXhttp
+                throw UnsupportedChimera
             }
         }
     }
@@ -208,50 +210,51 @@ data class ChimeraSettings(
 
     companion object {
         private val BEARER_TOKEN = Regex("[A-Za-z0-9._~+/-]{1,512}={0,2}")
-        internal val MODES = setOf("stream-one", "chimera-16kb")
+        internal const val BREAKER_MODE = "chimera-16kb"
+        private val MODES = setOf("stream-one", BREAKER_MODE)
 
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
             val allowed = setOf(
                 "host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13", "route12",
                 "openTimeoutMs", "reuseTimeoutMs", "tcpNotSentLowat", "breakerPipeline",
             )
-            if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedXhttp
+            if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedChimera
             fun text(key: String): String = when (val raw = obj.fields[key]) {
                 null -> ""
                 is String -> raw
-                else -> throw UnsupportedXhttp
+                else -> throw UnsupportedChimera
             }
             val headers = obj.fields["headers"]?.let { raw ->
-                (raw as? Object) ?: throw UnsupportedXhttp
+                (raw as? Object) ?: throw UnsupportedChimera
             }
             val headerToken = readAuthorization(headers)
             val directToken = text("token")
-            if (headerToken.isNotEmpty() && directToken.isNotEmpty()) throw UnsupportedXhttp
+            if (headerToken.isNotEmpty() && directToken.isNotEmpty()) throw UnsupportedChimera
             val maxHeaderBytes = when (val raw = obj.fields["maxHeaderBytes"]) {
                 null -> 0
-                is Number -> raw.literal.toIntOrNull() ?: throw UnsupportedXhttp
-                is String -> raw.toIntOrNull() ?: throw UnsupportedXhttp
-                else -> throw UnsupportedXhttp
+                is Number -> raw.literal.toIntOrNull() ?: throw UnsupportedChimera
+                is String -> raw.toIntOrNull() ?: throw UnsupportedChimera
+                else -> throw UnsupportedChimera
             }
             fun limit(key: String): Int {
                 if (key !in obj.fields) return 0
-                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedXhttp
+                return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedChimera
             }
             val allowTls13 = when (val raw = obj.fields["tls13"]) {
                 null -> false
                 is Boolean -> raw
-                else -> throw UnsupportedXhttp
+                else -> throw UnsupportedChimera
             }
             val pipeline = if ("breakerPipeline" in obj.fields) {
-                obj.fields["breakerPipeline"] as? Boolean ?: throw UnsupportedXhttp
+                obj.fields["breakerPipeline"] as? Boolean ?: throw UnsupportedChimera
             } else false
             val route12 = obj.fields["route12"]?.let { raw ->
-                (raw as? Object) ?: throw UnsupportedXhttp
+                (raw as? Object) ?: throw UnsupportedChimera
             }?.let { Route12Settings.read(it) }
-            if (route12 != null && allowTls13) throw UnsupportedXhttp
+            if (route12 != null && allowTls13) throw UnsupportedChimera
             val path = text("path").ifEmpty { "/" }
             if (path.length > 2048 || !path.startsWith("/") || path.startsWith("//") || path.any { it.isISOControl() }) {
-                throw UnsupportedXhttp
+                throw UnsupportedChimera
             }
             try {
                 ChimeraSettings(host = text("host"), path = path,
@@ -260,18 +263,18 @@ data class ChimeraSettings(
                     openTimeoutMs = limit("openTimeoutMs"), reuseTimeoutMs = limit("reuseTimeoutMs"),
                     tcpNotSentLowat = limit("tcpNotSentLowat"), breakerPipeline = pipeline)
             } catch (_: IllegalArgumentException) {
-                throw UnsupportedXhttp
+                throw UnsupportedChimera
             }
         } ?: ChimeraSettings()
 
-        internal fun readAuthorization(headers: Object?): String {
+        private fun readAuthorization(headers: Object?): String {
             val fields = headers?.fields.orEmpty()
             if (fields.isEmpty()) return ""
-            val entry = fields.entries.singleOrNull() ?: throw UnsupportedXhttp
-            val value = entry.value as? String ?: throw UnsupportedXhttp
+            val entry = fields.entries.singleOrNull() ?: throw UnsupportedChimera
+            val value = entry.value as? String ?: throw UnsupportedChimera
             if (!entry.key.equals("Authorization", ignoreCase = true) ||
                 !value.startsWith("Bearer ") || !BEARER_TOKEN.matches(value.removePrefix("Bearer "))
-            ) throw UnsupportedXhttp
+            ) throw UnsupportedChimera
             return value.removePrefix("Bearer ")
         }
     }

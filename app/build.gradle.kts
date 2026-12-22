@@ -117,7 +117,7 @@ androidComponents.onVariants { variant ->
     val copyNotices = tasks.register<NativeNotices>("copy${variant.name.replaceFirstChar { it.uppercaseChar() }}NativeNotices") {
         notices.from(rootProject.fileTree(".") {
             include("LICENSE", "THIRD_PARTY_NOTICES.md")
-            include("native/LICENSE-libXray", "native/LICENSE-Xray-core", "native/LICENSE-Inter", "native/README.md", "native/hray-core.patch")
+            include("native/LICENSE-*", "native/README.md", "native/hray-*.patch")
         })
     }
     variant.sources.assets?.addGeneratedSourceDirectory(copyNotices, NativeNotices::output)

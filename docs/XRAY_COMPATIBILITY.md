@@ -16,12 +16,17 @@ Target the Xray-core revision embedded in `app/libs/libXray.aar` (see [native bu
 
 | Area | Hray today | Expansion to validate |
 |---|---|---|
-| Profiles and transports | Typed VLESS; RAW/TCP, WebSocket, XHTTP, gRPC, HTTPUpgrade, and mKCP (mKCP wiring in source only); security modes depend on the transport | Add remaining applicable transports and outbound protocols |
+| Profiles and transports | Typed VLESS; RAW/TCP, WebSocket, XHTTP, gRPC, HTTPUpgrade, mKCP and Hray's [Chimera](CHIMERA.md); security modes depend on the transport | Add remaining applicable transports and outbound protocols |
 | DNS and routing | App-owned DNS with A/AAAA selection and cache controls; bounded provider rules; explicit nodes-only fallback | Preserve validated upstreams and selectors, then routing/balancers and optional GeoData. Test traffic and DNS through Android TUN; do not silently substitute the provider's policy |
 | Advanced parameters | Imported gRPC fields; typed XHTTP client settings (mode, padding, uplink/session/sequence placement, POST limits and xmux) with separate controls; bounded chains/fragmentation, per-protocol sniffing, level-0 timeouts/buffer, and app-level gRPC/HTTP overrides | Add separate typed controls (field, switch, choice, or list) in each section. Do not require users to edit raw JSON |
 | Platform/lifecycle | Hray owns the TUN, DNS bootstrap, protected sockets, and tunnel startup/switch/rollback | Keep Android-owned values out of provider configs. Desktop listeners, process environment, filesystem paths, and system routing are not portable subscription settings |
 
 For every new section, include a synthetic import fixture and coverage of the generated native config. Reject unsupported semantics or offer an explicit simplification with a warning. Never pass raw downloaded JSON to `runXray` or `testXray`; the latter constructs native objects and may alter process state, read files or allocate resources even without starting a tunnel. Count APK size using the existing ARM64 packaging baseline; keep large optional data outside the base APK.
+
+Chimera uses `network: "chimera"` and `chimeraSettings` on the outer hop.
+The Android importer accepts `auto`, `packet-up`, `stream-up` and `stream-one`
+for `xhttp` / `splithttp`. It rejects nonempty XHTTP headers and the
+`chimera-16kb` mode rather than importing a profile without its credentials.
 
 ## Android client work remaining
 

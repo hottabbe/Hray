@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"slices"
 	"strings"
@@ -22,11 +23,12 @@ const (
 )
 
 type Dispatcher struct {
-	cfg   *runtimeConfig
-	now   func() time.Time
-	mu    sync.Mutex
-	seen  map[int64]map[[32]byte]struct{} // MAC bucket -> hashes of accepted ClientHellos
-	slots chan struct{}
+	cfg         *runtimeConfig
+	now         func() time.Time
+	mu          sync.Mutex
+	seen        map[int64]map[[32]byte]struct{} // MAC bucket -> hashes of accepted ClientHellos
+	slots       chan struct{}
+	replayError sync.Once
 }
 
 func newDispatcher(cfg *runtimeConfig) *Dispatcher {
@@ -52,9 +54,9 @@ func route12MAC(route *route, bucket int64, rawHello []byte, sidOffset, sidLen i
 	return h.Sum(nil), nil
 }
 
-func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
+func (d *Dispatcher) admit(route *route, hello *clientHello) (bool, error) {
 	if len(hello.SessionID) != 32 {
-		return false
+		return false, nil
 	}
 	current := d.now().Unix() / route12BucketWindow
 	var matched int64
@@ -68,9 +70,14 @@ func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
 		}
 	}
 	if !found {
-		return false
+		return false, nil
 	}
 	sum := sha256.Sum256(hello.Raw)
+	var lockDeadline time.Time
+	if d.cfg.replayDir != "" {
+		// Count time queued behind this process's other claims as well.
+		lockDeadline = time.Now().Add(d.cfg.handshakeTimeout)
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	// A tag is accepted only through bucket matched+1. Retire a whole
@@ -78,7 +85,7 @@ func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
 	// Check the time again in case verification straddled a boundary.
 	current = d.now().Unix() / route12BucketWindow
 	if matched < current-1 || matched > current+1 {
-		return false
+		return false, nil
 	}
 	for bucket := range d.seen {
 		if bucket < current-1 {
@@ -91,10 +98,18 @@ func (d *Dispatcher) admit(route *route, hello *clientHello) bool {
 		d.seen[matched] = replays
 	}
 	if _, ok := replays[sum]; ok {
-		return false
+		return false, nil
+	}
+	if d.cfg.replayDir != "" {
+		ok, err := claimReplay(d.cfg.replayDir, matched, replays, sum, lockDeadline)
+		if err != nil || !ok {
+			return false, err
+		}
+		// The shared journal lock may have been held across a boundary.
+		current = d.now().Unix() / route12BucketWindow
 	}
 	replays[sum] = struct{}{}
-	return true
+	return matched >= current-1 && matched <= current+1, nil
 }
 
 func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
@@ -127,21 +142,24 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 		return
 	}
 	backend := d.cfg.fallbackTarget
+	var gate *responseGate
 	if rt != nil {
 		backend = rt.target
-	} else if backend == "" {
-		return
-	}
-	var gate *responseGate
-	if rt != nil && d.admit(rt, hello) {
-		if rt.resumeOnly && len(hello.Ticket) == 0 {
+		admitted, err := d.admit(rt, hello)
+		if err != nil {
+			// A storage failure is neither a guest nor a confirmed first use.
+			d.replayError.Do(func() { log.Printf("route12d: replay journal unavailable: %v", err) })
 			return
 		}
-		backend = rt.local
-		gate = &responseGate{
-			hello:      hello,
-			resumeOnly: rt.resumeOnly,
+		if admitted {
+			if rt.resumeOnly && len(hello.Ticket) == 0 {
+				return
+			}
+			backend = rt.local
+			gate = &responseGate{hello: hello, resumeOnly: rt.resumeOnly}
 		}
+	} else if backend == "" {
+		return
 	}
 	upstream, err := dialRoute(ctx, backend, d.cfg.dialTimeout)
 	if err != nil {

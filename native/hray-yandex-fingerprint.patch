@@ -1,6 +1,6 @@
 --- a/transport/internet/tls/tls.go
 +++ b/transport/internet/tls/tls.go
-@@ -254,6 +254,8 @@
+@@ -255,6 +255,8 @@
  var PresetFingerprints = map[string]*utls.ClientHelloID{
  	// Recommended preset options in GUI clients
  	"chrome":           &utls.HelloChrome_Auto,

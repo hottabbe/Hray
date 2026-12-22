@@ -5,8 +5,6 @@ import dev.xrayvpn.profiles.UserRouteKind
 import dev.xrayvpn.profiles.UserRouteRule
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
-import dev.xrayvpn.profiles.XhttpSettings
-import dev.xrayvpn.profiles.chimeraBreakerConfigured
 
 /** Values shared by the connection editor and the native configuration builder. */
 internal val VlessProfile.primaryHop: VlessProfile
@@ -28,20 +26,12 @@ internal val VlessProfile.allowsChimeraTls13: Boolean
 
 internal fun VlessProfile.clientHello(advanced: XrayAdvancedOptions, primary: Boolean): String = when {
     transport == VlessTransport.MKCP || security == "none" -> ""
-    isChimeraStrictProfile && security == "tls" -> "yandex"
+    transport == VlessTransport.CHIMERA -> "yandex"
     else -> advanced.fingerprintFor(fingerprint, security, primary)
 }
 
-internal fun VlessProfile.xhttpModeFor(effective: XhttpSettings, autoBreaker: Boolean): String {
-    val configured = effective.mode.ifEmpty { xhttpMode }.ifEmpty { "auto" }
-    if (!isChimeraStrictProfile) return configured
-    return if (chimeraBreakerConfigured || autoBreaker || configured == XhttpSettings.CHIMERA_BREAKER_MODE) {
-        XhttpSettings.CHIMERA_BREAKER_MODE
-    } else "stream-one"
-}
-
 internal fun VlessProfile.tcpTimeout(options: CoreTrafficOptions): Int =
-    options.tcpUserTimeoutMs.takeIf { it > 0 } ?: if (isChimeraStrictProfile) 8_000 else 0
+    options.tcpUserTimeoutMs.takeIf { it > 0 } ?: if (transport == VlessTransport.CHIMERA) 8_000 else 0
 
 internal fun CoreTrafficOptions.fragmentFor(profile: VlessProfile, direct: Boolean): SubscriptionFragment? =
     if (fragmentEnabled && direct && profile.transport != VlessTransport.MKCP) {

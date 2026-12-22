@@ -16,7 +16,7 @@ class Route12SettingsTest {
         val parsed = StrictSubscriptionJson.read("""{"route12":$json}""") as StrictSubscriptionJson.Object
         return try {
             ChimeraSettings.read(parsed)
-        } catch (_: UnsupportedXhttp) {
+        } catch (_: UnsupportedChimera) {
             null
         }
     }
@@ -69,7 +69,7 @@ class Route12SettingsTest {
         val parsed = StrictSubscriptionJson.read(
             """{"route12":{"sni":"max.ru","key":"$key"},"tls13":true}""",
         ) as StrictSubscriptionJson.Object
-        assertThrows(UnsupportedXhttp::class.java) { ChimeraSettings.read(parsed) }
+        assertThrows(UnsupportedChimera::class.java) { ChimeraSettings.read(parsed) }
         assertThrows(IllegalArgumentException::class.java) {
             ChimeraSettings(route12 = Route12Settings(sni = "max.ru", key = key), allowTls13 = true)
         }

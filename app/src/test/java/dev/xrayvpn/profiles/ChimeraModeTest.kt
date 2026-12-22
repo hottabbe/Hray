@@ -22,9 +22,9 @@ class ChimeraModeTest {
     )
     private val reality2 = reality.copy(id = "reality-profile-2", name = "Edge REALITY 2", host = "edge2.example")
 
-    private fun importedA2(): VlessProfile {
+    private fun importedA2(outer: VlessProfile = relay): VlessProfile {
         val edge = SubscriptionNode("edge", reality, dialerTag = "relay", fragment = null)
-        val hop = SubscriptionNode("relay", relay, dialerTag = null, fragment = null)
+        val hop = SubscriptionNode("relay", outer, dialerTag = null, fragment = null)
         val plan = SubscriptionPlan(
             defaultTag = "edge", nodes = listOf(edge, hop), blockTags = emptyList(), routes = emptyList(),
             domainStrategy = RoutingDomainStrategy.IpIfNonMatch,
@@ -44,18 +44,18 @@ class ChimeraModeTest {
     }
 
     @Test
-    fun recognizesTheLegacyBearerXhttpRelayAsChimeraA1() {
-        val legacy = reality.copy(
-            transport = VlessTransport.XHTTP,
-            alpn = listOf("h2"),
-            xhttpSettings = XhttpSettings(mode = "stream-one", relayBearerToken = "token"),
+    fun onlyTheOuterChimeraTransportSelectsBreakerForA1AndA2() {
+        val xhttp = relay.copy(
+            transport = VlessTransport.XHTTP, chimeraSettings = null,
+            xhttpSettings = XhttpSettings(mode = "stream-one"),
         )
-        assertEquals(ChimeraMode.A1, legacy.chimeraMode)
-        val plain = legacy.copy(xhttpSettings = XhttpSettings(mode = "stream-one"))
-        assertNull(plain.chimeraMode)
-        val breaker = legacy.copy(xhttpMode = "chimera-16kb")
+        assertNull(xhttp.chimeraMode)
+        assertNull(importedA2(xhttp).chimeraMode)
+        assertFalse(xhttp.chimeraBreakerConfigured)
+        assertFalse(relay.chimeraBreakerConfigured)
+        val breaker = relay.copy(chimeraSettings = relay.chimeraSettings?.copy(mode = "chimera-16kb"))
         assertTrue(breaker.chimeraBreakerConfigured)
-        assertFalse(legacy.chimeraBreakerConfigured)
+        assertTrue(importedA2(breaker).chimeraBreakerConfigured)
     }
 
     @Test

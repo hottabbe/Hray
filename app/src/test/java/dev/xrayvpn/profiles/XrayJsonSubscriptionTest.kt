@@ -68,29 +68,23 @@ class XrayJsonSubscriptionTest {
     }
 
     @Test
-    fun importsOnlyBearerAuthorizationForTheTlsRelay() {
-        fun relay(headers: String, security: String = tls, mode: String = "stream-one") =
-            config(outbound(stream = """$security,"network":"xhttp",
-                "xhttpSettings":{"path":"/api/stream/","mode":"$mode","headers":$headers}"""))
-        val profile = SubscriptionParser.parse(relay("""{"Authorization":"Bearer test-credential"}""")).single()
-        assertEquals("test-credential", profile.xhttpSettings?.relayBearerToken)
-        assertEquals("/api/stream/", profile.transportPath)
-        assertFalse(profile.canShareLink)
-        assertFalse(profile.xhttpSettings.toString().contains("test-credential"))
-        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Basic token"}""")).isEmpty())
-        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token\r\nX-A: b"}""")).isEmpty())
-        assertTrue(SubscriptionParser.parse(relay("""{"Authorization":"Bearer token"}""", reality)).isEmpty())
-        assertTrue(SubscriptionParser.parse(relay("{}", mode = "chimera-16kb")).isEmpty())
-        assertTrue(SubscriptionParser.parse(relay(
-            """{"Authorization":"Bearer test-credential"}""", mode = "stream-up",
-        )).isEmpty())
-        val breaker = SubscriptionParser.parse(relay(
-            """{"Authorization":"Bearer test-credential"}""", mode = "chimera-16kb",
-        )).single()
-        assertEquals("chimera-16kb", breaker.xhttpMode)
-        assertEquals("chimera-16kb", breaker.xhttpSettings?.mode)
-        assertEquals("test-credential", breaker.xhttpSettings?.relayBearerToken)
-        assertFalse(breaker.canShareLink)
+    fun rejectsChimeraModesAndAuthorizationInsteadOfDowngradingToOrdinaryXhttp() {
+        for (network in listOf("xhttp", "splithttp")) {
+            fun parse(fields: String) = SubscriptionParser.parse(config(outbound(
+                stream = """$tls,"network":"$network","${network}Settings":{$fields}""",
+            )))
+            val auth = """"headers":{"Authorization":"Bearer test-credential"}"""
+            val ordinary = parse(""""mode":"stream-one","headers":{}""").single()
+            assertEquals(VlessTransport.XHTTP, ordinary.transport)
+            assertEquals("stream-one", ordinary.xhttpMode)
+            assertTrue(parse(""""mode":"stream-one",$auth""").isEmpty())
+            assertTrue(parse(""""mode":"chimera-16kb",$auth""").isEmpty())
+            assertTrue(parse(""""mode":"chimera-16kb"""").isEmpty())
+            assertTrue(parse(""""extra":{$auth}""").isEmpty())
+            assertTrue(parse(""""extra":{"mode":"chimera-16kb"}""").isEmpty())
+            val link = "vless://$uuid@edge.example:443?security=tls&type=$network&mode=chimera-16kb"
+            assertTrue(SubscriptionParser.parse(link).isEmpty())
+        }
     }
 
     @Test

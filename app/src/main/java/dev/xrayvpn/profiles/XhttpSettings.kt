@@ -32,11 +32,9 @@ data class XhttpSettings(
     val scMaxBufferedPosts: Long? = null,
     val scStreamUpServerSecs: String = "",
     val xmux: XhttpXmux = XhttpXmux(),
-    val relayBearerToken: String = "",
 ) {
     init {
-        require(mode.isEmpty() || mode in MODES || mode == CHIMERA_BREAKER_MODE)
-        require(relayBearerToken.isEmpty() || BEARER_TOKEN.matches(relayBearerToken))
+        require(mode.isEmpty() || mode in MODES)
         require(validRange(xPaddingBytes, 1, 1_048_576))
         require(validRange(uplinkChunkSize, 1, 1_048_576))
         require(validRange(scMaxEachPostBytes, 1, 1_048_576))
@@ -66,7 +64,7 @@ data class XhttpSettings(
             seqPlacement.isEmpty() && seqKey.isEmpty() && uplinkDataPlacement.isEmpty() &&
             uplinkDataKey.isEmpty() && uplinkChunkSize.isEmpty() && noGrpcHeader == null &&
             noSseHeader == null && scMaxEachPostBytes.isEmpty() && scMinPostsIntervalMs.isEmpty() &&
-            scMaxBufferedPosts == null && scStreamUpServerSecs.isEmpty() && xmux.isEmpty && relayBearerToken.isEmpty()
+            scMaxBufferedPosts == null && scStreamUpServerSecs.isEmpty() && xmux.isEmpty
 
     internal fun wireFields(): Map<String, Any> = buildMap {
         if (mode.isNotEmpty()) put("mode", mode)
@@ -129,7 +127,6 @@ data class XhttpSettings(
             scMaxBufferedPosts = override.scMaxBufferedPosts ?: scMaxBufferedPosts,
             scStreamUpServerSecs = override.scStreamUpServerSecs.ifEmpty { scStreamUpServerSecs },
             xmux = xmux.overlay(override.xmux),
-            relayBearerToken = relayBearerToken,
         )
     }
 
@@ -138,25 +135,12 @@ data class XhttpSettings(
         uplinkHttpMethod, sessionIdPlacement, sessionIdKey, seqPlacement, seqKey, uplinkDataPlacement,
         uplinkDataKey, uplinkChunkSize, noGrpcHeader, noSseHeader, scMaxEachPostBytes, scMinPostsIntervalMs,
         scMaxBufferedPosts, scStreamUpServerSecs, xmux.signature(),
-    ).joinToString("\u0000") + if (relayBearerToken.isEmpty()) "" else "\u0000$relayBearerToken"
+    ).joinToString("\u0000")
 
     override fun toString(): String = "XhttpSettings([redacted])"
 
     companion object {
         internal val MODES = setOf("auto", "packet-up", "stream-up", "stream-one")
-        internal const val CHIMERA_BREAKER_MODE = "chimera-16kb"
-        private val BEARER_TOKEN = Regex("[A-Za-z0-9._~+/-]{1,512}={0,2}")
-
-        internal fun readRelayAuthorization(headers: Object?): String {
-            val fields = headers?.fields.orEmpty()
-            if (fields.isEmpty()) return ""
-            val entry = fields.entries.singleOrNull() ?: throw UnsupportedXhttp
-            val value = entry.value as? String ?: throw UnsupportedXhttp
-            if (!entry.key.equals("Authorization", ignoreCase = true) ||
-                !value.startsWith("Bearer ") || !BEARER_TOKEN.matches(value.removePrefix("Bearer "))
-            ) throw UnsupportedXhttp
-            return value.removePrefix("Bearer ")
-        }
         internal val PLACEMENTS = setOf("path", "cookie", "header", "query")
         internal val PADDING_PLACEMENTS = setOf("cookie", "header", "query", "queryInHeader")
 

@@ -28,17 +28,14 @@ core_version=v1.260327.1-0.20261109052709-676eaf66f8f0
 core_dir="$(go env GOMODCACHE)/github.com/xtls/xray-core@$core_version"
 cp -a "$core_dir/." "$work/core/"
 chmod -R u+w "$work/core"
-patch --batch -d "$work/core" -p1 < "$root/hray-core.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-tls12.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-yandex-fingerprint.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-tls12-http2.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-chimera-validation.patch"
+for name in core tls12 yandex-fingerprint chimera-transport; do
+  patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-$name.patch"
+done
 xnet_version=v0.62.0
 [[ "$(go list -m -f '{{.Version}}' golang.org/x/net)" = "$xnet_version" ]]
 cp -a "$(go env GOMODCACHE)/golang.org/x/net@$xnet_version/." "$work/xnet/"
 chmod -R u+w "$work/xnet"
-# Keep Go 1.27's normal HTTP/2 wrappers intact. Compile the isolated legacy
-# implementation under a separate import path, used only by strict Chimera.
+# Leave Go 1.27's HTTP/2 wrappers intact. Only Chimera imports this private copy.
 mkdir "$work/xnet/http2/chimera"
 for file in "$work/xnet/http2/"*.go; do
   case "${file##*/}" in
@@ -46,16 +43,8 @@ for file in "$work/xnet/http2/"*.go; do
   esac
   sed '/^\/\/go:build !(go1.27 && !http2legacy)$/d' "$file" > "$work/xnet/http2/chimera/${file##*/}"
 done
-patch --batch -d "$work/xnet" -p1 < "$root/hray-chimera-h2.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-chimera-h2-dialer.patch"
-patch --batch -d "$work/core" -p1 < "$root/hray-chimera-upload.patch"
-patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-chimera-16kb.patch"
-patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-chimera-transport.patch"
+patch --batch --fuzz=0 -d "$work/xnet" -p1 < "$root/hray-chimera-h2.patch"
 if [[ "$target" = linux-* ]]; then
-  git -C "$work/core" apply "$root/hray-chimera-server-lab.patch"
-  if [[ "${HRAY_BUILD_LAB_DOWNLINK:-0}" == 1 ]]; then
-    patch --batch --fuzz=0 -d "$work/core" -p1 < "$root/hray-chimera-downlink-lab.patch"
-  fi
   cd "$work/core"
   go mod edit -replace="golang.org/x/net=$work/xnet"
   source=./main

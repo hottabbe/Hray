@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -108,7 +109,7 @@ func TestParseClientHelloFragmentedAndTrailing(t *testing.T) {
 	all = append(all, recordOf(22, msg[3:30])...)
 	rest := append(append([]byte{}, msg[30:]...), 9, 8, 7)
 	all = append(all, recordOf(22, rest)...)
-	prefix, raw, err := readClientHello(bytes.NewReader(all), 16, 84<<10, 65536)
+	prefix, raw, err := readClientHello(iotest.OneByteReader(bytes.NewReader(all)), 16, 84<<10, 65536)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +126,15 @@ func TestParseClientHelloFragmentedAndTrailing(t *testing.T) {
 	if len(hello.SupportedVersions) != 2 || hello.SupportedVersions[0] != 0x0304 {
 		t.Fatalf("unexpected supported versions: %v", hello.SupportedVersions)
 	}
+}
+
+func admits(t testing.TB, d *Dispatcher, rt *route, hello *clientHello) bool {
+	t.Helper()
+	ok, err := d.admit(rt, hello)
+	if err != nil {
+		t.Errorf("admit: %v", err)
+	}
+	return ok
 }
 
 func TestRoute12MACAdmissionReplayAndStaleness(t *testing.T) {
@@ -149,17 +159,17 @@ func TestRoute12MACAdmissionReplayAndStaleness(t *testing.T) {
 	}
 	d := newDispatcher(&runtimeConfig{maxPending: 8})
 	d.now = func() time.Time { return now }
-	if !d.admit(rt, hello) {
+	if !admits(t, d, rt, hello) {
 		t.Fatal("valid SID-MAC rejected")
 	}
-	if d.admit(rt, hello) {
+	if admits(t, d, rt, hello) {
 		t.Fatal("replayed ClientHello admitted")
 	}
 	stale := testHello(t, "max.ru", sid, true, nil)[5:]
 	staleHello, _ := parseClientHello(stale)
 	oldTag, _ := route12MAC(rt, 100, staleHello.Raw, staleHello.SessionIDOffset, 32)
 	staleHello, _ = parseClientHello(testHello(t, "max.ru", oldTag, true, nil)[5:])
-	if d.admit(rt, staleHello) {
+	if admits(t, d, rt, staleHello) {
 		t.Fatal("stale SID-MAC admitted")
 	}
 }
@@ -194,32 +204,34 @@ func TestInspectLocalServerFlight(t *testing.T) {
 	}
 }
 
+func signedTestHello(t testing.TB, rt *route, bucket int64, ticket []byte) *clientHello {
+	t.Helper()
+	raw := testHello(t, rt.sni, make([]byte, 32), true, ticket)[5:]
+	h, err := parseClientHello(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tag, err := route12MAC(rt, bucket, raw, h.SessionIDOffset, len(h.SessionID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy(raw[h.SessionIDOffset:], tag)
+	return h
+}
+
 func TestReplayBucketBoundaries(t *testing.T) {
-	rt := &route{key: bytes.Repeat([]byte{7}, 32)}
+	rt := &route{sni: "site.test", key: bytes.Repeat([]byte{7}, 32)}
 	d := newDispatcher(&runtimeConfig{maxPending: 2})
 	now := time.Unix(6000, 0)
 	d.now = func() time.Time { return now }
 	signed := func(bucket int64) *clientHello {
-		raw := testHello(t, "site.test", make([]byte, 32), true, nil)[5:]
-		h, err := parseClientHello(raw)
-		if err != nil {
-			t.Fatal(err)
-		}
-		tag, err := route12MAC(rt, bucket, raw, h.SessionIDOffset, 32)
-		if err != nil {
-			t.Fatal(err)
-		}
-		h, err = parseClientHello(testHello(t, "site.test", tag, true, nil)[5:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return h
+		return signedTestHello(t, rt, bucket, nil)
 	}
 	future := signed(201)
 	var wg sync.WaitGroup
 	accepted := make(chan bool, 16)
 	for range cap(accepted) {
-		wg.Go(func() { accepted <- d.admit(rt, future) })
+		wg.Go(func() { accepted <- admits(t, d, rt, future) })
 	}
 	wg.Wait()
 	close(accepted)
@@ -229,15 +241,15 @@ func TestReplayBucketBoundaries(t *testing.T) {
 			n++
 		}
 	}
-	if n != 1 || !d.admit(rt, signed(199)) || !d.admit(rt, signed(200)) {
+	if n != 1 || !admits(t, d, rt, signed(199)) || !admits(t, d, rt, signed(200)) {
 		t.Fatal("expected one admission per valid signed hello")
 	}
 	now = time.Unix(202*route12BucketWindow+29, 0)
-	if !d.admit(rt, signed(202)) || d.admit(rt, future) || d.admit(rt, signed(200)) || len(d.seen) != 2 {
+	if !admits(t, d, rt, signed(202)) || admits(t, d, rt, future) || admits(t, d, rt, signed(200)) || len(d.seen) != 2 {
 		t.Fatal("wrong replay lifetime at the end of the acceptance window")
 	}
 	now = now.Add(time.Second)
-	if !d.admit(rt, signed(203)) || d.admit(rt, future) || d.seen[201] != nil {
+	if !admits(t, d, rt, signed(203)) || admits(t, d, rt, future) || d.seen[201] != nil {
 		t.Fatal("expired bucket still active")
 	}
 }
@@ -342,7 +354,7 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	}
 	defer localLn.Close()
 	go func() {
-		for range 2 {
+		for range 3 {
 			conn, err := targetLn.Accept()
 			if err != nil {
 				return
@@ -412,10 +424,19 @@ func TestSpliceRoutesBySIDMAC(t *testing.T) {
 	if !bytes.HasPrefix(got, []byte{22, 3, 3}) {
 		t.Fatalf("local branch response = %q", got)
 	}
-	replayed := runDispatcherClient(t, d, authenticated)
-	defer replayed.Close()
-	if _, err := io.ReadFull(replayed, echo); err != nil || !bytes.Equal(echo, authenticated) {
-		t.Fatalf("replayed ClientHello did not reach the public target intact: %v", err)
+	// TCP segmentation and TLS record boundaries must not change replay identity.
+	msg := authenticated[5:]
+	fragmented := append(recordOf(22, msg[:2]), recordOf(22, msg[2:])...)
+	for _, wire := range [][]byte{authenticated, fragmented} {
+		replayed := runDispatcherClient(t, d, wire[:5])
+		if err := writeAll(replayed, wire[5:]); err != nil {
+			t.Fatal(err)
+		}
+		got := make([]byte, len(wire))
+		if _, err := io.ReadFull(replayed, got); err != nil || !bytes.Equal(got, wire) {
+			t.Fatalf("replayed ClientHello did not reach the public target intact: %v", err)
+		}
+		replayed.Close()
 	}
 }
 

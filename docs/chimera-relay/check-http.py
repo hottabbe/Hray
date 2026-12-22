@@ -37,7 +37,7 @@ def main():
             if args.ca:
                 cmd.extend(["--cacert", args.ca])
             if method == "POST":
-                # Invalid VLESS UUID with no outer credentials or XHTTP headers.
+                # Invalid VLESS UUID with no outer credentials.
                 cmd.extend(["--data-binary", "@-"])
             result = subprocess.run([*cmd, args.site + path], input=b"\0" * 17, capture_output=True, check=True)
             version, status, ttfb = result.stdout.decode().split()

@@ -1,6 +1,17 @@
 --- a/infra/conf/transport_security.go
 +++ b/infra/conf/transport_security.go
-@@ -356,6 +356,14 @@
+@@ -321,6 +321,10 @@
+ 
+ // Build implements Buildable.
+ func (c *TLSConfig) Build() (proto.Message, error) {
++	return c.build(false)
++}
++
++func (c *TLSConfig) build(preserveBrowserHello bool) (proto.Message, error) {
+ 	config := new(tls.Config)
+ 	config.Certificate = make([]*tls.Certificate, len(c.Certs))
+ 	for idx, certConf := range c.Certs {
+@@ -356,6 +360,16 @@
  	if config.Fingerprint != "unsafe" && tls.GetFingerprint(config.Fingerprint) == nil {
  		return nil, errors.New(`unknown "fingerprint": `, config.Fingerprint)
  	}
@@ -10,7 +21,9 @@
 +		}
 +		// Browser presets build their own ClientHello and can ignore the version
 +		// bounds. Use the standard TLS dialer, with normal certificate verification.
-+		config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
++		if !preserveBrowserHello {
++			config.Fingerprint = "unsafe" // Xray's name for the standard Go TLS dialer.
++		}
 +	}
  	config.RejectUnknownSni = c.RejectUnknownSNI
  	config.MasterKeyLog = c.MasterKeyLog
@@ -31,7 +44,7 @@
  			return nil, errors.New("Failed to build TLS config.").Base(err)
 --- a/infra/conf/hray_tls12_test.go
 +++ b/infra/conf/hray_tls12_test.go
-@@ -0,0 +1,93 @@
+@@ -0,0 +1,114 @@
 +package conf
 +
 +import (
@@ -107,6 +120,27 @@
 +				t.Fatalf("negotiated 0x%04x; want 0x%04x", got, tt.wantVersion)
 +			}
 +		})
++	}
++}
++
++func TestHrayTLS12XHTTPUsesStandardTLS(t *testing.T) {
++	for _, protocol := range []TransportProtocol{"xhttp", "splithttp"} {
++		built, err := (&StreamConfig{
++			Network:  &protocol,
++			Security: "tls",
++			TLSSettings: &TLSConfig{MinVersion: "1.2", MaxVersion: "1.2",
++				Fingerprint: "yandex", ALPN: &StringList{"h2"}},
++		}).Build()
++		if err != nil {
++			t.Fatal(err)
++		}
++		settings, err := built.GetEffectiveSecuritySettings()
++		if err != nil {
++			t.Fatal(err)
++		}
++		if fp := settings.(*xraytls.Config).Fingerprint; fp != "unsafe" {
++			t.Fatalf("%s: strict version bounds require the Go TLS dialer, got %q", protocol, fp)
++		}
 +	}
 +}
 +

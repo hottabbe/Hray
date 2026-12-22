@@ -22,7 +22,9 @@
 
 </div>
 
-> **Chimera** — встроенный транспорт Hray для ретранслятора TLS 1.2/HTTP/2 (A1 и A2): отдельный `network: "chimera"`, совместимый строгий режим XHTTP и L4-развилка `route12` с проверкой SID-MAC до `ServerHello`. Версии TLS, HTTP/2, `16KB-Breaker`, `resume-only`/bootstrap и параметры для слабых сетей (`openTimeoutMs`, `reuseTimeoutMs`, `tcpNotSentLowat`, `breakerPipeline`) задаются профилем подписки, а не глобальными переключателями; в приложении остаётся диагностика **«Проверка 16 КБ»**. В [эталонной конфигурации](docs/CHIMERA_SERVER_SETUP.md#эталонная-маскировка-под-сайты-из-белого-списка-maxru-vkru-vkvideoru) неавторизованный трафик проксируется на реальные сайты из белого списка (`max.ru`), а REALITY edge использует `max.ru`/`vk.ru`/`vkvideo.ru` по их IPv4. Проверено локально с Nginx, на эмуляторе Android и на физическом Android-устройстве в повседневном использовании Hray с Chimera (несколько суток). [Документация Chimera](docs/CHIMERA.md) · [Route12 и resume-only](docs/CHIMERA_ROUTE12.md) · [Установка сервера](docs/CHIMERA_SERVER_SETUP.md) · [Сравнение с HTTPS/XHTTP/REALITY](docs/CHIMERA_HTTPS_COMPARE.md) · [Активное зондирование](docs/CHIMERA_ACTIVE_PROBE.md).
+> **Chimera** — самостоятельный транспорт Hray для VLESS поверх HTTPS/2. В профиле укажите `network: "chimera"` и `chimeraSettings` на внешнем узле. По умолчанию используется TLS 1.2. Обычный XHTTP настраивается отдельно.
+>
+> [Как выбрать A1 или A2](docs/CHIMERA.md) · [Установка сервера](docs/CHIMERA_SERVER_SETUP.md) · [Route12](docs/CHIMERA_ROUTE12.md) · [Диагностика 16 КБ](docs/CHIMERA_16KB.md)
 
 > [!IMPORTANT]
 > Нужен Android 8.0+ и ARM64. Hray использует системный `VpnService`, поэтому при первом подключении Android покажет запрос на создание VPN-профиля. APK из **Releases** подписан релизным ключом Hray: тестовые сборки с отладочной подписью устанавливаются только после удаления.

@@ -2,7 +2,6 @@ package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
-import dev.xrayvpn.profiles.XhttpSettings
 
 internal data class CoreTrafficOptions(
     val sniffing: Boolean = false,
@@ -76,37 +75,10 @@ internal data class CoreTrafficOptions(
     }
 }
 
-/** Standalone `chimera` and the token-bearing legacy XHTTP relay are strict TLS/HTTP/2 profiles. */
-internal val VlessProfile.isChimeraStrictProfile: Boolean
-    get() = transport == VlessTransport.CHIMERA ||
-        (transport == VlessTransport.XHTTP && xhttpSettings?.relayBearerToken?.isNotEmpty() == true)
-
-/** Effective legacy XHTTP relay mode. Empty means the core profile default (`auto`). */
-internal val VlessProfile.legacyRelayMode: String
-    get() = xhttpSettings?.mode.orEmpty().ifEmpty { xhttpMode }.ifEmpty { "auto" }
-
 internal fun VlessProfile.validateChimeraProfile() {
-    when (transport) {
-        VlessTransport.CHIMERA -> {
-            if (security != "tls" || flow.isNotEmpty() || alpn.any { it != "h2" }) {
-                throw ChimeraProfileIncompatible("транспорт chimera требует TLS и HTTP/2 без Vision")
-            }
-        }
-        VlessTransport.XHTTP -> {
-            val relayToken = xhttpSettings?.relayBearerToken.orEmpty()
-            val mode = legacyRelayMode
-            if (relayToken.isNotEmpty()) {
-                if (security != "tls" || flow.isNotEmpty() || (alpn.isNotEmpty() && alpn != listOf("h2"))) {
-                    throw ChimeraProfileIncompatible("токен ретранслятора требует XHTTP поверх TLS и HTTP/2 без Vision")
-                }
-                if (mode !in setOf("auto", "stream-one", XhttpSettings.CHIMERA_BREAKER_MODE)) {
-                    throw ChimeraProfileIncompatible("ретранслятор поддерживает только режимы stream-one и chimera-16kb")
-                }
-            } else if (mode == XhttpSettings.CHIMERA_BREAKER_MODE) {
-                throw ChimeraProfileIncompatible("режим chimera-16kb требует Bearer-токен ретранслятора")
-            }
-        }
-        else -> Unit
+    if (transport != VlessTransport.CHIMERA) return
+    if (security != "tls" || flow.isNotEmpty() || alpn.any { it != "h2" }) {
+        throw ChimeraProfileIncompatible("транспорт chimera требует TLS и HTTP/2 без Vision")
     }
 }
 

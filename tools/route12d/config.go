@@ -23,6 +23,7 @@ type Config struct {
 	FallbackSNI         string        `json:"fallbackSni"`
 	FallbackCert        *int          `json:"fallback_cert"`
 	FallbackMalformed   bool          `json:"fallbackMalformed"`
+	ReplayDir           string        `json:"replayDir"`
 	HandshakeTimeout    string        `json:"handshakeTimeout"`
 	DialTimeout         string        `json:"dialTimeout"`
 	ServerHelloTimeout  string        `json:"serverHelloTimeout"`
@@ -45,6 +46,7 @@ type runtimeConfig struct {
 	listen              string
 	fallbackTarget      string
 	fallbackMalformed   bool
+	replayDir           string
 	handshakeTimeout    time.Duration
 	dialTimeout         time.Duration
 	serverHelloTimeout  time.Duration
@@ -138,6 +140,12 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 	}
 	if err := validateAddress("listen", c.Listen, false); err != nil {
 		return nil, err
+	}
+	if c.ReplayDir != "" {
+		if err := checkReplayDir(c.ReplayDir); err != nil {
+			return nil, fmt.Errorf("replayDir: %w", err)
+		}
+		rc.replayDir = c.ReplayDir
 	}
 	var err error
 	if rc.handshakeTimeout, err = parseDuration("handshakeTimeout", c.HandshakeTimeout, rc.handshakeTimeout); err != nil {

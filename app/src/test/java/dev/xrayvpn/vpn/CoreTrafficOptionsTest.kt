@@ -62,19 +62,13 @@ class CoreTrafficOptionsTest {
     }
 
     @Test
-    fun legacyRelayTokenDrivesStrictProfileValidation() {
-        val relay = tcpProfile.copy(
-            transport = VlessTransport.XHTTP,
-            alpn = listOf("h2"),
-            xhttpSettings = XhttpSettings(relayBearerToken = "token"),
-        )
-        defaults.validateFor(relay)
-        defaults.validateFor(relay.copy(xhttpMode = "chimera-16kb"))
-        defaults.validateFor(tcpProfile)
-        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(relay.copy(alpn = listOf("h3"))) }
-        assertThrows(IllegalArgumentException::class.java) { defaults.validateFor(relay.copy(xhttpMode = "packet-up")) }
+    fun xhttpOnlyAcceptsUpstreamModes() {
+        val xhttp = tcpProfile.copy(transport = VlessTransport.XHTTP)
+        for (mode in listOf("auto", "stream-one", "stream-up", "packet-up")) {
+            defaults.validateFor(xhttp.copy(xhttpSettings = XhttpSettings(mode = mode)))
+        }
         assertThrows(IllegalArgumentException::class.java) {
-            defaults.validateFor(relay.copy(xhttpSettings = XhttpSettings(mode = "chimera-16kb")))
+            XrayAdvancedOptions().xhttpFor(xhttp.copy(xhttpMode = "chimera-16kb"), primary = true)
         }
     }
 

@@ -16,12 +16,10 @@ import dev.xrayvpn.vpn.XrayAdvancedOptions
 import dev.xrayvpn.vpn.allowsChimeraTls13
 import dev.xrayvpn.vpn.clientHello
 import dev.xrayvpn.vpn.fragmentFor
-import dev.xrayvpn.vpn.isChimeraStrictProfile
 import dev.xrayvpn.vpn.muxFor
 import dev.xrayvpn.vpn.primaryHop
 import dev.xrayvpn.vpn.requiredSniffing
 import dev.xrayvpn.vpn.tcpTimeout
-import dev.xrayvpn.vpn.xhttpModeFor
 
 /**
  * A subscription edits shared defaults. Only a single server has editable transport
@@ -38,7 +36,7 @@ internal class ConnectionSettingsTarget(
     private val defaultNode = plan?.nodes?.firstOrNull { it.tag == plan.defaultTag }
     private val direct = defaultNode?.dialerTag == null
     private val relay = profile?.takeIf { it.chimeraMode != null }?.chimeraOuterProfile
-    val transport = if (primary?.isChimeraStrictProfile == true) VlessTransport.CHIMERA else primary?.transport
+    val transport = primary?.transport
     val requiredSniffing = profile?.requiredSniffing(userRules)
     private val targets = if (profile == null) profiles else listOf(profile)
     val tlsFingerprint = targets.any { it.primaryHop.supportsFingerprint("tls") }
@@ -50,11 +48,8 @@ internal class ConnectionSettingsTarget(
         target.primaryHop.usesTcp && route?.nodes?.firstOrNull { it.tag == route.defaultTag }?.dialerTag == null
     }
 
-    fun xhttp(advanced: XrayAdvancedOptions): XhttpSettings {
-        val node = requireNotNull(primary)
-        val settings = advanced.xhttpFor(node.xhttpSettings ?: XhttpSettings(), primary = true)
-        return settings.copy(mode = node.xhttpModeFor(settings, autoBreaker))
-    }
+    fun xhttp(advanced: XrayAdvancedOptions): XhttpSettings =
+        advanced.xhttpFor(requireNotNull(primary), primary = true)
 
     fun fragmentSummary(traffic: TrafficSettings): String {
         val fragments = plan?.nodes.orEmpty().mapNotNull { it.fragment }.distinct()
@@ -73,7 +68,7 @@ internal class ConnectionSettingsTarget(
     fun details(traffic: TrafficSettings): List<Pair<String, String>> = buildList {
         val node = primary ?: return@buildList
         val core = traffic.core
-        if (!node.isChimeraStrictProfile) {
+        if (node.transport != VlessTransport.CHIMERA) {
             add((if (relay == null) "Порт" else "Внутренний порт") to node.port.toString())
             if (node.security != "none") add("SNI" to node.visibleName(node.serverName))
             if (node.security == "tls") add("ALPN" to node.alpn.joinToString(", ").ifEmpty { CORE_DEFAULT })
@@ -113,17 +108,9 @@ internal class ConnectionSettingsTarget(
 
     fun chimeraDetails(advanced: XrayAdvancedOptions): List<Pair<String, String>> = buildList {
         val outer = relay ?: return@buildList
-        val legacy = outer.transport == VlessTransport.XHTTP
         val chimera = outer.chimeraSettings ?: ChimeraSettings()
-        val mode = when {
-            legacy -> outer.xhttpModeFor(
-                advanced.xhttpFor(outer.xhttpSettings ?: XhttpSettings(), primary = direct), autoBreaker,
-            )
-            autoBreaker -> XhttpSettings.CHIMERA_BREAKER_MODE
-            else -> chimera.mode.ifEmpty { "stream-one" }
-        }
-        val breaker = mode == XhttpSettings.CHIMERA_BREAKER_MODE
-        val tokenPresent = if (legacy) !outer.xhttpSettings?.relayBearerToken.isNullOrEmpty() else chimera.bearerToken.isNotEmpty()
+        val mode = if (autoBreaker) ChimeraSettings.BREAKER_MODE else chimera.mode.ifEmpty { "stream-one" }
+        val breaker = mode == ChimeraSettings.BREAKER_MODE
         add("Режим" to mode)
         add("Обход 16 КБ" to if (autoBreaker) "Включено автоматически" else flag(breaker))
         add((if (profile?.chimeraMode == ChimeraMode.A2) "Внешний порт" else "Порт") to outer.port.toString())
@@ -132,8 +119,7 @@ internal class ConnectionSettingsTarget(
         add("ALPN" to "h2")
         add("Отпечаток TLS" to outer.clientHello(advanced, primary = direct))
         add("Host" to outer.visibleName(chimera.host.ifEmpty { outer.transportHost.ifEmpty { outer.serverName } }))
-        add("Токен доступа" to if (tokenPresent) "Задан" else "Не задан")
-        if (legacy) return@buildList
+        add("Токен доступа" to if (chimera.bearerToken.isNotEmpty()) "Задан" else "Не задан")
         add("Возобновление TLS" to flag(chimera.enableSessionResumption))
         val headerLimit = chimera.maxHeaderBytes.takeIf { it > 0 } ?: 262_144
         add("Лимит заголовков" to "$headerLimit Б")
@@ -163,7 +149,7 @@ private val VlessProfile.usesTcp: Boolean
     get() = transport != VlessTransport.MKCP && !(transport == VlessTransport.XHTTP && alpn == listOf("h3"))
 
 private fun VlessProfile.supportsFingerprint(type: String) =
-    security == type && transport != VlessTransport.MKCP && !isChimeraStrictProfile
+    security == type && transport != VlessTransport.MKCP && transport != VlessTransport.CHIMERA
 
 internal fun SubscriptionFragment.description() = "$packets · $length Б · $delay мс · до $maxSplit фрагм."
 

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Reproduce the five outer transports inside a dedicated Linux net namespace."""
+"""Exercise the transport and HTTPS control lanes inside a dedicated Linux net namespace."""
 
 import argparse
 from contextlib import ExitStack
 import json
-import os
 from pathlib import Path
 import random
 import re
@@ -81,8 +80,8 @@ def backend_window_updates(pcap, tshark):
     return streams
 
 
-def nginx_config(args, lane, identity, folder):
-    def site(port, protocols):
+def nginx_config(args, lane, token, folder):
+    def site(port, protocols, extra=""):
         return f"""
         server {{
             listen 127.0.0.1:{port} ssl;
@@ -93,6 +92,7 @@ def nginx_config(args, lane, identity, folder):
             ssl_certificate_key {args.key};
             ssl_buffer_size 16k;
             client_max_body_size 3m;
+            {extra}
             location / {{ proxy_pass http://127.0.0.1:{SITE}; }}
         }}
         """
@@ -100,11 +100,20 @@ def nginx_config(args, lane, identity, folder):
     content = site(ORIGIN, "TLSv1.2 TLSv1.3")
     if lane in ("https12", "https13"):
         content += site(PORT, "TLSv1.2" if lane == "https12" else "TLSv1.3")
-    if lane.startswith("chimera") or lane in ("https12-same", "https13-same", "xhttp"):
+    if lane == "xhttp":
+        content += site(PORT, "TLSv1.2", f"""
+            location = /xhttp/ {{
+                proxy_http_version 2;
+                proxy_set_header Host $http_host;
+                proxy_buffering off;
+                proxy_request_buffering off;
+                proxy_pass http://127.0.0.1:{RELAY};
+            }}""")
+    if lane.startswith("chimera") or lane in ("https12-same", "https13-same"):
         template = (HERE.parents[1] / "docs/chimera-relay/nginx.conf.template").read_text()
         config = Template(template).safe_substitute(
             CHIMERA_LISTEN=f"127.0.0.1:{PORT}", CHIMERA_HOST="localhost",
-            CHIMERA_CERT=args.cert, CHIMERA_KEY=args.key, CHIMERA_HTTP_TOKEN=identity,
+            CHIMERA_CERT=args.cert, CHIMERA_KEY=args.key, CHIMERA_HTTP_TOKEN=token,
             CHIMERA_BACKEND_PORT=RELAY, CHIMERA_WEB_ROOT=folder,
         )
         config = config.replace("        location / {\n            try_files $uri $uri/ =404;\n        }",
@@ -125,8 +134,20 @@ def nginx_config(args, lane, identity, folder):
     return "events {}\nhttp {\nserver_tokens off;\n" + content + "\n}\n"
 
 
+def chimera_streams(cert, token, tls13=False):
+    settings = dict(host="localhost", path="/api/stream/")
+    backend = dict(network="chimera", security="none", chimeraSettings=settings)
+    front = dict(network="chimera", security="tls", tlsSettings=dict(
+        serverName="localhost", minVersion="1.2", maxVersion="1.3" if tls13 else "1.2",
+        alpn=["h2"], fingerprint="yandex", enableSessionResumption=True,
+        certificates=[dict(usage="verify", certificateFile=cert)]),
+        chimeraSettings=dict(settings, token=token), sockopt=dict(tcpUserTimeout=8000))
+    return backend, front
+
+
 def run(args, lane, trial, folder):
     identity, edge_identity = str(uuid.uuid4()), str(uuid.uuid4())
+    token = uuid.uuid4().hex
     with ExitStack() as stack:
         def xray(name, port, inbounds, outbounds):
             path = folder / f"{name}.json"
@@ -136,7 +157,7 @@ def run(args, lane, trial, folder):
         config = folder / "nginx.conf"
         log_level = " debug" if args.nginx_flow_audit else ""
         config.write_text(f"user root root;\npid {folder}/nginx.pid;\nerror_log stderr{log_level};\n" +
-                          nginx_config(args, lane, identity, folder))
+                          nginx_config(args, lane, token, folder))
         (folder / "logs").mkdir()
         start(stack, folder, "site", [args.site, "-listen", f"127.0.0.1:{SITE}"], SITE)
         start(stack, folder, "nginx", [args.nginx, "-p", str(folder), "-c", str(config),
@@ -144,25 +165,13 @@ def run(args, lane, trial, folder):
         proxy = []
         if lane in ("xhttp", "chimera12", "chimera13"):
             if lane == "xhttp":
-                backend = dict(network="xhttp", security="none", xhttpSettings=dict(
-                    path="/api/stream/", mode="stream-one", host="localhost"))
+                settings = dict(path="/xhttp/", mode="stream-one", host="localhost")
+                backend = dict(network="xhttp", security="none", xhttpSettings=settings)
                 front = dict(network="xhttp", security="tls", tlsSettings=dict(
-                    serverName="localhost", minVersion="1.2", maxVersion="1.2", alpn=["h2"], fingerprint="yandex",
-                    certificates=[dict(usage="verify", certificateFile=args.cert)]),
-                    xhttpSettings=dict(path="/api/stream/", mode="stream-one", host="localhost",
-                                       headers={"Authorization": f"Bearer {identity}"},
-                                       xmux=dict(maxConcurrency="8-16", hKeepAlivePeriod=-1)),
-                    sockopt=dict(tcpUserTimeout=8000))
+                    serverName="localhost", alpn=["h2"],
+                    certificates=[dict(usage="verify", certificateFile=args.cert)]), xhttpSettings=settings)
             else:
-                backend = dict(network="chimera", security="none", chimeraSettings=dict(
-                    host="localhost", path="/api/stream/"))
-                max_version = "1.3" if lane == "chimera13" else "1.2"
-                front = dict(network="chimera", security="tls", tlsSettings=dict(
-                    serverName="localhost", minVersion="1.2", maxVersion=max_version, alpn=["h2"],
-                    fingerprint="yandex", enableSessionResumption=True,
-                    certificates=[dict(usage="verify", certificateFile=args.cert)]),
-                    chimeraSettings=dict(host="localhost", path="/api/stream/", token=identity),
-                    sockopt=dict(tcpUserTimeout=8000))
+                backend, front = chimera_streams(args.cert, token, tls13=lane == "chimera13")
             relay = outbound(PORT, identity, front, tag="proxy")
             relay_routes = [dict(protocol="freedom", settings=dict(finalRules=[
                 dict(action="allow", network="tcp", ip=["127.0.0.1"], port=str(ORIGIN)), dict(action="block")]))]
@@ -185,20 +194,7 @@ def run(args, lane, trial, folder):
             edge = outbound(edge_port, edge_identity, edge_client, vision)
             routes = [edge]
             if lane.startswith("chimera"):
-                shared = dict(path="/api/stream/", mode="stream-one", host="localhost")
-                if args.relay_padding is not None:
-                    shared["xPaddingBytes"] = args.relay_padding
-                backend_settings = dict(shared)
-                if args.backend_receive_window:
-                    backend_settings["h2Params"] = dict(MaxReceiveBufferPerConnection=15 << 20,
-                                                        MaxReceiveBufferPerStream=6 << 20)
-                backend = dict(network="xhttp", security="none", xhttpSettings=backend_settings)
-                front = dict(network="xhttp", security="tls", tlsSettings=dict(
-                    serverName="localhost", minVersion="1.2", maxVersion="1.2", alpn=["h2"], fingerprint="yandex",
-                    certificates=[dict(usage="verify", certificateFile=args.cert)]),
-                    xhttpSettings=dict(shared, headers={"Authorization": f"Bearer {identity}"},
-                                       xmux=dict(maxConcurrency="8-16", hKeepAlivePeriod=-1)),
-                    sockopt=dict(tcpUserTimeout=8000))
+                backend, front = chimera_streams(args.cert, token)
                 relay = outbound(PORT, identity, front, tag="relay")
                 if lane == "chimera-a1":
                     relay_routes, routes = [edge], [relay]
@@ -249,8 +245,6 @@ def run(args, lane, trial, folder):
             r"\*(\d+) http2 HEADERS frame sid:(\d+)", log) if identifier in connections}
         capture["nginx_flow_audit"] = {"body_buffer_kib": args.relay_body_buffer_kib,
                                        "batch_window_update": args.nginx_batch_window_update,
-                                       "large_backend_window": args.backend_receive_window,
-                                       "padding": args.relay_padding,
                                        "request_streams": len(request_streams),
                                        "window_updates": updates,
                                        "backend_update_streams": backend_window_updates(backend_pcap, args.tshark)}
@@ -278,16 +272,11 @@ def main():
     parser.add_argument("--nginx-batch-window-update", action="store_true",
                         help="enable batched HTTP/2 stream credit on the relay (requires patched Nginx)")
     parser.add_argument("--relay-body-buffer-kib", type=int, choices=(256, 512, 1024), default=1024)
-    parser.add_argument("--backend-receive-window", action="store_true",
-                        help="use 15 MiB connection and 6 MiB stream receive windows on the lab Xray inbound")
-    parser.add_argument("--relay-padding", choices=("16-64",),
-                        help="override XHTTP padding on both ends of the loopback relay")
     args = parser.parse_args()
     if any(lane.endswith("-same") for lane in args.lanes) and not args.same_stack:
         parser.error("--lanes *-same requires --same-stack")
     if args.nginx_flow_audit and (args.check_http or any(not lane.startswith("chimera") for lane in args.lanes)):
         parser.error("--nginx-flow-audit requires only Chimera workload lanes")
-    os.environ["HRAY_LAB_COALESCE"] = "1"
     subprocess.run(["bash", HERE / "netem.sh", args.profile, str(PORT)], check=True)
     for trial in range(args.start_trial, args.start_trial + args.rounds):
         lanes = list(args.lanes)
