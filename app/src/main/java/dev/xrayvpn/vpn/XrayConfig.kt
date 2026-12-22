@@ -1,7 +1,6 @@
 package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.ChimeraSettings
-import dev.xrayvpn.profiles.chimeraBreakerConfigured
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.SubscriptionFragment
@@ -73,9 +72,7 @@ internal object XrayConfig {
             .map { it.profile.host }.filter { ':' !in it && it.any { char -> !char.isDigit() && char != '.' } }.distinct()
         // TUN receives IP packets, so domain/geosite rules need sniffing to see the hostname.
         // routeOnly stays true below, so the destination IP is not replaced.
-        val needsUserSniffing = userRules.any { it.kind != UserRouteKind.IP }
-        val needsSniffing = needsUserSniffing ||
-            plan?.routes?.any { it.domains.isNotEmpty() || it.protocols.isNotEmpty() } == true
+        val requiredSniffing = profile.requiredSniffing(userRules)
         val icmpReject = options.icmpUdp443 && profile.flow == "xtls-rprx-vision" && options.udp443 == "reject"
         val featureLine = "warm=${options.warmTelegramOnConnect} refill=${options.warmRefill} " +
             "media=${options.warmMedia} icmp443=$icmpReject udpmux=${options.udpMux} " +
@@ -85,14 +82,9 @@ internal object XrayConfig {
             "protocol" to "tun",
             "settings" to json("name" to "android-vpn", "mtu" to mtu),
         )
-        val providerSniffing = plan?.routeOnlySniffing.orEmpty()
-        val sniffProtocols = when {
-            providerSniffing.isNotEmpty() -> providerSniffing
-            needsSniffing -> listOf("http", "tls", "quic")
-            else -> advanced.sniffProtocols()
-        }
-        val routeOnly = providerSniffing.isNotEmpty() || needsSniffing || options.routeOnly
-        val sniffingEnabled = (providerSniffing.isNotEmpty() || options.sniffing || needsSniffing) && sniffProtocols.isNotEmpty()
+        val sniffProtocols = requiredSniffing ?: advanced.sniffProtocols()
+        val routeOnly = requiredSniffing != null || options.routeOnly
+        val sniffingEnabled = (requiredSniffing != null || options.sniffing) && sniffProtocols.isNotEmpty()
         if (sniffingEnabled) {
             inbound.put(
                 "sniffing",
@@ -182,7 +174,7 @@ internal object XrayConfig {
                 sniffing = sniffingEnabled,
                 routeOnly = routeOnly,
             )) { target, targetOptions, tag ->
-                outbound(target.endpointProfile(), targetOptions, tag, advanced = advanced)
+                outbound(target.primaryHop, targetOptions, tag, advanced = advanced)
             }
         }.toString()
     }
@@ -192,14 +184,6 @@ internal object XrayConfig {
         uplinkOnly?.let { put("uplinkOnly", it) }
         downlinkOnly?.let { put("downlinkOnly", it) }
         bufferKib?.let { put("bufferSize", it) }
-    }
-
-    /** A per-app server resolves to the plan's default hop, not to a whole balancer. */
-    private fun VlessProfile.endpointProfile(): VlessProfile {
-        val plan = subscriptionPlan ?: return this
-        return plan.nodes.firstOrNull { it.tag == plan.defaultTag }?.profile
-            ?: plan.nodes.firstOrNull()?.profile
-            ?: this
     }
 
     private fun outbound(
@@ -243,25 +227,14 @@ internal object XrayConfig {
             }
             VlessTransport.XHTTP -> {
                 stream.put("network", "xhttp")
-                val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
-                val legacyRelay = relayToken.isNotEmpty()
                 val imported = profile.xhttpSettings ?: XhttpSettings()
                 val effective = advanced.xhttpFor(imported, primary = tag == "proxy")
-                val configuredMode = effective.mode.ifEmpty { profile.xhttpMode }.ifEmpty { "auto" }
+                val mode = profile.xhttpModeFor(effective, chimeraAutoBreaker)
                 var path = profile.transportPath
-                val mode = if (legacyRelay) {
-                    val breaker = profile.chimeraBreakerConfigured || chimeraAutoBreaker ||
-                        configuredMode == XhttpSettings.CHIMERA_BREAKER_MODE
-                    if (breaker) {
-                        val queryIndex = path.indexOf('?')
-                        val query = if (queryIndex >= 0) path.substring(queryIndex) else ""
-                        path = path.substringBefore('?').trimEnd('/') + "/16kb/" + query
-                        XhttpSettings.CHIMERA_BREAKER_MODE
-                    } else {
-                        "stream-one"
-                    }
-                } else {
-                    configuredMode
+                if (strictChimera && mode == XhttpSettings.CHIMERA_BREAKER_MODE) {
+                    val queryIndex = path.indexOf('?')
+                    val query = if (queryIndex >= 0) path.substring(queryIndex) else ""
+                    path = path.substringBefore('?').trimEnd('/') + "/16kb/" + query
                 }
                 stream.put("xhttpSettings", JSONObject().apply {
                     put("host", profile.transportHost)
@@ -289,9 +262,6 @@ internal object XrayConfig {
         val settings = json("serverName" to profile.serverName)
         val clampTls = strictChimera
         val browserTls12 = strictChimera
-        val allowTls13 = browserTls12 && profile.transport == VlessTransport.CHIMERA &&
-            profile.chimeraSettings?.allowTls13 == true &&
-            profile.chimeraSettings?.route12 == null
         val relayToken = profile.xhttpSettings?.relayBearerToken.orEmpty()
         if (browserTls12 && profile.transport == VlessTransport.CHIMERA) {
             val chimera = profile.chimeraSettings ?: ChimeraSettings()
@@ -317,12 +287,8 @@ internal object XrayConfig {
                 xhttp.put("headers", json("Authorization" to "Bearer $relayToken"))
             }
         }
-        val fingerprint = if (clampTls && profile.security == "tls") {
-            "yandex"
-        } else {
-            advanced.fingerprintFor(profile.fingerprint, profile.security, primary = tag == "proxy")
-        }
-        if (fingerprint.isNotEmpty() && profile.transport != VlessTransport.MKCP) settings.put("fingerprint", fingerprint)
+        val fingerprint = profile.clientHello(advanced, primary = tag == "proxy")
+        if (fingerprint.isNotEmpty()) settings.put("fingerprint", fingerprint)
         when (profile.security) {
             "reality" -> {
                 settings.put("password", profile.publicKey)
@@ -339,7 +305,7 @@ internal object XrayConfig {
                 }
                 if (clampTls) {
                     settings.put("minVersion", "1.2")
-                    settings.put("maxVersion", if (allowTls13) "1.3" else "1.2")
+                    settings.put("maxVersion", if (profile.allowsChimeraTls13) "1.3" else "1.2")
                 }
                 if (profile.transport == VlessTransport.CHIMERA) {
                     settings.put("enableSessionResumption", profile.chimeraSettings?.enableSessionResumption ?: true)
@@ -359,8 +325,7 @@ internal object XrayConfig {
         // Kernel aborts an outer TCP socket whose transmitted data stays
         // unacknowledged for this long. Milliseconds, physical sockets only.
         if (dialer == null && profile.transport != VlessTransport.MKCP) {
-            val tcpUserTimeout = options.tcpUserTimeoutMs.takeIf { it > 0 }
-                ?: if (browserTls12) 8_000 else 0
+            val tcpUserTimeout = profile.tcpTimeout(options)
             if (tcpUserTimeout > 0) sockopt.put("tcpUserTimeout", tcpUserTimeout)
         }
         // Apply only on the physical RAW socket and never combine with fragmentation.
@@ -373,12 +338,7 @@ internal object XrayConfig {
             sockopt.put("tcpFastOpen", true)
         }
         if (sockopt.length() > 0) stream.put("sockopt", sockopt)
-        val chosenFragment = importedFragment ?: if (options.fragmentEnabled && dialer == null &&
-            profile.transport != VlessTransport.MKCP
-        ) {
-            SubscriptionFragment(options.fragmentPackets.trim(), options.fragmentLength.trim(),
-                options.fragmentInterval.trim(), options.fragmentMaxSplit.trim())
-        } else null
+        val chosenFragment = importedFragment ?: options.fragmentFor(profile, direct = dialer == null)
         if (chosenFragment != null) {
             // TCP FinalMask wraps the protected server socket below TLS/REALITY; no direct outbound.
             val fragment = json(
@@ -398,31 +358,14 @@ internal object XrayConfig {
             "settings" to json("vnext" to array(node)),
             "streamSettings" to stream,
         )
-        if (options.muxEnabled) {
+        options.muxFor(profile)?.let { mux ->
             outbound.put(
                 "mux",
                 json(
                     "enabled" to true,
-                    // The pinned core treats 0..128 as 128; Vision rejects multiplexed TCP.
-                    "concurrency" to if (profile.flow.isEmpty()) options.muxTcp else -1,
-                    "xudpConcurrency" to options.muxXudp,
-                    "xudpProxyUDP443" to options.udp443,
-                ),
-            )
-        } else if (options.udpMux || profile.xudp) {
-            // The core has no VLESS packetEncoding field. Its UDP-only mux emits XUDP frames.
-            val udp443 = when {
-                profile.flow.isNotEmpty() -> "reject"
-                profile.xudp -> "allow"
-                else -> options.udp443
-            }
-            outbound.put(
-                "mux",
-                json(
-                    "enabled" to true,
-                    "concurrency" to -1,
-                    "xudpConcurrency" to 1,
-                    "xudpProxyUDP443" to udp443,
+                    "concurrency" to mux.tcp,
+                    "xudpConcurrency" to mux.xudp,
+                    "xudpProxyUDP443" to mux.udp443,
                 ),
             )
         }

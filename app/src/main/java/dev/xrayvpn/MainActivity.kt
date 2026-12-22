@@ -45,19 +45,21 @@ import dev.xrayvpn.storage.MissingSubscriptionDeviceId
 import dev.xrayvpn.storage.NotificationSettings
 import dev.xrayvpn.storage.NotificationSettingsStore
 import dev.xrayvpn.storage.A2RealityStore
+import dev.xrayvpn.storage.ScopedSettings
 import dev.xrayvpn.storage.ServerSettingsStore
-import dev.xrayvpn.vpn.XrayAdvancedOptions
 import dev.xrayvpn.storage.SubscriptionRepository
 import dev.xrayvpn.storage.SubscriptionSchedule
 import dev.xrayvpn.storage.SubscriptionScheduleSettings
 import dev.xrayvpn.storage.TrafficSettings
 import dev.xrayvpn.storage.TrafficSettingsStore
 import dev.xrayvpn.storage.UserRoutingStore
+import dev.xrayvpn.storage.withGrpcDefaults
 import dev.xrayvpn.profiles.UserRouteRule
 import dev.xrayvpn.ui.Appearance
 import dev.xrayvpn.ui.NetworkPreset
 import dev.xrayvpn.ui.activeNetworkPreset
 import dev.xrayvpn.ui.applyTo
+import dev.xrayvpn.ui.displayName
 import dev.xrayvpn.ui.VpnScreen
 import dev.xrayvpn.vpn.AppRouting
 import dev.xrayvpn.vpn.AppRoutingSettings
@@ -83,6 +85,7 @@ import dev.xrayvpn.vpn.CoreConfig
 import dev.xrayvpn.vpn.CoreConfigInput
 import dev.xrayvpn.vpn.XrayConfigTranslator
 import dev.xrayvpn.vpn.measure
+import dev.xrayvpn.vpn.primaryHop
 import dev.xrayvpn.update.UpdateManager
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -191,12 +194,13 @@ class MainActivity : ComponentActivity() {
 
     private fun requestTunnel(profile: VlessProfile) {
         if (model.pendingRequest != null || model.probing) return
+        val groupId = model.selected?.takeIf { it.second == profile.id }?.first ?: return
         if (TraceLogger.mode.value != TraceMode.OFF) {
             TraceLogger.beginSession("VLESS", profile.transport.name, traceNetworkType())
         }
         TraceLogger.event(TraceLayer.APP, "connect_requested")
         model.error = null
-        val traffic = model.trafficSettings
+        val traffic = model.connectionSettings(groupId, profile).current
         try {
             TraceLogger.measure(TraceLayer.ADAPTER, "profile_options_validate") { traffic.core.validateFor(profile) }
         } catch (error: ChimeraProfileIncompatible) {
@@ -210,16 +214,16 @@ class MainActivity : ComponentActivity() {
         try {
             val routing = model.appRouting
             val appServers = model.groups.flatMap { it.profiles }.associateBy { it.id }
-            val setup = ConnectionSetup(traffic, routing,
+            val setup = ConnectionSetup(model.trafficSettings, routing,
                 model.connectionTuning.resolve(
                     this, routing, traffic.core.warmTelegramOnConnect, traffic.core.warmMedia, appServers,
                 ))
             val launch = TunnelRequest(
-                buildConfig(profile, setup),
+                buildConfig(profile, setup, traffic),
                 traffic.vpn.copy(appRouting = setup.routing),
                 setup.policies,
             )
-            TunnelSession.serverName = profile.name
+            TunnelSession.serverName = profile.displayName
             TunnelSession.serverHost = profile.host
             TunnelSession.serverPort = profile.port
             val request = TraceLogger.measure(TraceLayer.IPC_JNI, "vpn_prepare") { VpnService.prepare(this) }
@@ -252,14 +256,12 @@ class MainActivity : ComponentActivity() {
         }
     }.getOrDefault("unknown")
 
-    private fun buildConfig(profile: VlessProfile, setup: ConnectionSetup): CoreConfig =
+    private fun buildConfig(profile: VlessProfile, setup: ConnectionSetup, traffic: TrafficSettings): CoreConfig =
         TraceLogger.measure(TraceLayer.TRANS, "core_config") {
-            val traffic = setup.traffic
-            val advanced = model.advancedFor(profile.id)
             XrayConfigTranslator.translate(
                 CoreConfigInput(
                     profile, traffic.core, traffic.vpn.mtu, traffic.dns, traffic.vpn.dns,
-                    setup.policies, advanced, model.userRules,
+                    setup.policies, traffic.advanced, model.userRules,
                     chimeraAutoBreaker = model.autoBreakerFor(profile.id),
                 ),
             )
@@ -271,10 +273,12 @@ class MainActivity : ComponentActivity() {
             TunnelStatus.Idle, TunnelStatus.Failed -> model.select(group, profile)
             TunnelStatus.Active, TunnelStatus.Blocked -> {
                 if (TunnelSession.status.value == TunnelStatus.Active && model.selected == (group.source.id to profile.id)) return
-                val traffic = HomeModel.connectedTraffic ?: return
+                val setup = HomeModel.connectedTraffic ?: return
                 TraceLogger.event(TraceLayer.APP, "switch_requested", "transport=${profile.transport.name}")
                 val config = try {
-                    buildConfig(profile, traffic)
+                    // Selection changes only after the switch commits. Apply the target
+                    // group's overrides to the global settings of the established TUN.
+                    buildConfig(profile, setup, model.connectionSettings(group.source.id, profile, setup.traffic).current)
                 } catch (error: ChimeraProfileIncompatible) {
                     model.error = error.message
                     return
@@ -288,7 +292,7 @@ class MainActivity : ComponentActivity() {
                 if (!TunnelService.switch(this, config) { result ->
                         when (result) {
                             SwitchResult.Committed -> {
-                                TunnelSession.serverName = profile.name
+                                TunnelSession.serverName = profile.displayName
                                 TunnelSession.serverHost = profile.host
                                 TunnelSession.serverPort = profile.port
                                 home.select(group, profile)
@@ -408,13 +412,24 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     var probeGroupId by mutableStateOf<String?>(null)
         private set
 
-    fun advancedFor(profileId: String): XrayAdvancedOptions =
-        serverSettingsStore.read(profileId) ?: trafficSettings.advanced
+    fun connectionSettings(groupId: String, profile: VlessProfile?, base: TrafficSettings = trafficSettings): ScopedSettings {
+        val shared = ScopedSettings(base, serverSettingsStore.read(groupId, null))
+        if (profile == null) return shared
+        val parent = shared.current.withGrpcDefaults(profile.primaryHop.grpc)
+        return ScopedSettings(parent, serverSettingsStore.read(groupId, profile.id))
+    }
 
-    fun saveServerAdvanced(profileId: String, value: XrayAdvancedOptions) {
-        val changed = advancedFor(profileId) != value
-        serverSettingsStore.write(profileId, value)
-        if (changed && selected?.second == profileId) markTunnelSettingsChanged()
+    fun saveConnectionSettings(groupId: String, profileId: String?, parent: TrafficSettings, value: TrafficSettings) {
+        val active = selected?.takeIf { it.first == groupId && (profileId == null || it.second == profileId) }
+        val changed = if (active == null) false else {
+            val previous = serverSettingsStore.read(groupId, profileId).applyTo(parent)
+            if (profileId != null) previous != value else {
+                val node = serverSettingsStore.read(groupId, active.second)
+                node.applyTo(previous) != node.applyTo(value)
+            }
+        }
+        serverSettingsStore.write(groupId, profileId, parent, value)
+        if (changed) markTunnelSettingsChanged()
     }
 
     fun saveA2Reality(profileId: String, realityProfileId: String?) {
@@ -450,7 +465,7 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun selectedName(): String? = selected?.let { (groupId, profileId) ->
-        groups.firstOrNull { it.source.id == groupId }?.profiles?.firstOrNull { it.id == profileId }?.name
+        groups.firstOrNull { it.source.id == groupId }?.profiles?.firstOrNull { it.id == profileId }?.displayName
     }
 
     fun saveTraffic(value: TrafficSettings) {
@@ -713,6 +728,7 @@ internal class HomeModel(application: Application) : AndroidViewModel(applicatio
 
     fun delete(group: ProfileGroup) = runOperation("Не удалось удалить подписку") {
         subscriptions.delete(group.source.id)
+        withContext(Dispatchers.IO) { serverSettingsStore.delete(group.source.id, group.profiles.map { it.id }) }
         reloadGroups()
         if (selected?.first == group.source.id) setSelection(null)
     }

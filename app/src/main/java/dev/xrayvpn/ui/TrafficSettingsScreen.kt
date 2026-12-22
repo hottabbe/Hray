@@ -48,33 +48,34 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MAX_WEB_SOCKET_HEARTBEAT_SECONDS
-import dev.xrayvpn.profiles.SubscriptionParser
-import dev.xrayvpn.profiles.XhttpSettings
 import dev.xrayvpn.profiles.MkcpSettings
+import dev.xrayvpn.profiles.SubscriptionParser
+import dev.xrayvpn.profiles.VlessTransport
+import dev.xrayvpn.profiles.XhttpSettings
+import dev.xrayvpn.profiles.chimeraMode
 import dev.xrayvpn.storage.TrafficSettings
 import dev.xrayvpn.vpn.DnsQueryStrategy
 import dev.xrayvpn.vpn.VpnInterfaceOptions
 import dev.xrayvpn.vpn.XrayAdvancedOptions
 import dev.xrayvpn.vpn.XrayConnectionPolicy
 
-internal enum class TrafficSettingsMode { GLOBAL, SERVER }
-
 @Composable
 internal fun TrafficSettingsScreen(
     current: TrafficSettings,
     save: (TrafficSettings) -> Unit,
-    mode: TrafficSettingsMode = TrafficSettingsMode.GLOBAL,
-    // Host-owned preference (HomeModel.proMode). Default keeps the per-server page complete;
-    // the global page hides Mux/XUDP/fragmentation/MTU/keepalive until the host passes true.
-    proMode: Boolean = mode == TrafficSettingsMode.SERVER,
+    target: ConnectionSettingsTarget? = null,
+    defaults: TrafficSettings = TrafficSettings(),
+    proMode: Boolean = target != null,
     header: (@Composable () -> Unit)? = null,
     networkPreset: NetworkPreset = activeNetworkPreset(current),
     onPresetSelected: (NetworkPreset) -> Unit = { save(it.applyTo(current)) },
 ) {
     var draft by remember(current) { mutableStateOf(current) }
-    val showServer = mode == TrafficSettingsMode.SERVER
-    val showGlobal = mode == TrafficSettingsMode.GLOBAL
+    val primary = target?.primary
+    val showGlobal = target == null
+    val subscription = target != null && primary == null
     var showPro by rememberSaveable(proMode) { mutableStateOf(proMode) }
     var editError by remember { mutableStateOf<String?>(null) }
     var reset by remember { mutableStateOf(false) }
@@ -85,11 +86,10 @@ internal fun TrafficSettingsScreen(
     val dns = draft.dns
     val advanced = draft.advanced
     val policy = advanced.policy
-    val grpc = advanced.grpc
-    val mkcp = advanced.mkcp
     fun update(change: () -> TrafficSettings) {
         try {
             val next = change().also { it.core.validate() }
+            if (target?.transport == VlessTransport.MKCP) primary?.mkcp?.overlay(next.advanced.mkcp)
             draft = next
             editError = null
             // Persist every confirmed toggle/choice immediately; the screen has
@@ -157,17 +157,64 @@ internal fun TrafficSettingsScreen(
                 }
             }
         }
-        if (showServer) {
+        if (target != null) {
+            if (primary != null) {
+                target.profile?.chimeraMode?.let { mode ->
+                    item("server-chimera") {
+                        TrafficCard(mode.displayName, "Параметры ретранслятора заданы профилем.") {
+                            target.chimeraDetails(advanced).forEach { (name, value) -> ProfileValue(name, value) }
+                        }
+                    }
+                }
+                item("server-connection") {
+                    TrafficCard("Соединение") {
+                        target.details(draft).forEach { (name, value) -> ProfileValue(name, value) }
+                    }
+                }
+            }
+            if (target.tlsFingerprint || target.realityFingerprint) item("server-tls") {
+                TrafficCard(if (subscription) "Отпечатки ClientHello" else "Отпечаток ClientHello") {
+                    if (target.tlsFingerprint) TrafficChoice(
+                        "TLS", advanced.tlsFingerprint,
+                        fingerprintChoices(reality = false, imported = primary?.fingerprint), enabled = true,
+                    ) { update { draft.copy(advanced = advanced.copy(tlsFingerprint = it)) } }
+                    if (target.realityFingerprint) TrafficChoice(
+                        "REALITY", advanced.realityFingerprint,
+                        fingerprintChoices(reality = true, imported = primary?.fingerprint), enabled = true,
+                    ) { update { draft.copy(advanced = advanced.copy(realityFingerprint = it)) } }
+                }
+            }
+            if (target.providerFragment) item("server-fragment-sub") {
+                TrafficCard("Фрагментирование профиля") {
+                    TrafficToggle(
+                        "Использовать параметры профиля",
+                        if (subscription) "Если профиль задаёт фрагментирование, оно имеет приоритет над общими параметрами."
+                        else target.fragmentSummary(draft),
+                        advanced.useSubscriptionFragment,
+                    ) { update { draft.copy(advanced = advanced.copy(useSubscriptionFragment = it)) } }
+                }
+            }
             item("server-routing") {
                 TrafficCard("Анализ и маршрутизация") {
-                    TrafficToggle("Распознавать HTTP", SNIFF_HINT, advanced.sniffHttp, core.sniffing) {
-                        update { draft.copy(advanced = advanced.copy(sniffHttp = it)) }
-                    }
-                    TrafficToggle("Распознавать TLS", SNIFF_HINT, advanced.sniffTls, core.sniffing) {
-                        update { draft.copy(advanced = advanced.copy(sniffTls = it)) }
-                    }
-                    TrafficToggle("Распознавать QUIC", SNIFF_HINT, advanced.sniffQuic, core.sniffing) {
-                        update { draft.copy(advanced = advanced.copy(sniffQuic = it)) }
+                    if (subscription) TrafficToggle(
+                        "Анализ пакетов (Sniffing)", "Правила по доменам могут требовать анализ пакетов.", core.sniffing,
+                    ) { update { draft.copy(core = core.copy(sniffing = it)) } }
+                    val required = target.requiredSniffing
+                    if (required != null) {
+                        ProfileValue("Только для маршрутизации", required.joinToString(", ").uppercase())
+                        TrafficCaption("Набор протоколов определён профилем или правилами маршрутизации.")
+                    } else if (core.sniffing) {
+                        TrafficToggle("Распознавать HTTP", "Определять домен по заголовку Host", advanced.sniffHttp) {
+                            update { draft.copy(advanced = advanced.copy(sniffHttp = it)) }
+                        }
+                        TrafficToggle("Распознавать TLS", "Определять домен по SNI", advanced.sniffTls) {
+                            update { draft.copy(advanced = advanced.copy(sniffTls = it)) }
+                        }
+                        TrafficToggle("Распознавать QUIC", "Определять домен в QUIC", advanced.sniffQuic) {
+                            update { draft.copy(advanced = advanced.copy(sniffQuic = it)) }
+                        }
+                    } else if (!subscription) {
+                        TrafficCaption("Анализ пакетов выключен. Включить его можно в настройках подписки.")
                     }
                 }
             }
@@ -195,7 +242,9 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(advanced = advanced.copy(policy = policy.copy(bufferKib = it))) } }
                 }
             }
-            item("server-grpc") {
+            if (target.transport == VlessTransport.GRPC && primary != null) item("server-grpc") {
+                val imported = primary.grpc ?: GrpcSettings()
+                val grpc = advanced.grpcFor(imported, primary = true)
                 TrafficCard("Транспорт gRPC") {
                     TrafficToggle(
                         "Переопределить настройки gRPC",
@@ -207,8 +256,10 @@ internal fun TrafficSettingsScreen(
                         advanced.grpcOverride, validate = XrayAdvancedOptions::validService, maxLength = 256,
                     ) { update { draft.copy(advanced = advanced.copy(grpc = grpc.copy(serviceName = it))) } }
                     TrafficValue(
-                        "Authority", grpc.authority, "Имя сервера или имя с портом. Пусто — автоматически.",
+                        "Authority", primary.editableName(grpc.authority), "Имя сервера или имя с портом. Пусто — автоматически.",
                         advanced.grpcOverride,
+                        fallback = "Автоматически",
+                        display = primary.visibleName(grpc.authority),
                         validate = { it.isEmpty() || SubscriptionParser.normalizeHttpAuthority(it) != null },
                         maxLength = 256,
                     ) { update { draft.copy(advanced = advanced.copy(grpc = grpc.copy(authority = it))) } }
@@ -237,214 +288,235 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(advanced = advanced.copy(grpc = grpc.copy(userAgent = it))) } }
                 }
             }
-            item("server-mkcp") {
+            if (target.transport == VlessTransport.MKCP) item("server-mkcp") {
+                val mkcp = advanced.mkcp
+                val imported = primary?.mkcp ?: MkcpSettings()
                 TrafficCard(
                     "Транспорт mKCP",
                     "Пустые поля наследуют профиль. Настройки применяются к основному узлу mKCP.",
                 ) {
-                    TrafficOptionalNumber("MTU mKCP", mkcp.mtu, "Максимальный размер пакета в байтах.", MkcpSettings.MTU) {
+                    TrafficOptionalNumber("MTU mKCP", mkcp.mtu, "Максимальный размер пакета в байтах.", MkcpSettings.MTU, imported.mtu) {
                         update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(mtu = it))) }
                     }
-                    TrafficOptionalNumber("Интервал mKCP (TTI)", mkcp.tti, "Миллисекунды.", MkcpSettings.TTI) {
+                    TrafficOptionalNumber("Интервал mKCP (TTI)", mkcp.tti, "Миллисекунды.", MkcpSettings.TTI, imported.tti) {
                         update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(tti = it))) }
                     }
-                    TrafficOptionalNumber("Лимит передачи mKCP", mkcp.uplinkCapacity, "МиБ/с.", MkcpSettings.CAPACITY) {
+                    TrafficOptionalNumber("Лимит передачи mKCP", mkcp.uplinkCapacity, "МиБ/с.", MkcpSettings.CAPACITY, imported.uplinkCapacity) {
                         update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(uplinkCapacity = it))) }
                     }
-                    TrafficOptionalNumber("Лимит приёма mKCP", mkcp.downlinkCapacity, "МиБ/с.", MkcpSettings.CAPACITY) {
+                    TrafficOptionalNumber("Лимит приёма mKCP", mkcp.downlinkCapacity, "МиБ/с.", MkcpSettings.CAPACITY, imported.downlinkCapacity) {
                         update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(downlinkCapacity = it))) }
                     }
-                    TrafficOptionalNumber("Множитель окна mKCP", mkcp.cwndMultiplier, "Целое число.", MkcpSettings.CWND) {
+                    TrafficOptionalNumber("Множитель окна mKCP", mkcp.cwndMultiplier, "Целое число.", MkcpSettings.CWND, imported.cwndMultiplier) {
                         update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(cwndMultiplier = it))) }
                     }
                     TrafficOptionalNumber(
                         "Максимальное окно отправки mKCP", mkcp.maxSendingWindow,
-                        "Байты; не меньше MTU.", MkcpSettings.WINDOW,
+                        "Байты; не меньше MTU.", MkcpSettings.WINDOW, imported.maxSendingWindow,
                     ) { update { draft.copy(advanced = advanced.copy(mkcp = mkcp.copy(maxSendingWindow = it))) } }
                 }
             }
-            item("server-xhttp") {
+            if (target.transport == VlessTransport.XHTTP) item("server-xhttp") {
+                val source = remember(target) { target.xhttp(XrayAdvancedOptions()) }
+                val imported = source.forMode(advanced.xhttp.mode.ifEmpty { source.mode })
+                val packetUp = imported.mode == "packet-up"
                 TrafficCard(
                     "Транспорт XHTTP",
-                    "Пустые значения наследуют настройки профиля. Переопределения применяются только к основному узлу.",
+                    "Очистите поле, чтобы вернуть значение профиля. Переопределения действуют только на основном узле.",
                 ) {
                     TrafficChoice(
                         "Режим XHTTP", advanced.xhttp.mode,
-                        mapOf("" to "Из профиля", "auto" to "auto", "packet-up" to "packet-up",
+                        mapOf("" to inheritedLabel(source.mode),
+                            "auto" to "auto", "packet-up" to "packet-up",
                             "stream-up" to "stream-up", "stream-one" to "stream-one"), enabled = true,
-                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(mode = it))) } }
+                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.forMode(it))) } }
                     XhttpValue(
-                        "Паддинг: байты", advanced.xhttp.xPaddingBytes,
-                        "Диапазон вида 100-1000 или число. Пусто — значение ядра.",
+                        "Паддинг: байты", advanced.xhttp.xPaddingBytes, imported.xPaddingBytes,
+                        "Диапазон вида 100-1000 или число.",
                         { XhttpSettings.validRange(it, 1, 1_048_576) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingBytes = it))) } }
                     XhttpTriState(
-                        "Паддинг: обфускация", advanced.xhttp.xPaddingObfsMode,
-                        "Маскировать размер паддинга.",
+                        "Паддинг: обфускация", advanced.xhttp.xPaddingObfsMode, imported.xPaddingObfsMode,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingObfsMode = it))) } }
-                    XhttpValue("Паддинг: ключ", advanced.xhttp.xPaddingKey, "Пусто — значение ядра.") {
+                    XhttpValue("Паддинг: ключ", advanced.xhttp.xPaddingKey, imported.xPaddingKey) {
                         update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingKey = it))) }
                     }
-                    XhttpValue("Паддинг: заголовок", advanced.xhttp.xPaddingHeader, "Пусто — значение ядра.") {
+                    XhttpValue("Паддинг: заголовок", advanced.xhttp.xPaddingHeader, imported.xPaddingHeader) {
                         update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingHeader = it))) }
                     }
                     TrafficChoice(
                         "Паддинг: размещение", advanced.xhttp.xPaddingPlacement,
-                        mapOf("" to "Из профиля", "queryInHeader" to "queryInHeader", "query" to "query",
+                        mapOf("" to inheritedLabel(imported.xPaddingPlacement), "queryInHeader" to "queryInHeader", "query" to "query",
                             "header" to "header", "cookie" to "cookie"), enabled = true,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingPlacement = it))) } }
                     TrafficChoice(
                         "Паддинг: метод", advanced.xhttp.xPaddingMethod,
-                        mapOf("" to "Из профиля", "repeat-x" to "repeat-x", "tokenish" to "tokenish"), enabled = true,
+                        mapOf("" to inheritedLabel(imported.xPaddingMethod), "repeat-x" to "repeat-x", "tokenish" to "tokenish"), enabled = true,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xPaddingMethod = it))) } }
                     TrafficChoice(
                         "Метод uplink-запроса", advanced.xhttp.uplinkHttpMethod,
-                        mapOf("" to "Из профиля", "POST" to "POST", "GET" to "GET (только packet-up)"), enabled = true,
-                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(uplinkHttpMethod = it))) } }
+                        buildMap {
+                            put("", inheritedLabel(imported.uplinkHttpMethod))
+                            put("POST", "POST")
+                            if (packetUp) put("GET", "GET")
+                        }, enabled = true,
+                    ) { method ->
+                        update {
+                            val mode = if (method == "GET") "packet-up" else advanced.xhttp.mode
+                            draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(mode = mode, uplinkHttpMethod = method)))
+                        }
+                    }
                     TrafficChoice(
                         "Размещение Session ID", advanced.xhttp.sessionIdPlacement,
-                        mapOf("" to "Из профиля", "path" to "path", "cookie" to "cookie",
+                        mapOf("" to inheritedLabel(imported.sessionIdPlacement), "path" to "path", "cookie" to "cookie",
                             "header" to "header", "query" to "query"), enabled = true,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(sessionIdPlacement = it))) } }
-                    XhttpValue("Ключ Session ID", advanced.xhttp.sessionIdKey, "Пусто — значение ядра.") {
+                    XhttpValue("Ключ Session ID", advanced.xhttp.sessionIdKey, imported.sessionIdKey) {
                         update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(sessionIdKey = it))) }
                     }
                     TrafficChoice(
                         "Размещение Sequence", advanced.xhttp.seqPlacement,
-                        mapOf("" to "Из профиля", "path" to "path", "cookie" to "cookie",
+                        mapOf("" to inheritedLabel(imported.seqPlacement), "path" to "path", "cookie" to "cookie",
                             "header" to "header", "query" to "query"), enabled = true,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(seqPlacement = it))) } }
-                    XhttpValue("Ключ Sequence", advanced.xhttp.seqKey, "Пусто — значение ядра.") {
+                    XhttpValue("Ключ Sequence", advanced.xhttp.seqKey, imported.seqKey) {
                         update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(seqKey = it))) }
                     }
                     TrafficChoice(
                         "Размещение uplink-данных", advanced.xhttp.uplinkDataPlacement,
-                        mapOf("" to "Из профиля", "auto" to "auto", "body" to "body",
-                            "cookie" to "cookie (packet-up)", "header" to "header (packet-up)"), enabled = true,
-                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(uplinkDataPlacement = it))) } }
-                    XhttpValue("Ключ uplink-данных", advanced.xhttp.uplinkDataKey, "Пусто — значение ядра.") {
+                        buildMap {
+                            put("", inheritedLabel(imported.uplinkDataPlacement))
+                            put("auto", "auto")
+                            put("body", "body")
+                            if (packetUp) {
+                                put("cookie", "cookie")
+                                put("header", "header")
+                            }
+                        }, enabled = true,
+                    ) { placement ->
+                        update {
+                            val mode = if (placement == "header" || placement == "cookie") "packet-up" else advanced.xhttp.mode
+                            draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(mode = mode, uplinkDataPlacement = placement)))
+                        }
+                    }
+                    XhttpValue("Ключ uplink-данных", advanced.xhttp.uplinkDataKey, imported.uplinkDataKey) {
                         update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(uplinkDataKey = it))) }
                     }
                     XhttpValue(
-                        "Размер uplink-чанка", advanced.xhttp.uplinkChunkSize,
-                        "Диапазон или число в байтах. Пусто — значение ядра.",
+                        "Размер uplink-чанка", advanced.xhttp.uplinkChunkSize, imported.uplinkChunkSize,
+                        "Диапазон или число в байтах.",
                         { XhttpSettings.validRange(it, 1, 1_048_576) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(uplinkChunkSize = it))) } }
                     XhttpTriState(
-                        "Без gRPC-заголовка", advanced.xhttp.noGrpcHeader,
-                        "Не отправлять gRPC-преамбулу в потоке.",
+                        "Без gRPC-заголовка", advanced.xhttp.noGrpcHeader, imported.noGrpcHeader,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(noGrpcHeader = it))) } }
                     XhttpTriState(
-                        "Без SSE-заголовка", advanced.xhttp.noSseHeader,
-                        "Не отправлять заголовок text/event-stream.",
+                        "Без SSE-заголовка", advanced.xhttp.noSseHeader, imported.noSseHeader,
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(noSseHeader = it))) } }
                     XhttpValue(
-                        "Максимум в одном POST", advanced.xhttp.scMaxEachPostBytes,
-                        "Диапазон или число в байтах. Пусто — значение ядра.",
+                        "Максимум в одном POST", advanced.xhttp.scMaxEachPostBytes, imported.scMaxEachPostBytes,
+                        "Диапазон или число в байтах.",
                         { XhttpSettings.validRange(it, 1, 1_048_576) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(scMaxEachPostBytes = it))) } }
                     XhttpValue(
-                        "Интервал между POST", advanced.xhttp.scMinPostsIntervalMs,
-                        "Диапазон или число в миллисекундах. Пусто — значение ядра.",
+                        "Интервал между POST", advanced.xhttp.scMinPostsIntervalMs, imported.scMinPostsIntervalMs,
+                        "Диапазон или число в миллисекундах.",
                         { XhttpSettings.validRange(it, 1, 60_000) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(scMinPostsIntervalMs = it))) } }
                     XhttpValue(
-                        "Буфер POST", advanced.xhttp.scMaxBufferedPosts?.toString().orEmpty(),
-                        "Количество постов. Пусто — значение ядра.",
+                        "Буфер POST", advanced.xhttp.scMaxBufferedPosts?.toString().orEmpty(), imported.scMaxBufferedPosts,
+                        "Количество постов.",
                         { it.isEmpty() || it.toLongOrNull()?.let { n -> n in 1..1_000_000 } == true },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(scMaxBufferedPosts = it.toLongOrNull()))) } }
                     XhttpValue(
-                        "Время stream-up", advanced.xhttp.scStreamUpServerSecs,
-                        "Диапазон или число в секундах. Пусто — значение ядра.",
+                        "Время stream-up", advanced.xhttp.scStreamUpServerSecs, imported.scStreamUpServerSecs,
+                        "Диапазон или число в секундах.",
                         { XhttpSettings.validRange(it, 1, 86_400) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(scStreamUpServerSecs = it))) } }
                 }
             }
-            item("server-xmux") {
+            if (target.transport == VlessTransport.XHTTP) item("server-xmux") {
+                val xmux = remember(target) { target.xhttp(XrayAdvancedOptions()).xmux }
+                val custom = advanced.xhttp.xmux
                 TrafficCard("Мультиплексирование XHTTP (xmux)") {
                     XhttpValue(
-                        "maxConcurrency", advanced.xhttp.xmux.maxConcurrency,
+                        "maxConcurrency", custom.maxConcurrency, xmux.maxConcurrency.takeIf { custom.maxConnections.isEmpty() },
                         "Диапазон или число. Нельзя задавать вместе с maxConnections.",
                         { XhttpSettings.validRange(it, 1, 1_000_000) },
-                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(maxConcurrency = it)))) } }
+                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(
+                        xmux = custom.copy(maxConcurrency = it, maxConnections = if (it.isEmpty()) custom.maxConnections else ""),
+                    ))) } }
                     XhttpValue(
-                        "maxConnections", advanced.xhttp.xmux.maxConnections,
+                        "maxConnections", custom.maxConnections, xmux.maxConnections.takeIf { custom.maxConcurrency.isEmpty() },
                         "Диапазон или число. Нельзя задавать вместе с maxConcurrency.",
                         { XhttpSettings.validRange(it, 1, 1_000_000) },
-                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(maxConnections = it)))) } }
+                    ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(
+                        xmux = custom.copy(maxConnections = it, maxConcurrency = if (it.isEmpty()) custom.maxConcurrency else ""),
+                    ))) } }
                     XhttpValue(
-                        "cMaxReuseTimes", advanced.xhttp.xmux.cMaxReuseTimes,
-                        "Диапазон или число. Пусто — значение ядра.",
+                        "cMaxReuseTimes", advanced.xhttp.xmux.cMaxReuseTimes, xmux.cMaxReuseTimes,
+                        "Диапазон или число.",
                         { XhttpSettings.validRange(it, 1, 1_000_000) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(cMaxReuseTimes = it)))) } }
                     XhttpValue(
-                        "hMaxRequestTimes", advanced.xhttp.xmux.hMaxRequestTimes,
-                        "Диапазон или число. Пусто — значение ядра.",
+                        "hMaxRequestTimes", advanced.xhttp.xmux.hMaxRequestTimes, xmux.hMaxRequestTimes,
+                        "Диапазон или число.",
                         { XhttpSettings.validRange(it, 1, 1_000_000) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(hMaxRequestTimes = it)))) } }
                     XhttpValue(
-                        "hMaxReusableSecs", advanced.xhttp.xmux.hMaxReusableSecs,
-                        "Диапазон или число в секундах. Пусто — значение ядра.",
+                        "hMaxReusableSecs", advanced.xhttp.xmux.hMaxReusableSecs, xmux.hMaxReusableSecs,
+                        "Диапазон или число в секундах.",
                         { XhttpSettings.validRange(it, 1, 86_400) },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(hMaxReusableSecs = it)))) } }
                     XhttpValue(
-                        "hKeepAlivePeriod", advanced.xhttp.xmux.hKeepAlivePeriod?.toString().orEmpty(),
-                        "Секунды. Пусто — значение ядра.",
+                        "hKeepAlivePeriod", advanced.xhttp.xmux.hKeepAlivePeriod?.toString().orEmpty(), xmux.hKeepAlivePeriod,
+                        "Секунды.",
                         { it.isEmpty() || it.toLongOrNull()?.let { n -> n in 0..86_400 } == true },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(hKeepAlivePeriod = it.toLongOrNull())))) } }
                 }
             }
-            item("server-websocket") {
+            if (target.transport == VlessTransport.WEBSOCKET) item("server-websocket") {
                 TrafficCard("Транспорт WebSocket") {
                     TrafficOptionalNumber(
                         "Интервал WebSocket Ping", advanced.webSocketHeartbeatOverride,
-                        "Секунды. Пусто — из профиля; 0 — без Ping. Меняет только основной узел.",
-                        0..MAX_WEB_SOCKET_HEARTBEAT_SECONDS,
+                        "Секунды. 0 — без Ping. Очистите поле для сброса.",
+                        0..MAX_WEB_SOCKET_HEARTBEAT_SECONDS, primary?.webSocketHeartbeatSeconds,
                     ) { update { draft.copy(advanced = advanced.copy(webSocketHeartbeatOverride = it)) } }
                 }
             }
-            item("server-httpupgrade") {
+            if (target.transport == VlessTransport.HTTP_UPGRADE && primary != null) item("server-httpupgrade") {
                 TrafficCard("Транспорт HTTPUpgrade") {
                     TrafficValue(
-                        "Host HTTPUpgrade", advanced.httpUpgradeHost,
-                        "Имя сервера или имя с портом. Пусто — из профиля. Только для основного узла.",
+                        "Host HTTPUpgrade", primary.editableName(advanced.httpUpgradeHost),
+                        "Имя сервера или имя с портом. Очистите поле для сброса.",
+                        fallback = inheritedLabel(primary.visibleName(primary.transportHost.ifEmpty { primary.serverName })),
+                        display = advanced.httpUpgradeHost.takeIf { it.isNotEmpty() }?.let(primary::visibleName),
                         validate = XrayAdvancedOptions::validHttpUpgradeHost, maxLength = 260,
                     ) { update { draft.copy(advanced = advanced.copy(httpUpgradeHost = it)) } }
                     TrafficValue(
                         "Путь HTTPUpgrade", advanced.httpUpgradePath,
-                        "Путь начинается с /. Пусто — из профиля. Только для основного узла.",
+                        "Путь начинается с /. Очистите поле для сброса.",
+                        fallback = inheritedLabel(visiblePath(primary.transportPath)),
+                        display = advanced.httpUpgradePath.takeIf { it.isNotEmpty() }?.let(::visiblePath),
                         validate = XrayAdvancedOptions::validHttpUpgradePath, maxLength = 8192,
                     ) { update { draft.copy(advanced = advanced.copy(httpUpgradePath = it)) } }
-                    TrafficValue(
-                        "Early Data (WebSocket и HTTPUpgrade)", advanced.httpUpgradeEarlyData.toString(),
-                        "Байты в параметре ed. 0 — выключено. Только для основного узла; сервер должен поддерживать Early Data.",
+                }
+            }
+            if (target.transport == VlessTransport.WEBSOCKET || target.transport == VlessTransport.HTTP_UPGRADE) item("server-early-data") {
+                val path = advanced.httpUpgradePath.takeIf { target.transport == VlessTransport.HTTP_UPGRADE && it.isNotEmpty() }
+                    ?: primary?.transportPath.orEmpty()
+                val fixed = earlyDataIn(path)
+                TrafficCard("Early Data") {
+                    if (fixed != null) ProfileValue("Параметр ed в пути", fixed)
+                    else TrafficValue(
+                        "Размер данных", advanced.httpUpgradeEarlyData.toString(),
+                        "Байты в параметре ed. 0 — выключено. Сервер должен поддерживать Early Data.",
                         validate = { it.toIntOrNull()?.let { n -> n in 0..65_535 } == true },
-                    ) { update { draft.copy(advanced = advanced.copy(httpUpgradeEarlyData = it.toIntOrNull() ?: 0)) } }
-                }
-            }
-            item("server-tls") {
-                TrafficCard("TLS и REALITY") {
-                    TrafficChoice(
-                        "Отпечаток TLS ClientHello (основной узел)", advanced.tlsFingerprint,
-                        fingerprintChoices(reality = false), enabled = true,
-                    ) { update { draft.copy(advanced = advanced.copy(tlsFingerprint = it)) } }
-                    TrafficChoice(
-                        "Отпечаток REALITY ClientHello (основной узел)", advanced.realityFingerprint,
-                        fingerprintChoices(reality = true), enabled = true,
-                    ) { update { draft.copy(advanced = advanced.copy(realityFingerprint = it)) } }
-                }
-            }
-            item("server-fragment-sub") {
-                TrafficCard("Фрагментирование подписки") {
-                    TrafficToggle(
-                        "Использовать фрагментирование профиля",
-                        "Разбивает TLS ClientHello из подписки. На медленном канале это добавляет задержку; выключи, чтобы использовать глобальные настройки.",
-                        advanced.useSubscriptionFragment,
-                    ) { update { draft.copy(advanced = advanced.copy(useSubscriptionFragment = it)) } }
+                    ) { update { draft.copy(advanced = advanced.copy(httpUpgradeEarlyData = it.toInt())) } }
                 }
             }
         }
-        if (showGlobal && showPro) {
+        if ((showGlobal && showPro) || subscription) {
             item("global-mux") {
                 TrafficCard("Мультиплексирование") {
                     TrafficToggle(
@@ -475,7 +547,7 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(core = core.copy(udp443 = it)) } }
                 }
             }
-            item("global-experiment") {
+            if (showGlobal) item("global-experiment") {
                 TrafficCard("Эксперимент: старт соединений") {
                     TrafficToggle(
                         "ICMP для отклонённого UDP/443",
@@ -517,7 +589,7 @@ internal fun TrafficSettingsScreen(
                     )
                 }
             }
-            item("global-fragment") {
+            if (showGlobal || target.directTcp) item("global-fragment") {
                 TrafficCard("Фрагментирование") {
                     TrafficToggle(
                         "Фрагментировать исходящий TCP", "Разбивает запись к VPN-серверу на части. Дополнительные задержки могут замедлить подключение.",
@@ -538,7 +610,7 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(core = core.copy(fragmentMaxSplit = it)) } }
                 }
             }
-            item("global-vpn") {
+            if (showGlobal) item("global-vpn") {
                 TrafficCard("VPN-интерфейс") {
                     TrafficCaption(
                         "Размер пакета внутри туннеля в байтах. Меньше — устойчивее на плохой сети, больше — меньше накладных расходов.",
@@ -560,7 +632,7 @@ internal fun TrafficSettingsScreen(
                     }
                 }
             }
-            item("global-keepalive") {
+            if (showGlobal || target.directTcp) item("global-keepalive") {
                 TrafficCard("TCP keepalive", "Свайп по линейке, двойной тап возвращает значение по умолчанию. «−1» выключает keepalive.") {
                     HapticScrubber(
                         label = "Пауза до первого keepalive",
@@ -599,7 +671,7 @@ internal fun TrafficSettingsScreen(
                     )
                 }
             }
-            item("global-user-timeout") {
+            if (showGlobal || target.tcp) item("global-user-timeout") {
                 TrafficCard(
                     "TCP-таймаут соединения",
                     "Через сколько ядро закроет соединение, если отправленные данные не подтверждаются. Двойной тап возвращает значение по умолчанию.",
@@ -620,7 +692,7 @@ internal fun TrafficSettingsScreen(
                     )
                 }
             }
-            item("global-uplink-pacing") {
+            if (showGlobal) item("global-uplink-pacing") {
                 TrafficCard("Ограничение отдачи · эксперимент") {
                     TrafficValue(
                         "Суммарная отдача TCP", core.tcpUplinkKibPerSecond.toString(),
@@ -632,7 +704,7 @@ internal fun TrafficSettingsScreen(
                 }
             }
         }
-        editError?.let { message ->
+        if (showGlobal) editError?.let { message ->
             item("settings-error") { Text(message, color = MaterialTheme.colorScheme.error) }
         }
         if (showGlobal && showPro) {
@@ -685,19 +757,31 @@ internal fun TrafficSettingsScreen(
                 }
             }
         }
-        if (showServer || showPro) item("settings-reset") {
+        if (target != null || showPro) item("settings-reset") {
             Row(Modifier.padding(vertical = 4.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 TextButton(onClick = { reset = true }) { Text("По умолчанию") }
             }
         }
     }
+    if (!showGlobal && editError != null) AlertDialog(
+        onDismissRequest = { editError = null },
+        title = { Text("Не удалось применить") },
+        text = { Text(editError.orEmpty()) },
+        confirmButton = { TextButton(onClick = { editError = null }) { Text("Закрыть") } },
+    )
     if (reset) AlertDialog(
         onDismissRequest = { reset = false },
         title = { Text("Восстановить настройки?") },
-        text = { Text("При следующем подключении будут использованы параметры по умолчанию.") },
+        text = {
+            Text(when {
+                subscription -> "Сбросить настройки этой подписки до общих настроек приложения? Настройки отдельных серверов сохранятся."
+                primary != null -> "Сбросить настройки этого сервера до значений подписки и профиля?"
+                else -> "При следующем подключении будут использованы параметры по умолчанию."
+            })
+        },
         dismissButton = { TextButton(onClick = { reset = false }) { Text("Отмена") } },
         confirmButton = {
-            TextButton(onClick = { draft = TrafficSettings(); save(draft); editError = null; reset = false }) { Text("Сбросить") }
+            TextButton(onClick = { draft = defaults; save(defaults); editError = null; reset = false }) { Text("Сбросить") }
         },
     )
 }
@@ -733,46 +817,60 @@ private fun keepAliveLabel(value: Int): String = when (value) {
 }
 
 private fun userTimeoutLabel(value: Int): String = when {
-    value == 0 -> "системный"
+    value == 0 -> "авто"
     value % 1000 == 0 -> "${value / 1000} с"
     else -> "$value мс"
 }
 
-private const val SNIFF_HINT = "Для подписок с правилами по доменам Hray оставляет автоопределение включённым."
-
-private fun fingerprintChoices(reality: Boolean): Map<String, String> = buildMap {
-    put("", "Из профиля")
+private fun fingerprintChoices(reality: Boolean, imported: String?): Map<String, String> = buildMap {
+    put("", if (imported == null) "Отдельно для каждого профиля" else inheritedLabel(imported))
     SubscriptionParser.fingerprints.filter { SubscriptionParser.validFingerprint(it, reality) }.forEach {
         put(it, if (it == "yandex") "Яндекс Браузер" else it)
     }
 }
 
 @Composable
-private fun TrafficOptionalNumber(title: String, value: Int?, hint: String, range: IntRange, change: (Int?) -> Unit) {
+private fun TrafficOptionalNumber(
+    title: String, value: Int?, hint: String, range: IntRange, inherited: Int? = null, change: (Int?) -> Unit,
+) {
     TrafficValue(title, value?.toString().orEmpty(), hint,
+        fallback = inheritedLabel(inherited),
         validate = { it.isEmpty() || it.toIntOrNull()?.let(range::contains) == true }) { change(it.toIntOrNull()) }
 }
 
 @Composable
 private fun TrafficGrpcNumber(title: String, value: Int, hint: String, enabled: Boolean, change: (Int) -> Unit) {
     TrafficValue(title, value.toString(), hint, enabled = enabled,
+        display = if (value == 0) CORE_DEFAULT else null,
         validate = { it.toIntOrNull()?.let { n -> n >= 0 } == true }) { change(it.toInt()) }
 }
 
 
 @Composable
 private fun XhttpValue(
-    title: String, value: String, explanation: String,
+    title: String, value: String, inherited: Any?, explanation: String = "",
     validate: (String) -> Boolean = { it.isBlank() || it.all { char -> char in '!'..'~' } }, change: (String) -> Unit,
 ) {
-    TrafficValue(title, value, explanation, validate = validate, maxLength = 128) { change(it) }
+    TrafficValue(title, value, "$explanation Очистите поле для сброса.".trim(), validate = validate, maxLength = 128,
+        fallback = inheritedLabel(inherited), change = change)
 }
 
 @Composable
-private fun XhttpTriState(title: String, value: Boolean?, explanation: String, change: (Boolean?) -> Unit) {
+private fun XhttpTriState(title: String, value: Boolean?, inherited: Boolean?, change: (Boolean?) -> Unit) {
     TrafficChoice(title, value?.toString().orEmpty(),
-        mapOf("" to "Из профиля", "true" to "Включено", "false" to "Выключено"), enabled = true) {
+        mapOf("" to inheritedLabel(inherited), "true" to "Включено", "false" to "Выключено"), enabled = true) {
         change(if (it.isEmpty()) null else it.toBooleanStrict())
+    }
+}
+
+@Composable
+private fun ProfileValue(name: String, value: String) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text(name, Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+        Text(
+            value, Modifier.weight(1f), textAlign = TextAlign.End,
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -912,13 +1010,15 @@ private fun TrafficToggle(
 private fun TrafficValue(
     title: String, value: String, explanation: String, enabled: Boolean = true, validate: (String) -> Boolean = { it.isNotBlank() },
     maxLength: Int = 120,
+    fallback: String = CORE_DEFAULT,
+    display: String? = null,
     change: (String) -> Unit,
 ) {
     var opened by remember { mutableStateOf(false) }
     var text by remember(value, opened) { mutableStateOf(value) }
     TrafficConfigRow(
         title = title,
-        value = value.ifEmpty { "По умолчанию" },
+        value = display ?: value.ifEmpty { fallback },
         enabled = enabled,
         onClick = { opened = true },
     )
@@ -928,6 +1028,7 @@ private fun TrafficValue(
         text = {
             OutlinedTextField(
                 text, { text = it.take(maxLength) }, singleLine = true,
+                placeholder = { if (validate("")) Text(fallback) },
                 supportingText = { Text(explanation) },
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
             )

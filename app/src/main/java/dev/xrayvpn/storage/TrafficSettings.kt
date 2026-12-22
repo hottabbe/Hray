@@ -22,6 +22,7 @@ internal data class TrafficSettings(
 internal class TrafficSettingsStore(context: Context, prefsName: String = "traffic") {
     private val prefs = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
     val configured: Boolean get() = prefs.getBoolean("configured", false)
+    val overrideFields: Set<String>? get() = prefs.getStringSet("overrideFields", null)
 
     fun markConfigured() = prefs.edit().putBoolean("configured", true).apply()
 
@@ -142,7 +143,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
         )
     }.getOrDefault(XrayAdvancedOptions())
 
-    fun write(settings: TrafficSettings) {
+    fun write(settings: TrafficSettings, overrideFields: Set<String>? = null) {
         val (vpn, core, dns, advanced) = settings
         val (policy, grpcOverride, grpc) = advanced
         prefs.edit()
@@ -202,6 +203,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putBoolean("sniffQuic", advanced.sniffQuic)
             .putBoolean("useSubscriptionFragment", advanced.useSubscriptionFragment)
             .putBoolean("configured", true)
+            .putStringSet("overrideFields", overrideFields)
             .putInt("wsHeartbeatOverride", advanced.webSocketHeartbeatOverride ?: -1)
             .putInt("mkcpMtu", advanced.mkcp.mtu ?: -1)
             .putInt("mkcpTti", advanced.mkcp.tti ?: -1)
