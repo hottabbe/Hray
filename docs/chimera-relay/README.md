@@ -6,7 +6,7 @@
 
 | Схема | Hray | Xray |
 | --- | --- | --- |
-| A1: REALITY/Vision на ретрансляторе | [клиент A1](hray-a1-chimera.json.template) | [сервер A1](relay-a1-chimera.json.template) |
+| A1: прямой выход с ретранслятора (`freedom`) | [клиент A1](hray-a1-chimera.json.template) | [сервер A1](relay-a1-chimera.json.template) |
 | A2: REALITY без Vision на клиенте | [клиент A2](hray-a2-chimera.json.template) | [сервер A2](relay-a2-chimera.json.template) |
 | [Route12](../CHIMERA_ROUTE12.md#связка-шаблонов) | [клиент Route12](hray-route12-chimera.json.template) | [один объект inbound](route12-inbound.json.template), маршрут задаётся отдельно |
 
@@ -26,9 +26,11 @@ backend. [Как задаётся режим 16 КБ](../CHIMERA_16KB.md).
 ## Вход через Route12
 
 [Пример route12d](route12d.example.json) описывает выбор TCP-адреса.
-[Приватный Nginx](nginx-route12.conf.template) передаёт `Authorization`
-дальше: здесь токен обязательно проверяет **Xray**. Используйте
-`route12-inbound.json.template` в массиве `inbounds`.
+В варианте из этих шаблонов [приватный Nginx](nginx-route12.conf.template)
+передаёт `Authorization` дальше: токен обязательно проверяет **Xray**.
+Для этого используйте `route12-inbound.json.template` в массиве `inbounds`.
+Если Nginx сам проверяет Bearer и убирает заголовок, как на рабочем входе
+Hray, используйте h2c-вход без `token` из серверного шаблона A1 или A2.
 
 - [Выдача билетов](nginx-route12-bootstrap.conf.template) — дополнительный
   `server` внутри того же `http {}` для `resume-only`.

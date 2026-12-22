@@ -11,23 +11,7 @@
     }
   }],
   "outbounds": [{
-    "protocol": "vless",
-    "settings": {
-      "address": "${CHIMERA_EDGE_IP}",
-      "port": ${CHIMERA_EDGE_PORT},
-      "id": "${CHIMERA_EDGE_UUID}",
-      "encryption": "none",
-      "flow": "xtls-rprx-vision"
-    },
-    "streamSettings": {
-      "network": "tcp",
-      "security": "reality",
-      "realitySettings": {
-        "serverName": "${CHIMERA_EDGE_NAME}",
-        "fingerprint": "chrome",
-        "password": "${CHIMERA_EDGE_PUBLIC_KEY}",
-        "shortId": "${CHIMERA_EDGE_SHORT_ID}"
-      }
-    }
+    "protocol": "freedom",
+    "settings": {}
   }]
 }

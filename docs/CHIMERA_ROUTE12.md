@@ -392,11 +392,15 @@ HTTPS-соединение к сайту. Приватный блок Chimera т
 
 ### Связка шаблонов
 
-Для `inbounds` Xray используйте объект
+Вариант ниже проверяет Bearer на Xray. Если, как в текущей рабочей схеме Hray,
+Bearer проверяет Nginx и убирает `Authorization`, возьмите h2c-вход без
+`token` из [серверных шаблонов A1/A2](chimera-relay/README.md).
+
+Для проверки на Xray используйте в `inbounds` объект
 [`route12-inbound.json.template`](chimera-relay/route12-inbound.json.template).
 Это один элемент массива: `outbounds` и ограничения назначения задаются отдельно.
-В обычных шаблонах A1/A2 Bearer проверяет фронт. Здесь Nginx передаёт `Authorization`
-дальше, поэтому **обязателен непустой `chimeraSettings.token` на backend**.
+Nginx передаёт `Authorization` дальше, поэтому **обязателен непустой
+`chimeraSettings.token` на backend**.
 Пустой токен у общего listener означает отключённую проверку Bearer. SID-MAC,
 Bearer и VLESS UUID — три разные проверки.
 

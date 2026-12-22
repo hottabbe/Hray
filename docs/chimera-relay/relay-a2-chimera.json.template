@@ -13,7 +13,7 @@
   "outbounds": [{
     "protocol": "freedom",
     "settings": {
-      "finalRules": [
+      "firewall": [
         {"action": "allow", "network": "tcp", "ip": ["${CHIMERA_EDGE_IP}"], "port": "${CHIMERA_EDGE_PORT}"},
         {"action": "block"}
       ]

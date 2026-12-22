@@ -25,7 +25,7 @@
 
 | Схема | Настройка цепочки |
 | --- | --- |
-| [A1](chimera-relay/hray-a1-chimera.json.template) | В профиле один узел Chimera. Выход напрямую или через REALITY/Vision настраивается на ретрансляторе. |
+| [A1](chimera-relay/hray-a1-chimera.json.template) | В профиле один узел Chimera. Ретранслятор выходит в интернет напрямую (`freedom`). |
 | [A2](chimera-relay/hray-a2-chimera.json.template) | Первый узел — TCP/REALITY без Vision. Его `streamSettings.sockopt.dialerProxy` указывает на тег внешнего узла `relay` с Chimera. |
 
 По умолчанию Hray требует TLS 1.2 и ALPN `h2` на внешнем соединении.

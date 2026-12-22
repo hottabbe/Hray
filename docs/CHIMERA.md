@@ -9,7 +9,7 @@ Chimera передаёт VLESS через HTTP/2 с проверкой TLS-се�
 
 | Схема | Что делает Hray | Что делает ретранслятор | Файл для импорта после подстановки переменных |
 | --- | --- | --- | --- |
-| A1 | Открывает один внешний узел Chimera | Подключается к конечному серверу REALITY/Vision либо выходит напрямую | [hray-a1-chimera.json.template](chimera-relay/hray-a1-chimera.json.template) |
+| A1 | Открывает один внешний узел Chimera | Выходит в интернет напрямую (`freedom`) | [hray-a1-chimera.json.template](chimera-relay/hray-a1-chimera.json.template) |
 | A2 | Открывает внутренний TCP/REALITY без Vision через внешний узел `relay` | Разрешает TCP до заданного IP и порта конечного сервера | [hray-a2-chimera.json.template](chimera-relay/hray-a2-chimera.json.template) |
 
 1. [Соберите сервер и подготовьте пару конфигов](CHIMERA_SERVER_SETUP.md).

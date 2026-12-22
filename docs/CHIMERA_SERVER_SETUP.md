@@ -1,23 +1,27 @@
 # Установка ретранслятора Chimera на Linux
 
-Базовая схема: **Hray → TLS 1.2/HTTP/2 → Nginx → h2c на loopback → Xray**.
+Эта инструкция поднимает базовый вход Chimera без `route12d`:
+**Hray → TLS 1.2/HTTP/2 → Nginx → h2c на loopback → Xray**.
 Nginx проверяет Bearer-токен и убирает `Authorization` перед передачей запроса.
 Xray проверяет UUID VLESS. Оба режима Chimera работают на одном входе.
 
-В схеме [Route12](CHIMERA_ROUTE12.md) публичный порт занимает `route12d`,
-а приватный Nginx передаёт `Authorization` в Xray. Для этой схемы используются
-[отдельные шаблоны](CHIMERA_ROUTE12.md#связка-шаблонов).
+В текущей рабочей схеме публичный вход обслуживает `route12d`, за ним
+стоит приватный Nginx с TLS 1.2/HTTP/2. Отдельный вход Nginx принимает
+fallback-профили. В обоих случаях Nginx проверяет Bearer, а Xray — UUID.
+См. [Route12](CHIMERA_ROUTE12.md). В его отдельных шаблонах описан и другой
+вариант: Nginx передаёт `Authorization` на Xray, где проверяется Bearer.
 
 ## 1. Выберите схему
 
-| Схема | Конфиг сервера | Профиль Hray | Конечный узел |
+| Схема | Конфиг сервера | Профиль Hray | Куда идёт трафик |
 | --- | --- | --- | --- |
-| A1 | [relay-a1-chimera](chimera-relay/relay-a1-chimera.json.template) | [hray-a1-chimera](chimera-relay/hray-a1-chimera.json.template) | Ретранслятор открывает REALITY с Vision |
+| A1 | [relay-a1-chimera](chimera-relay/relay-a1-chimera.json.template) | [hray-a1-chimera](chimera-relay/hray-a1-chimera.json.template) | Ретранслятор выходит в интернет напрямую через `freedom` |
 | A2 | [relay-a2-chimera](chimera-relay/relay-a2-chimera.json.template) | [hray-a2-chimera](chimera-relay/hray-a2-chimera.json.template) | Hray открывает REALITY без Vision через `dialerProxy` |
 
-Для A1 с прямым выходом в интернет используйте вариант из шага 3.
-Для A2 укажите IP и порт конечного узла, доступные **с ретранслятора**.
-Шаблон A2 разрешает только этот адрес и порт по TCP.
+Для A1 отдельный сервер REALITY не нужен. Каскад REALITY/Vision на стороне
+ретранслятора встречается в старых стендовых материалах. Для A2 укажите IP и
+порт конечного узла, доступные **с ретранслятора**. Шаблон A2 разрешает только
+этот адрес и порт по TCP.
 
 Понадобятся Linux `amd64` или `arm64`, домен с DNS-записью на сервер,
 действующий **ECDSA**-сертификат для этого имени и каталог сайта с `index.html`.
@@ -67,9 +71,10 @@ NGINX=/usr/local/nginx-chimera/sbin/nginx
 
 ## 3. Сгенерируйте серверный и клиентский JSON
 
-Продолжайте в той же оболочке. Замените данные сайта и конечного
-REALITY-узла. UUID и токен ретранслятора сгенерируйте один раз и сохраните
-при обновлении. Используйте один и тот же `scheme` для обоих JSON.
+Продолжайте в той же оболочке. Замените данные сайта. UUID и токен
+ретранслятора сгенерируйте один раз и сохраните при обновлении. Используйте
+один и тот же `scheme` для обоих JSON. Параметры `CHIMERA_EDGE_*` нужны
+только для A2.
 
 ```sh
 cd "$repo/docs/chimera-relay"
@@ -85,13 +90,15 @@ export CHIMERA_WEB_ROOT=/var/www/chimera CHIMERA_BACKEND_PORT=10080
 export CHIMERA_HTTP_TOKEN="$(openssl rand -hex 32)"
 export CHIMERA_RELAY_UUID="$("$XRAY" uuid)"
 
-export CHIMERA_EDGE_IP=192.0.2.10 CHIMERA_EDGE_PORT=443
-export CHIMERA_EDGE_UUID=00000000-0000-4000-8000-000000000001
-export CHIMERA_EDGE_NAME=edge.example.net
-export CHIMERA_EDGE_PUBLIC_KEY='REPLACE_WITH_REALITY_PUBLIC_KEY'
-export CHIMERA_EDGE_SHORT_ID=0123456789abcdef
-
-vars='${CHIMERA_HOST} ${CHIMERA_LISTEN} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_WEB_ROOT} ${CHIMERA_BACKEND_PORT} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_RELAY_UUID} ${CHIMERA_EDGE_IP} ${CHIMERA_EDGE_PORT} ${CHIMERA_EDGE_UUID} ${CHIMERA_EDGE_NAME} ${CHIMERA_EDGE_PUBLIC_KEY} ${CHIMERA_EDGE_SHORT_ID}'
+vars='${CHIMERA_HOST} ${CHIMERA_LISTEN} ${CHIMERA_CERT} ${CHIMERA_KEY} ${CHIMERA_WEB_ROOT} ${CHIMERA_BACKEND_PORT} ${CHIMERA_HTTP_TOKEN} ${CHIMERA_RELAY_UUID}'
+if [ "$scheme" = a2 ]; then
+  export CHIMERA_EDGE_IP=192.0.2.10 CHIMERA_EDGE_PORT=443
+  export CHIMERA_EDGE_UUID=00000000-0000-4000-8000-000000000001
+  export CHIMERA_EDGE_NAME=edge.example.net
+  export CHIMERA_EDGE_PUBLIC_KEY='REPLACE_WITH_REALITY_PUBLIC_KEY'
+  export CHIMERA_EDGE_SHORT_ID=0123456789abcdef
+  vars+=' ${CHIMERA_EDGE_IP} ${CHIMERA_EDGE_PORT} ${CHIMERA_EDGE_UUID} ${CHIMERA_EDGE_NAME} ${CHIMERA_EDGE_PUBLIC_KEY} ${CHIMERA_EDGE_SHORT_ID}'
+fi
 envsubst "$vars" < nginx.conf.template > "$config/nginx.conf"
 envsubst "$vars" < "relay-$scheme-chimera.json.template" > "$config/relay.json"
 envsubst "$vars" < "hray-$scheme-chimera.json.template" > "$config/hray-$scheme-chimera.json"
@@ -102,18 +109,9 @@ envsubst "$vars" < "hray-$scheme-chimera.json.template" > "$config/hray-$scheme-
 фиксирован: `/api/stream/`. При изменении пути обновите оба JSON и все
 соответствующие `location` Nginx, включая `16kb/` и `probe/`.
 
-**A1 с прямым выходом:** вместо подключения к REALITY замените `outbounds`
-в серверном файле до проверки конфигурации. Изменять профиль Hray не нужно.
-
-```sh
-jq '.outbounds = [{"protocol":"freedom","settings":{}}]' \
-  "$config/relay.json" > "$config/direct.json"
-mv "$config/direct.json" "$config/relay.json"
-```
-
-**A2:** адрес и порт в `finalRules` должны совпадать с адресом и портом
+**A2:** адрес и порт в `firewall` должны совпадать с адресом и портом
 первого узла в профиле. У него нет `flow`, а `sockopt.dialerProxy`
-указывает на тег внешнего узла. Для IPv6 в `finalRules.ip` укажите адрес
+указывает на тег внешнего узла. Для IPv6 в `firewall.ip` укажите адрес
 без квадратных скобок.
 
 ## 4. Проверьте конфиги и запустите
