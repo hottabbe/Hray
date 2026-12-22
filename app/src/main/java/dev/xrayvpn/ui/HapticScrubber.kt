@@ -19,12 +19,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -37,7 +37,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
@@ -45,7 +44,7 @@ import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.Role
@@ -58,6 +57,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import kotlin.math.roundToInt
@@ -85,9 +85,10 @@ internal fun HapticScrubber(
     var manualOpen by remember { mutableStateOf(false) }
     var manualText by remember(manualOpen) { mutableStateOf(value.toString()) }
     val last = ticks.lastIndex
-    val displayPosition = if (dragging) position else current.toFloat()
-    val index = displayPosition.roundToInt()
-    val haptics = LocalHapticFeedback.current
+    val index by remember(ticks, current) {
+        derivedStateOf { if (dragging) position.roundToInt() else current }
+    }
+    val view = LocalView.current
     val colors = MaterialTheme.colorScheme
     val commit: (Int) -> Unit = { target ->
         if (target != value) {
@@ -140,7 +141,7 @@ internal fun HapticScrubber(
             val drag = rememberDraggableState { delta ->
                 val old = position.roundToInt()
                 position = (position - delta / pxPerTick).coerceIn(0f, last.toFloat())
-                if (old != position.roundToInt()) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                if (old != position.roundToInt()) view.selectionTick(frequent = true)
             }
             Box(
                 Modifier.fillMaxWidth().height(32.dp).clipToBounds()
@@ -184,11 +185,11 @@ internal fun HapticScrubber(
                             onTap = { point ->
                                 val offset = ((point.x - size.width / 2f) / pxPerTick).roundToInt()
                                 val target = ticks[(ticks.indexOf(selectedTick) + offset).coerceIn(0, last)]
-                                if (target != selectedTick) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (target != selectedTick) view.selectionTick()
                                 commitLatest(target)
                             },
                             onDoubleTap = {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                view.selectionTick()
                                 commitLatest(defaultValue)
                             },
                         )
@@ -198,7 +199,11 @@ internal fun HapticScrubber(
                 for (tick in ticks.indices) {
                     val selected = tick == index
                     Column(
-                        Modifier.align(Alignment.BottomCenter).offset(x = 48.dp * (tick - displayPosition)).width(48.dp)
+                        Modifier.align(Alignment.BottomCenter).offset {
+                            val displayPosition = if (dragging) position else current.toFloat()
+                            val x = ((tick - displayPosition) * pxPerTick).roundToInt()
+                            IntOffset(x, 0)
+                        }.width(48.dp)
                             .clearAndSetSemantics { },
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(3.dp),
@@ -223,7 +228,7 @@ internal fun HapticScrubber(
     if (manualOpen) {
         val parsed = manualText.toIntOrNull()
         val validValue = parsed?.takeIf { manualRange == null || it in manualRange }
-        AlertDialog(
+        HrayAlertDialog(
             onDismissRequest = { manualOpen = false },
             title = { Text("Точное значение", fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
             text = {
@@ -259,7 +264,7 @@ internal fun HapticScrubber(
                         val number = validValue ?: return@TextButton
                         if (number !in ticks) extras = (extras + number).distinct()
                         manualValue = number
-                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        view.selectionTick()
                         onValueChange(number)
                         manualOpen = false
                     },

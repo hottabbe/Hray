@@ -3,7 +3,6 @@ package dev.xrayvpn.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -16,7 +15,6 @@ import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -57,8 +55,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.dp
@@ -67,12 +65,15 @@ import androidx.compose.ui.unit.sp
 @Composable
 internal fun HrayRoot(
     modifier: Modifier = Modifier,
+    routeOrigins: RouteOrigins? = null,
     content: @Composable BoxScope.() -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(
         LocalContentColor provides colors.onSurface,
         LocalTextStyle provides MaterialTheme.typography.bodyLarge,
+        LocalMotionPolicy provides rememberMotionPolicy(),
+        LocalRouteOrigins provides routeOrigins,
     ) {
         Box(modifier.fillMaxSize().background(colors.background), content = content)
     }
@@ -113,12 +114,10 @@ internal fun GlassIconButton(
     enabled: Boolean = true,
 ) {
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val scale by animateFloatAsState(if (pressed) 0.90f else 1f, spring(stiffness = 700f), label = "icon press")
     Box(
         modifier = modifier
             .size(38.dp)
-            .graphicsLayer { scaleX = scale; scaleY = scale }
+            .pressScale(interaction, 0.9f)
             .glass(CircleShape, strong = false)
             .clickable(interaction, ripple(bounded = false), enabled = enabled, role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
@@ -138,21 +137,24 @@ internal fun GlassToggle(
     val colors = MaterialTheme.colorScheme
     val track by animateColorAsState(
         if (checked) colors.primary else colors.surfaceContainerHighest,
-        tween(190), label = "toggle color",
+        tween(HrayMotion.Feedback), label = "toggle color",
     )
-    val haptics = androidx.compose.ui.platform.LocalHapticFeedback.current
+    val view = LocalView.current
+    val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
             .width(46.dp)
             .height(26.dp)
+            .pressScale(interaction)
+            .clip(CircleShape)
             .toggleable(
                 value = checked,
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
+                interactionSource = interaction,
+                indication = ripple(),
                 enabled = enabled,
                 role = Role.Switch,
             ) {
-                haptics.performHapticFeedback(androidx.compose.ui.hapticfeedback.HapticFeedbackType.TextHandleMove)
+                view.toggleTick(it)
                 onCheckedChange(it)
             },
         contentAlignment = Alignment.Center,
@@ -213,8 +215,8 @@ internal fun GlassSection(
             }
             AnimatedVisibility(
                 visible = expanded,
-                enter = expandVertically(tween(220)) + fadeIn(tween(160)),
-                exit = shrinkVertically(tween(180)) + fadeOut(tween(120)),
+                enter = expandVertically(HrayMotion.enter()) + fadeIn(tween(HrayMotion.Feedback)),
+                exit = shrinkVertically(HrayMotion.exit()) + fadeOut(tween(HrayMotion.Feedback)),
             ) {
                 Column(Modifier.fillMaxWidth()) {
                     content()
@@ -295,18 +297,27 @@ private fun Tab(
 ) {
     val color by animateColorAsState(
         if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-        tween(200), label = "tab color",
+        tween(HrayMotion.Feedback), label = "tab color",
     )
+    val indicator by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
+        tween(HrayMotion.Feedback), label = "tab indicator",
+    )
+    val interaction = remember { MutableInteractionSource() }
+    val view = LocalView.current
     Column(
-        modifier.heightIn(min = 48.dp).selectable(selected, role = Role.Tab, onClick = onClick),
+        modifier.heightIn(min = 48.dp).clip(CircleShape).selectable(
+            selected, interaction, ripple(), role = Role.Tab,
+            onClick = {
+                if (!selected) view.selectionTick()
+                onClick()
+            },
+        ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
     ) {
         Box(
-            Modifier.size(64.dp, 28.dp).background(
-                if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent,
-                CircleShape,
-            ),
+            Modifier.size(64.dp, 28.dp).pressScale(interaction, 0.91f).background(indicator, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
             Text(icon, fontSize = 14.sp, modifier = Modifier.clearAndSetSemantics { })

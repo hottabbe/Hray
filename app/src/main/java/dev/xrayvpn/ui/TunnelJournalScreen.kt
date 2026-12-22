@@ -3,6 +3,7 @@ package dev.xrayvpn.ui
 import android.content.ContentResolver
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
@@ -32,7 +33,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -41,8 +41,6 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -62,6 +60,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.window.SecureFlagPolicy
@@ -95,20 +94,19 @@ private enum class JournalActionStyle { ACCENT, SOFT, DANGER }
 
 @Composable
 internal fun TunnelJournalScreen(groups: List<ProfileGroup>, rejectedJson: String?) {
-    val state by TunnelJournal.state.collectAsState()
-    val rawArmed by NativeXrayJournal.armed.collectAsState()
-    val rawAvailable by NativeXrayJournal.available.collectAsState()
-    val rawActive by NativeXrayJournal.active.collectAsState()
-    val traceMode by TraceLogger.mode.collectAsState()
-    val traceAvailable by TraceLogger.available.collectAsState()
-    val gapMillis by TraceLogger.gapThresholdMillis.collectAsState()
-    val status by TunnelSession.status.collectAsState()
+    val state by TunnelJournal.state.collectAsStateWithLifecycle()
+    val rawArmed by NativeXrayJournal.armed.collectAsStateWithLifecycle()
+    val rawAvailable by NativeXrayJournal.available.collectAsStateWithLifecycle()
+    val rawActive by NativeXrayJournal.active.collectAsStateWithLifecycle()
+    val traceMode by TraceLogger.mode.collectAsStateWithLifecycle()
+    val traceAvailable by TraceLogger.available.collectAsStateWithLifecycle()
+    val gapMillis by TraceLogger.gapThresholdMillis.collectAsStateWithLifecycle()
+    val status by TunnelSession.status.collectAsStateWithLifecycle()
     val disconnected = status == TunnelStatus.Idle || status == TunnelStatus.Failed
     val resolver = LocalContext.current.contentResolver
     val scope = rememberCoroutineScope()
     var tabIndex by rememberSaveable { mutableStateOf(0) }
     val tab = JournalTab.entries.getOrElse(tabIndex) { JournalTab.EVENTS }
-    val listState = rememberLazyListState()
     var choosingLocation by rememberSaveable { mutableStateOf(false) }
     var writing by remember { mutableStateOf(false) }
     var exportMessage by remember { mutableStateOf<String?>(null) }
@@ -287,12 +285,8 @@ internal fun TunnelJournalScreen(groups: List<ProfileGroup>, rejectedJson: Strin
         }
     }
 
-    LaunchedEffect(tab) {
-        if (listState.layoutInfo.totalItemsCount > 0) listState.scrollToItem(0)
-    }
-
     if (showSubscriptionChoices) {
-        AlertDialog(
+        HrayAlertDialog(
             onDismissRequest = { showSubscriptionChoices = false },
             properties = DialogProperties(securePolicy = SecureFlagPolicy.SecureOn),
             title = { Text("Экспорт JSON подписки") },
@@ -347,13 +341,19 @@ internal fun TunnelJournalScreen(groups: List<ProfileGroup>, rejectedJson: Strin
                 .fillMaxWidth()
                 .padding(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 8.dp),
         )
-        LazyColumn(
-            state = listState,
+        Crossfade(
+            targetState = tab,
             modifier = Modifier.weight(1f).fillMaxWidth(),
+            animationSpec = tween(HrayMotion.Exit),
+            label = "journal page",
+        ) { displayedTab ->
+        LazyColumn(
+            state = rememberLazyListState(),
+            modifier = Modifier.fillMaxSize().inactiveRoute(displayedTab != tab),
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 0.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            when (tab) {
+            when (displayedTab) {
                 JournalTab.EVENTS -> {
                     item("events-capture") {
                         CaptureCard(
@@ -499,6 +499,7 @@ internal fun TunnelJournalScreen(groups: List<ProfileGroup>, rejectedJson: Strin
                 }
             }
         }
+        }
         ExportFooter(
             canExport = state.entries.isNotEmpty(),
             busy = choosingLocation || writing,
@@ -529,13 +530,13 @@ private fun JournalTabs(
                 val shape = RoundedCornerShape(11.dp)
                 val background by animateColorAsState(
                     if (active) MaterialTheme.colorScheme.surfaceContainerLow else Color.Transparent,
-                    tween(180),
+                    tween(HrayMotion.Feedback),
                     label = "journal tab",
                 )
                 val content by animateColorAsState(
                     if (active) MaterialTheme.colorScheme.onSurface
                     else MaterialTheme.colorScheme.onSurfaceVariant,
-                    tween(180),
+                    tween(HrayMotion.Feedback),
                     label = "journal tab text",
                 )
                 Box(

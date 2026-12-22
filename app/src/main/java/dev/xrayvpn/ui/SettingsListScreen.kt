@@ -20,7 +20,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -96,7 +95,7 @@ internal fun SettingsListScreen(
     var downloadProbeReport by remember { mutableStateOf<DownloadProbeReport?>(null) }
     if (showDownloadProbe) {
         val origin = LatencyProbe.downloadProbeOrigin(downloadProbeOrigin)
-        AlertDialog(
+        HrayAlertDialog(
             onDismissRequest = { showDownloadProbe = false },
             title = { Text("Проверка загрузки 64 КиБ") },
             text = {
@@ -416,12 +415,7 @@ private fun SettingsLink(title: String, subtitle: String, onClick: () -> Unit) {
             // Small internal insets keep the first/last glyph out of the corner arcs of the
             // row's own ripple clip, so text is not shaved by the rounded card corners.
             .clip(RoundedCornerShape(8.dp))
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = ripple(),
-                role = Role.Button,
-                onClick = onClick,
-            )
+            .routeLink(onClick)
             .padding(horizontal = 2.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),

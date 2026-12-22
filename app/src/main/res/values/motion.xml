@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Entry is on the dialog surface in Compose; the window owns exit after disposal. -->
+    <style name="HrayDialogMotion" parent="">
+        <item name="android:windowEnterAnimation">@null</item>
+        <item name="android:windowExitAnimation">@anim/hray_dialog_exit</item>
+    </style>
+    <style name="HrayDialogStatic" parent="">
+        <item name="android:windowEnterAnimation">@null</item>
+        <item name="android:windowExitAnimation">@null</item>
+    </style>
+</resources>

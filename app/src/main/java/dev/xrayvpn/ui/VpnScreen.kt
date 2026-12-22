@@ -8,15 +8,12 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.SizeTransform
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -47,7 +44,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.LinearProgressIndicator
@@ -60,7 +56,6 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -69,14 +64,18 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.stringResource
@@ -88,6 +87,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.compose.ui.window.DialogProperties
@@ -158,7 +158,7 @@ private fun routeDepth(route: String): Int = when (route) {
 }
 
 /**
- * Deeper level = forward (slides in from the end), shallower = back (reverses).
+ * Deeper level = forward, shallower = back. Motion then chooses a tab slide or a page origin.
  * The only same-depth hop is app hub -> traffic settings, which is a forward push.
  */
 private fun routeGoesForward(from: String, to: String): Boolean {
@@ -197,12 +197,12 @@ internal fun VpnScreen(
         settings -> ROUTE_SETTINGS
         else -> ROUTE_CONNECTIONS
     }
-    // Keeps the outgoing server screen rendered while it slides away, after
+    // Keeps the outgoing server screen rendered during its exit, after
     // `serverSettings` has already been cleared by `closeSubpage`.
     val lastServerProfile = remember { arrayOfNulls<VlessProfile>(1) }
     if (serverSettings != null) lastServerProfile[0] = serverSettings
     // Same for pro mode: closing traffic-from-app-hub resets the flag, but the
-    // exiting screen must not change its layout during the 260 ms slide.
+    // exiting screen must not change its layout during the transition.
     val lastTrafficProMode = remember { booleanArrayOf(model.proMode || trafficFromAppHub) }
     if (traffic) lastTrafficProMode[0] = model.proMode || trafficFromAppHub
     val traceMode by TraceLogger.mode.collectAsState()
@@ -265,7 +265,7 @@ internal fun VpnScreen(
     }
     val context = LocalContext.current
     val window = (context as? android.app.Activity)?.window
-    SideEffect {
+    LaunchedEffect(window, scheme) {
         if (window != null) {
             val controller = WindowCompat.getInsetsController(window, window.decorView)
             controller.isAppearanceLightStatusBars = scheme === light
@@ -280,6 +280,9 @@ internal fun VpnScreen(
         }
     }
 
+    val origins = remember { RouteOrigins() }
+    val pageState = rememberSaveableStateHolder()
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     MaterialTheme(
         colorScheme = scheme,
         typography = HrayTypography,
@@ -290,62 +293,77 @@ internal fun VpnScreen(
             extraLarge = androidx.compose.foundation.shape.RoundedCornerShape(22.dp),
         ),
     ) {
-        HrayRoot {
+        HrayRoot(routeOrigins = origins) {
             Column(
                 Modifier.fillMaxSize().windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 ),
             ) {
-                Row(
-                    Modifier.fillMaxWidth().height(52.dp).padding(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (subpage) GlassIconButton(onClick = closeSubpage, icon = Icons.AutoMirrored.Filled.ArrowBack, description = "Назад")
-                    if (!subpage && !settings) {
-                        Image(
-                            painter = painterResource(R.drawable.hray_logo),
-                            contentDescription = null,
-                            modifier = Modifier.size(34.dp),
+                AnimatedContent(
+                    targetState = route,
+                    modifier = Modifier.fillMaxWidth().height(52.dp),
+                    transitionSpec = { fadeIn(HrayMotion.enter()) togetherWith fadeOut(HrayMotion.exit()) },
+                    label = "screen header",
+                ) { headerRoute ->
+                    val isTab = headerRoute == ROUTE_CONNECTIONS || headerRoute == ROUTE_SETTINGS
+                    Row(
+                        Modifier.fillMaxSize().inactiveRoute(headerRoute != route).padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (!isTab) GlassIconButton(
+                            onClick = closeSubpage, icon = Icons.AutoMirrored.Filled.ArrowBack,
+                            description = "Назад", enabled = headerRoute == route,
                         )
-                    }
-                    Text(when {
-                        traffic -> "Настройки трафика"
-                        appHub -> "Центр приложений"
-                        journal -> "Журнал туннеля"
-                        schedule -> "Обновление подписок"
-                        rulesPage -> "IP и домены"
-                        serverSettings != null -> "Настройки сервера"
-                        settings -> "Настройки"
-                        else -> stringResource(R.string.app_name)
-                    },
-                        Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleLarge,
-                        fontSize = if (subpage) 18.sp else 21.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (!subpage && settings) {
+                        if (headerRoute == ROUTE_CONNECTIONS) {
+                            Image(
+                                painter = painterResource(R.drawable.hray_logo),
+                                contentDescription = null,
+                                modifier = Modifier.size(34.dp),
+                            )
+                        }
                         Text(
-                            "Hray v${BuildConfig.VERSION_NAME}",
-                            Modifier.background(scheme.surfaceContainer, RoundedCornerShape(5.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp),
-                            color = scheme.onSurfaceVariant,
-                            style = MaterialTheme.typography.labelSmall,
+                            when (headerRoute) {
+                                ROUTE_TRAFFIC -> "Настройки трафика"
+                                ROUTE_APP_HUB -> "Центр приложений"
+                                ROUTE_JOURNAL -> "Журнал туннеля"
+                                ROUTE_SCHEDULE -> "Обновление подписок"
+                                ROUTE_RULES -> "IP и домены"
+                                ROUTE_SERVER -> "Настройки сервера"
+                                ROUTE_SETTINGS -> "Настройки"
+                                else -> stringResource(R.string.app_name)
+                            },
+                            Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleLarge,
+                            fontSize = if (isTab) 21.sp else 18.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                    }
-                    if (!subpage && !settings) {
-                        GlassIconButton(onClick = { add = true }, icon = Icons.Default.Add, description = "Добавить", enabled = model.canImport)
-                        Box(
-                            Modifier.size(38.dp).clip(CircleShape).background(scheme.surface)
-                                .semantics { contentDescription = "Сменить тему" }
-                                .clickable(role = Role.Button) {
-                                    model.setTheme(if (scheme === light) Appearance.Dark else Appearance.Light)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(if (scheme === light) "☀️" else "🌙", fontSize = 15.sp)
+                        if (headerRoute == ROUTE_SETTINGS) {
+                            Text(
+                                "Hray v${BuildConfig.VERSION_NAME}",
+                                Modifier.background(scheme.surfaceContainer, RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                                color = scheme.onSurfaceVariant,
+                                style = MaterialTheme.typography.labelSmall,
+                            )
+                        }
+                        if (headerRoute == ROUTE_CONNECTIONS) {
+                            GlassIconButton(
+                                onClick = { add = true }, icon = Icons.Default.Add, description = "Добавить",
+                                enabled = model.canImport && headerRoute == route,
+                            )
+                            Box(
+                                Modifier.size(38.dp).clip(CircleShape).background(scheme.surface)
+                                    .semantics { contentDescription = "Сменить тему" }
+                                    .clickable(enabled = headerRoute == route, role = Role.Button) {
+                                        model.setTheme(if (scheme === light) Appearance.Dark else Appearance.Light)
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(if (scheme === light) "☀️" else "🌙", fontSize = 15.sp)
+                            }
                         }
                     }
                 }
@@ -398,9 +416,8 @@ internal fun VpnScreen(
                     )
                 }
                 Box(
-                    Modifier.weight(1f).fillMaxWidth().then(
-                        if (subpage) Modifier.navigationBarsPadding() else Modifier,
-                    ),
+                    Modifier.weight(1f).fillMaxWidth().clipToBounds()
+                        .onGloballyPositioned { origins.viewport = it },
                 ) {
                     AnimatedContent(
                         targetState = route,
@@ -408,20 +425,19 @@ internal fun VpnScreen(
                         contentAlignment = Alignment.TopCenter,
                         transitionSpec = {
                             val forward = routeGoesForward(initialState, targetState)
-                            val enter = slideInHorizontally(tween(300, easing = FastOutSlowInEasing)) { width ->
-                                if (forward) width * 18 / 100 else -width * 8 / 100
-                            } + fadeIn(tween(220))
-                            val exit = slideOutHorizontally(tween(260, easing = FastOutSlowInEasing)) { width ->
-                                if (forward) -width * 8 / 100 else width * 18 / 100
-                            } + fadeOut(tween(180))
-                            (enter togetherWith exit)
-                                .using(SizeTransform(clip = false))
-                                .apply { targetContentZIndex = if (forward) 1f else -1f }
+                            val tabs = routeDepth(initialState) <= 1 && routeDepth(targetState) <= 1
+                            routeMotion(tabs, forward, origins[if (forward) targetState else initialState], rtl)
                         },
                         contentKey = { it },
                         label = "vpn-screen",
                     ) { screen ->
-                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
+                        val isTab = screen == ROUTE_CONNECTIONS || screen == ROUTE_SETTINGS
+                        Box(
+                            Modifier.fillMaxSize().inactiveRoute(screen != route)
+                                .navigationBarsPadding().padding(bottom = if (isTab) 66.dp else 0.dp),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            val page: @Composable () -> Unit = {
                             when (screen) {
                                 ROUTE_TRAFFIC -> TrafficSettingsScreen(
                                     model.trafficSettings, model::saveTraffic,
@@ -433,7 +449,7 @@ internal fun VpnScreen(
                                     tuning = model.connectionTuning,
                                     onRoutingChange = model::saveAppRouting,
                                     onTuningChange = model::saveConnectionTuning,
-                                    servers = model.groups.flatMap { group ->
+                                    servers = remember(model.groups) { model.groups.flatMap { group ->
                                         group.profiles.map { profile ->
                                             AppServerChoice(
                                                 profile.id,
@@ -441,8 +457,9 @@ internal fun VpnScreen(
                                                 profile.section?.let(::sectionDisplayLabel),
                                             )
                                         }
-                                    },
+                                    } },
                                     onOpenTrafficSettings = {
+                                        origins.open(ROUTE_TRAFFIC)
                                         appHub = false
                                         trafficFromAppHub = true
                                         traffic = true
@@ -457,8 +474,12 @@ internal fun VpnScreen(
                                     ServerSettingsScreen(model, profile, onClose = closeSubpage)
                                 }
                                 ROUTE_SETTINGS -> SettingsListScreen(
-                                    model, model.networkPreset.label, { traffic = true }, { appHub = true },
-                                    { journal = true }, { schedule = true }, { rulesPage = true },
+                                    model, model.networkPreset.label,
+                                    { origins.open(ROUTE_TRAFFIC); traffic = true },
+                                    { origins.open(ROUTE_APP_HUB); appHub = true },
+                                    { origins.open(ROUTE_JOURNAL); journal = true },
+                                    { origins.open(ROUTE_SCHEDULE); schedule = true },
+                                    { origins.open(ROUTE_RULES); rulesPage = true },
                                 )
                                 else -> ConnectionList(
                                     model = model,
@@ -473,19 +494,35 @@ internal fun VpnScreen(
                                     choose = choose,
                                     canProbe = canProbe,
                                     onAdd = { add = true },
-                                    onServerSettings = { serverSettings = it },
+                                    onServerSettings = {
+                                        origins.open(ROUTE_SERVER, Offset(0.35f, 0.88f))
+                                        serverSettings = it
+                                    },
+                                    screenVisible = screen == route,
                                 )
+                            }
+                            }
+                            if (isTab || screen == ROUTE_APP_HUB) {
+                                pageState.SaveableStateProvider(screen, content = page)
+                            } else {
+                                page()
                             }
                         }
                     }
                 }
-                if (!subpage) {
-                    GlassBottomBar(
-                        selectedConnection = !settings,
-                        onConnection = { settings = false },
-                        onSettings = { settings = true },
-                    )
-                }
+            }
+            AnimatedVisibility(
+                visible = !subpage,
+                modifier = Modifier.align(Alignment.BottomCenter)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal)),
+                enter = slideInVertically(HrayMotion.enter()) { it },
+                exit = slideOutVertically(HrayMotion.exit()) { it },
+            ) {
+                GlassBottomBar(
+                    selectedConnection = !settings,
+                    onConnection = { if (!subpage) settings = false },
+                    onSettings = { if (!subpage) settings = true },
+                )
             }
             if (add || external != null) key(external) {
                 ImportDialog(model, external, onClose = {
@@ -498,7 +535,7 @@ internal fun VpnScreen(
         model.hwidRecoveryGroup?.takeIf { external == null }?.let { group ->
             var originalId by remember(group.source.id) { mutableStateOf("") }
             val id = originalId.trim()
-            AlertDialog(
+            HrayAlertDialog(
                 onDismissRequest = model::dismissHwidRecovery,
                 title = { Text("Восстановить HWID") },
                 text = {
@@ -524,7 +561,7 @@ internal fun VpnScreen(
             )
         }
         deletion?.takeIf { external == null }?.let { group ->
-            AlertDialog(
+            HrayAlertDialog(
                 onDismissRequest = { deletion = null },
                 title = { Text("Удалить?") },
                 text = { Text("Эта группа и её узлы будут удалены только из приложения.") },
@@ -555,6 +592,7 @@ private fun ConnectionList(
     canProbe: Boolean,
     onAdd: () -> Unit,
     onServerSettings: (VlessProfile) -> Unit,
+    screenVisible: Boolean,
 ) {
     HomeConnectionScreen(
         model = model,
@@ -570,6 +608,7 @@ private fun ConnectionList(
         canProbe = canProbe,
         onAdd = onAdd,
         onServerSettings = onServerSettings,
+        screenVisible = screenVisible,
     )
 }
 
@@ -653,22 +692,28 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
             model.importLocal(uri)
         }
     }
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val exit = rememberSheetExit(sheetState)
     LaunchedEffect(model.importRevision, submittedAt) {
         if (submittedAt >= 0 && model.importRevision != submittedAt) {
-            onImported()
-            onClose()
+            exit.then {
+                onImported()
+                onClose()
+            }
         }
     }
-    val importing = model.busy && submittedAt >= 0
+    val importInProgress = model.busy && submittedAt >= 0
+    val importing = importInProgress || exit.pending
     androidx.compose.material3.ModalBottomSheet(
         onDismissRequest = { if (!importing) onClose() },
-        sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheetState,
         sheetGesturesEnabled = !importing,
         shape = RoundedCornerShape(topStart = 26.dp, topEnd = 26.dp),
         containerColor = MaterialTheme.colorScheme.surface,
         scrimColor = if (MaterialTheme.colorScheme.background == dark.background) Color(0xAD000000) else Color(0x6B0F172A),
         properties = androidx.compose.material3.ModalBottomSheetProperties(
             securePolicy = SecureFlagPolicy.SecureOn, shouldDismissOnBackPress = !importing,
+            shouldDismissOnClickOutside = !importing,
         ),
     ) {
         Column(
@@ -692,7 +737,11 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
                             qrOptions = !qrOptions
                         }
                     }
-                    if (qrOptions) {
+                    AnimatedVisibility(
+                        visible = qrOptions,
+                        enter = expandVertically(HrayMotion.enter()) + fadeIn(HrayMotion.enter()),
+                        exit = shrinkVertically(HrayMotion.exit()) + fadeOut(HrayMotion.exit()),
+                    ) {
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
                             TextButton(enabled = !decoding && !importing, onClick = {
                                 try {
@@ -728,8 +777,9 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
                     ),
                 )
                 AnimatedVisibility(
-                    visible = host != null, enter = fadeIn(tween(150)) + expandVertically(tween(210)),
-                    exit = fadeOut(tween(100)) + shrinkVertically(tween(170)),
+                    visible = host != null,
+                    enter = fadeIn(HrayMotion.enter()) + expandVertically(HrayMotion.enter()),
+                    exit = fadeOut(HrayMotion.exit()) + shrinkVertically(HrayMotion.exit()),
                 ) {
                     Column {
                         Text("Сервер подписки: ${host.orEmpty()}", style = MaterialTheme.typography.bodySmall,
@@ -744,10 +794,13 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
                         }
                     }
                 }
-                AnimatedVisibility(importing, enter = fadeIn(), exit = fadeOut()) {
+                AnimatedVisibility(importInProgress, enter = fadeIn(HrayMotion.enter()), exit = fadeOut(HrayMotion.exit())) {
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text("Импортируем…", style = MaterialTheme.typography.bodySmall)
-                        LinearProgressIndicator(Modifier.fillMaxWidth())
+                        val motion = LocalMotionPolicy.current
+                        if (motion.animatorsEnabled && !motion.powerSave && motion.resumed) {
+                            LinearProgressIndicator(Modifier.fillMaxWidth())
+                        }
                     }
                 }
                 val error = inputError ?: if (submittedAt >= 0) model.error
@@ -765,7 +818,7 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
                 }
                 Button(
                     modifier = Modifier.fillMaxWidth(),
-                    enabled = model.canImport && body.isNotBlank() && inputError == null && !decoding,
+                    enabled = model.canImport && body.isNotBlank() && inputError == null && !decoding && !importing,
                     onClick = {
                         keyboard?.hide()
                         submittedAt = model.importRevision
@@ -778,7 +831,7 @@ private fun ImportDialog(model: HomeModel, external: ExternalImport?, onClose: (
 
 @Composable
 internal fun ProfileDetails(profile: VlessProfile, close: () -> Unit, qr: () -> Unit) {
-    AlertDialog(
+    HrayAlertDialog(
         onDismissRequest = close,
         properties = privateDialog,
         title = { Text(profile.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
@@ -812,7 +865,7 @@ internal fun ProfileQr(profile: VlessProfile, close: () -> Unit) {
     val context = LocalContext.current
     val link = remember(profile.id, profile.name) { runCatching { ProfileShare.toUri(profile) }.getOrNull() }
     val matrix = remember(link) { link?.let { runCatching { ProfileShare.qrCode(it) }.getOrNull() } }
-    AlertDialog(
+    HrayAlertDialog(
         onDismissRequest = close,
         properties = privateDialog,
         title = { Text("Поделиться узлом") },

@@ -581,12 +581,7 @@ private fun AppHubFooter(supported: Boolean, onOpenTrafficSettings: (() -> Unit)
             shape = RoundedCornerShape(18.dp),
             modifier = Modifier.fillMaxWidth().then(
                 if (onOpenTrafficSettings != null) {
-                    Modifier.clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = ripple(),
-                        role = Role.Button,
-                        onClick = onOpenTrafficSettings,
-                    )
+                    Modifier.routeLink(onOpenTrafficSettings)
                 } else {
                     Modifier
                 },
