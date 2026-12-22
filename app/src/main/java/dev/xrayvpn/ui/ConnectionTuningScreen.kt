@@ -11,7 +11,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -51,6 +53,7 @@ internal fun AppFlagsSheet(
     withoutMux: Boolean,
     keepAlive: Boolean,
     servers: List<AppServerChoice> = emptyList(),
+    defaultServer: AppServerChoice? = null,
     serverId: String? = null,
     fragment: Boolean? = null,
     onWithoutMux: (Boolean) -> Unit,
@@ -68,7 +71,8 @@ internal fun AppFlagsSheet(
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
         Column(
-            Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, bottom = 26.dp),
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(start = 18.dp, end = 18.dp, bottom = 26.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(
@@ -135,13 +139,14 @@ internal fun AppFlagsSheet(
                     ) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text(
-                                selectedServer?.label ?: "Как в настройках",
+                                selectedServer?.label ?: defaultServer?.label ?: "Сервер не выбран",
                                 style = MaterialTheme.typography.bodyMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
                             Text(
-                                selectedServer?.section ?: "Остальные приложения используют выбранный сервер",
+                                if (selectedServer == null) "Общий сервер подписки"
+                                else selectedServer.section ?: "Только для этого приложения",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -170,7 +175,7 @@ internal fun AppFlagsSheet(
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
-                    listOf(null to "Как глобально", true to "Включена", false to "Выключена").forEach { (value, title) ->
+                    listOf(null to "Авто", true to "Включена", false to "Выключена").forEach { (value, title) ->
                         val active = fragment == value
                         Box(
                             Modifier
@@ -191,6 +196,12 @@ internal fun AppFlagsSheet(
                             )
                         }
                     }
+                }
+                (selectedServer ?: defaultServer)?.fragmentSummary?.let {
+                    Text(
+                        "Авто: $it", style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
                 }
             }
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -242,9 +253,9 @@ internal fun AppFlagsSheet(
                 LazyColumn(Modifier.heightIn(max = 420.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     item("global") {
                         ServerOptionRow(
-                            title = "Как в настройках",
+                            title = defaultServer?.label ?: "Сервер не выбран",
                             subtitle = "Глобальный сервер выбранной подписки",
-                            selected = serverId == null,
+                            selected = selectedServer == null,
                             onClick = { onServer(null); choosingServer = false },
                         )
                     }

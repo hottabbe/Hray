@@ -7,10 +7,8 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -22,7 +20,6 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -63,7 +60,6 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -84,7 +80,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.LayoutCoordinates
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -93,6 +89,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
@@ -118,6 +115,7 @@ import dev.xrayvpn.profiles.isA2RealityCandidate
 import dev.xrayvpn.storage.HwidFormat
 import dev.xrayvpn.storage.VpnFavoritesStore
 import dev.xrayvpn.vpn.TunnelStatus
+import dev.xrayvpn.vpn.primaryHop
 import kotlinx.coroutines.launch
 import java.text.DateFormat
 import java.util.Date
@@ -152,7 +150,7 @@ internal fun HomeConnectionScreen(
     choose: (ProfileGroup, VlessProfile) -> Unit,
     canProbe: Boolean,
     onAdd: () -> Unit,
-    onServerSettings: (VlessProfile) -> Unit,
+    onSettings: (ProfileGroup, VlessProfile?) -> Unit,
 ) {
     val context = LocalContext.current
     val favoritesStore = remember(context) { VpnFavoritesStore(context) }
@@ -161,7 +159,7 @@ internal fun HomeConnectionScreen(
     var sortByProbe by rememberSaveable { mutableStateOf(false) }
     var expandedNode by remember { mutableStateOf<Pair<ProfileGroup, VlessProfile>?>(null) }
     var a2RealityProfile by remember { mutableStateOf<VlessProfile?>(null) }
-    var infoGroup by remember { mutableStateOf<ProfileGroup?>(null) }
+    var infoGroupId by remember { mutableStateOf<String?>(null) }
     var switchSubscriptions by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
@@ -182,14 +180,19 @@ internal fun HomeConnectionScreen(
     }
     val favoritePrefix = activeGroup?.source?.id?.let { "$it/" }
     val favoriteCount = favoritePrefix?.let { prefix -> favorites.count { it.startsWith(prefix) } } ?: 0
-    val editable = idle && !model.busy && !model.probing
+    val editable = idle && !model.busy && !model.probing && model.pendingRequest == null
     // Refresh and mass ping are also allowed while the tunnel runs (not during transitions).
     val refreshAllowed = (idle || status == TunnelStatus.Active) && !model.busy && !model.probing &&
         model.pendingRequest == null
     val probeAllowed = canProbe || (status == TunnelStatus.Active && !model.busy && !model.probing &&
         model.pendingRequest == null && model.groups.any { it.profiles.isNotEmpty() })
     val selectable = (idle || status == TunnelStatus.Active || status == TunnelStatus.Blocked) &&
-        !model.busy && !model.probing
+        !model.busy && !model.probing && model.pendingRequest == null
+    fun switchTo(group: ProfileGroup) {
+        if (selectable && group.source.id != activeGroup?.source?.id) {
+            group.profiles.firstOrNull()?.let { choose(group, it) }
+        }
+    }
 
     val visibleProfiles = remember(activeGroup?.source?.id, profiles, category, favorites, sortByProbe, model.probing, model.probeResults) {
         val filtered = when (category) {
@@ -291,12 +294,14 @@ internal fun HomeConnectionScreen(
                     Box(Modifier.padding(bottom = 12.dp)) {
                         SubscriptionDock(
                             group = group,
-                            index = subscriptions.indexOf(group).takeIf { it >= 0 }?.plus(1),
+                            index = model.groups.indexOf(group) + 1,
                             busy = model.busy,
                             canRefresh = refreshAllowed && group.source.url.isNotEmpty(),
+                            canSwipe = selectable && model.groups.any { it !== group && it.profiles.isNotEmpty() },
+                            onSwipe = { step -> adjacentSubscription(model.groups, group.source.id, step)?.let(::switchTo) },
                             onOpen = { switchSubscriptions = true },
                             onRefresh = { model.refresh(group) },
-                            onInfo = { infoGroup = group },
+                            onInfo = { infoGroupId = group.source.id },
                         )
                     }
                 }
@@ -395,7 +400,7 @@ internal fun HomeConnectionScreen(
             onToggleFavorite = { favorites = favoritesStore.toggle(key) },
             onQr = onQr,
             onDetails = onInfo,
-            onSettings = onServerSettings,
+            onSettings = { onSettings(group, it) },
             onChooseA2Reality = { a2RealityProfile = it },
             onDismiss = { expandedNode = null },
         )
@@ -421,16 +426,20 @@ internal fun HomeConnectionScreen(
             onDismiss = { a2RealityProfile = null },
         )
     }
-    infoGroup?.let { group ->
+    model.groups.firstOrNull { it.source.id == infoGroupId }?.let { group ->
         SubscriptionInfoSheet(
             group = group,
-            index = subscriptions.indexOf(group).takeIf { it >= 0 }?.plus(1),
+            index = model.groups.indexOf(group) + 1,
             canDelete = editable,
+            onSettings = {
+                infoGroupId = null
+                onSettings(group, null)
+            },
             onDelete = {
-                infoGroup = null
+                infoGroupId = null
                 onDelete(group)
             },
-            onDismiss = { infoGroup = null },
+            onDismiss = { infoGroupId = null },
         )
     }
     if (switchSubscriptions) {
@@ -440,9 +449,7 @@ internal fun HomeConnectionScreen(
             selectable = selectable,
             onSelect = { group ->
                 switchSubscriptions = false
-                if (group.source.id != activeGroup?.source?.id) {
-                    group.profiles.firstOrNull()?.let { choose(group, it) }
-                }
+                switchTo(group)
             },
             onAdd = {
                 switchSubscriptions = false
@@ -716,9 +723,11 @@ private fun StickyPowerPill(
 @Composable
 private fun SubscriptionDock(
     group: ProfileGroup,
-    index: Int?,
+    index: Int,
     busy: Boolean,
     canRefresh: Boolean,
+    canSwipe: Boolean,
+    onSwipe: (Int) -> Unit,
     onOpen: () -> Unit,
     onRefresh: () -> Unit,
     onInfo: () -> Unit,
@@ -729,11 +738,9 @@ private fun SubscriptionDock(
     val limit = metadata.totalBytes?.takeIf { it > 0L }
     val fraction = if (used != null && limit != null) (used.toDouble() / limit).coerceIn(0.0, 1.0) else null
     val expiry = expiryDate(metadata.expiresAtEpochSeconds)
-    val title = metadata.title
-        ?: if (group.source.url.isEmpty()) "Локальная конфигурация"
-        else index?.let { "Подписка $it" } ?: "Подписка"
+    val title = group.displayTitle(index)
     Surface(
-        Modifier.fillMaxWidth(),
+        Modifier.fillMaxWidth().onPageSwipe(group.source.id, canSwipe, feedback = true, onStep = onSwipe),
         color = colors.surface,
         shape = RoundedCornerShape(22.dp),
     ) {
@@ -775,7 +782,8 @@ private fun SubscriptionDock(
                         RefreshGlyph(busy)
                     }
                     CompactIconButton(onClick = onInfo, enabled = true) {
-                        Text("ⓘ", fontSize = 17.sp, lineHeight = 17.sp)
+                        Text("ⓘ", Modifier.semantics { contentDescription = "Информация о подписке" },
+                            fontSize = 17.sp, lineHeight = 17.sp)
                     }
                 }
             }
@@ -818,7 +826,7 @@ private fun CategoryRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         LazyRow(
-            Modifier.weight(1f),
+            Modifier.weight(1f).nestedScroll(CategoryScrollBoundary),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             item("all") {
@@ -929,46 +937,10 @@ private fun CleanNodeRow(
 ) {
     val colors = MaterialTheme.colorScheme
     val haptic = LocalHapticFeedback.current
-    val density = LocalDensity.current
-    val threshold = with(density) { 52.dp.toPx() }
-    val maxDrag = with(density) { 132.dp.toPx() }
-    var dragging by remember(profile.id) { mutableStateOf(false) }
-    var drag by remember(profile.id) { mutableFloatStateOf(0f) }
-    val offset by animateFloatAsState(
-        targetValue = if (dragging) drag else 0f,
-        animationSpec = spring(stiffness = 520f, dampingRatio = 0.78f),
-        label = "node swipe",
-    )
     val shape = RoundedCornerShape(18.dp)
     Surface(
         modifier = Modifier
             .fillMaxWidth()
-            .graphicsLayer { translationX = offset }
-            .pointerInput(profile.id) {
-                detectHorizontalDragGestures(
-                    onDragStart = {
-                        dragging = true
-                        drag = 0f
-                    },
-                    onDragCancel = {
-                        dragging = false
-                        drag = 0f
-                    },
-                    onDragEnd = {
-                        val open = drag <= -threshold
-                        dragging = false
-                        drag = 0f
-                        if (open) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onMore()
-                        }
-                    },
-                    onHorizontalDrag = { change, amount ->
-                        change.consume()
-                        drag = (drag + amount).coerceIn(-maxDrag, 0f)
-                    },
-                )
-            }
             .combinedClickable(
                 role = Role.RadioButton,
                 onClick = {
@@ -1046,6 +1018,7 @@ private fun CleanNodeRow(
                         Modifier
                             .size(28.dp)
                             .clip(CircleShape)
+                            .semantics { contentDescription = "Информация о сервере" }
                             .clickable(role = Role.Button, onClick = onMore),
                         contentAlignment = Alignment.Center,
                     ) {
@@ -1212,7 +1185,7 @@ private fun NodeActionsSheet(
                 shape = RoundedCornerShape(22.dp),
             ) {
                 Text(
-                    nodeTechnicalLine(profile),
+                    profile.summary(),
                     Modifier.padding(16.dp),
                     fontSize = 12.sp,
                     lineHeight = 16.sp,
@@ -1379,8 +1352,9 @@ private fun A2RealitySheet(
 @Composable
 private fun SubscriptionInfoSheet(
     group: ProfileGroup,
-    index: Int?,
+    index: Int,
     canDelete: Boolean,
+    onSettings: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1389,9 +1363,7 @@ private fun SubscriptionInfoSheet(
     val used = usedBytes(metadata.uploadBytes, metadata.downloadBytes)
     val limit = metadata.totalBytes?.takeIf { it > 0L }
     val expiry = expiryDate(metadata.expiresAtEpochSeconds)
-    val title = metadata.title
-        ?: if (group.source.url.isEmpty()) "Локальная конфигурация"
-        else index?.let { "Подписка $it" } ?: "Подписка"
+    val title = group.displayTitle(index)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1416,6 +1388,7 @@ private fun SubscriptionInfoSheet(
                 shape = RoundedCornerShape(22.dp),
             ) {
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    DetailLine("Серверов:", group.profiles.size.toString())
                     if (used != null || limit != null) {
                         DetailLine(
                             "Трафик:",
@@ -1481,6 +1454,7 @@ private fun SubscriptionInfoSheet(
                     }
                 }
             }
+            SheetButton(label = "Настройки", enabled = true, accent = true, onClick = onSettings)
             SheetButton(
                 label = if (group.source.url.isEmpty()) "Удалить конфигурацию" else "Удалить подписку",
                 enabled = canDelete,
@@ -1524,9 +1498,7 @@ private fun SubscriptionSwitchSheet(
                 val used = usedBytes(metadata.uploadBytes, metadata.downloadBytes)
                 val limit = metadata.totalBytes?.takeIf { it > 0L }
                 val expiry = expiryDate(metadata.expiresAtEpochSeconds)
-                val title = metadata.title
-                    ?: if (group.source.url.isEmpty()) "Локальная конфигурация ${groupIndex + 1}"
-                    else "Подписка ${groupIndex + 1}"
+                val title = group.displayTitle(groupIndex + 1)
                 val selected = group.source.id == activeGroupId
                 Surface(
                     Modifier
@@ -1775,9 +1747,10 @@ private fun formatBytes(bytes: Long): String {
 }
 
 private fun nodeDisplayName(profile: VlessProfile): String {
-    val flag = leadingFlag(profile.name)
-    val withoutFlag = if (flag != null) profile.name.replace(flag, "") else profile.name
-    return withoutFlag.trim(' ', '·', '-', '—').ifEmpty { profile.name }
+    val name = profile.displayName
+    val flag = leadingFlag(name)
+    val withoutFlag = if (flag != null) name.replace(flag, "") else name
+    return withoutFlag.trim(' ', '·', '-', '—').ifEmpty { name }
 }
 
 private fun nodeInitial(name: String): String {
@@ -1788,7 +1761,7 @@ private fun nodeInitial(name: String): String {
 private fun nodeFlagForCleanup(name: String): String = leadingFlag(name).orEmpty()
 
 private fun nodeLeadingLabel(profile: VlessProfile): String =
-    leadingFlag(profile.name) ?: nodeInitial(profile.name)
+    leadingFlag(profile.displayName) ?: nodeInitial(profile.displayName)
 
 /** Section titles carry decorative emoji from the provider; chips show plain names. */
 private fun sectionChipLabel(section: String): String = sectionDisplayLabel(section)
@@ -1804,7 +1777,7 @@ private fun leadingFlag(text: String): String? {
 }
 
 private fun protocolTag(profile: VlessProfile): String {
-    val security = profile.security.trim().uppercase(Locale.ROOT).takeIf { it.isNotEmpty() && it != "NONE" }
+    val security = profile.primaryHop.security.trim().uppercase(Locale.ROOT).takeIf { it.isNotEmpty() && it != "NONE" }
     val transport = profile.chimeraMode?.displayName ?: when (profile.transport) {
         VlessTransport.TCP -> null
         VlessTransport.WEBSOCKET -> "WS"
@@ -1815,20 +1788,6 @@ private fun protocolTag(profile: VlessProfile): String {
         VlessTransport.CHIMERA -> "Chimera A1"
     }
     return listOfNotNull(security, transport).joinToString(" · ").ifEmpty { "VLESS" }
-}
-
-private fun nodeTechnicalLine(profile: VlessProfile): String {
-    val security = profile.security.trim().uppercase(Locale.ROOT).ifEmpty { "NONE" }
-    val transport = profile.chimeraMode?.displayName ?: when (profile.transport) {
-        VlessTransport.TCP -> "TCP"
-        VlessTransport.WEBSOCKET -> "WS"
-        VlessTransport.XHTTP -> "XHTTP"
-        VlessTransport.GRPC -> "gRPC"
-        VlessTransport.HTTP_UPGRADE -> "HTTPUpgrade"
-        VlessTransport.MKCP -> "mKCP"
-        VlessTransport.CHIMERA -> "Chimera A1"
-    }
-    return "VLESS · $transport · $security · JSON+"
 }
 
 private fun probeLatency(probe: NodeProbeResult?): Int? {

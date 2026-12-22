@@ -84,7 +84,12 @@ private data class FlagsTarget(val app: RoutingApp, val available: Boolean)
  * "applied on reconnect" banner for sub-screens.
  */
 /** A server the user can pin to one application. Never exposes the host address. */
-internal data class AppServerChoice(val id: String, val label: String, val section: String? = null)
+internal data class AppServerChoice(
+    val id: String,
+    val label: String,
+    val section: String? = null,
+    val fragmentSummary: String? = null,
+)
 
 @Composable
 internal fun UnifiedAppHubScreen(
@@ -93,6 +98,7 @@ internal fun UnifiedAppHubScreen(
     onRoutingChange: (AppRoutingSettings) -> Unit,
     onTuningChange: (ConnectionTuning) -> Unit,
     servers: List<AppServerChoice> = emptyList(),
+    defaultServer: AppServerChoice? = null,
     onOpenTrafficSettings: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current.applicationContext
@@ -323,6 +329,7 @@ internal fun UnifiedAppHubScreen(
             withoutMux = packageName in draftTuning.withoutMux,
             keepAlive = packageName in draftTuning.keepAlive,
             servers = servers,
+            defaultServer = defaultServer,
             serverId = draftTuning.servers[packageName],
             fragment = draftTuning.fragmentation[packageName],
             onServer = { id ->

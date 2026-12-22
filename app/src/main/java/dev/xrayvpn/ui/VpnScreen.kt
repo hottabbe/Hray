@@ -39,6 +39,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,7 +70,9 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -109,6 +113,8 @@ import dev.xrayvpn.vpn.TraceLayer
 import dev.xrayvpn.vpn.TraceLogger
 import dev.xrayvpn.vpn.TraceMode
 import dev.xrayvpn.vpn.TunnelStatus
+import dev.xrayvpn.vpn.fragmentFor
+import dev.xrayvpn.vpn.primaryHop
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -148,12 +154,13 @@ private const val ROUTE_JOURNAL = "tunnel_journal"
 private const val ROUTE_RULES = "routing_rules"
 private const val ROUTE_SCHEDULE = "subscription_schedule"
 private const val ROUTE_SERVER = "server_settings"
+private const val ROUTE_SUBSCRIPTION = "subscription_settings"
 
 /** Depth of a screen inside the single-activity stack. */
 private fun routeDepth(route: String): Int = when (route) {
     ROUTE_CONNECTIONS -> 0
     ROUTE_SETTINGS -> 1
-    ROUTE_SERVER -> 3
+    ROUTE_SERVER, ROUTE_SUBSCRIPTION -> 3
     else -> 2
 }
 
@@ -178,30 +185,36 @@ internal fun VpnScreen(
     openUpdates: Boolean = false,
     onOpenUpdatesHandled: () -> Unit = {},
 ) {
-    var settings by rememberSaveable { mutableStateOf(false) }
+    val pager = rememberPagerState { 2 }
+    val tabs = rememberSaveableStateHolder()
+    val scope = rememberCoroutineScope()
+    val settings = pager.currentPage == 1
+    fun openTab(page: Int) {
+        if (page in 0 until pager.pageCount) scope.launch { pager.animateScrollToPage(page) }
+    }
     var traffic by rememberSaveable { mutableStateOf(false) }
     var trafficFromAppHub by rememberSaveable { mutableStateOf(false) }
     var appHub by rememberSaveable { mutableStateOf(false) }
     var journal by rememberSaveable { mutableStateOf(false) }
     var schedule by rememberSaveable { mutableStateOf(false) }
     var rulesPage by rememberSaveable { mutableStateOf(false) }
-    var serverSettings by remember { mutableStateOf<VlessProfile?>(null) }
-    val subpage = traffic || appHub || journal || schedule || rulesPage || serverSettings != null
+    var scopedSettings by rememberSaveable { mutableStateOf(false) }
+    // Keep only identifiers, including during the exit animation. A refresh can replace
+    // profiles while this screen is open; never fall back to another group or server.
+    var settingsGroupId by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsProfileId by rememberSaveable { mutableStateOf<String?>(null) }
+    val subpage = traffic || appHub || journal || schedule || rulesPage || scopedSettings
     val route = when {
         traffic -> ROUTE_TRAFFIC
         appHub -> ROUTE_APP_HUB
         journal -> ROUTE_JOURNAL
         rulesPage -> ROUTE_RULES
         schedule -> ROUTE_SCHEDULE
-        serverSettings != null -> ROUTE_SERVER
+        scopedSettings -> if (settingsProfileId == null) ROUTE_SUBSCRIPTION else ROUTE_SERVER
         settings -> ROUTE_SETTINGS
         else -> ROUTE_CONNECTIONS
     }
-    // Keeps the outgoing server screen rendered while it slides away, after
-    // `serverSettings` has already been cleared by `closeSubpage`.
-    val lastServerProfile = remember { arrayOfNulls<VlessProfile>(1) }
-    if (serverSettings != null) lastServerProfile[0] = serverSettings
-    // Same for pro mode: closing traffic-from-app-hub resets the flag, but the
+    // Closing traffic-from-app-hub resets the flag, but the
     // exiting screen must not change its layout during the 260 ms slide.
     val lastTrafficProMode = remember { booleanArrayOf(model.proMode || trafficFromAppHub) }
     if (traffic) lastTrafficProMode[0] = model.proMode || trafficFromAppHub
@@ -212,19 +225,19 @@ internal fun VpnScreen(
     val closeSubpage = {
         appHub = traffic && trafficFromAppHub
         traffic = false; trafficFromAppHub = false; journal = false; schedule = false
-        rulesPage = false; serverSettings = null
+        rulesPage = false; scopedSettings = false
     }
     BackHandler(subpage, closeSubpage)
     LaunchedEffect(openUpdates) {
         if (openUpdates) {
-            settings = true
             traffic = false
             trafficFromAppHub = false
             appHub = false
             journal = false
             schedule = false
             rulesPage = false
-            serverSettings = null
+            scopedSettings = false
+            pager.scrollToPage(1)
             onOpenUpdatesHandled()
         }
     }
@@ -276,7 +289,7 @@ internal fun VpnScreen(
         if (!model.notificationSettings.enabled) {
             StatusNotification.cancel(context)
         } else if (idle && selectedProfile != null) {
-            StatusNotification.post(context, false, selectedProfile.name)
+            StatusNotification.post(context, false, selectedProfile.displayName)
         }
     }
 
@@ -315,7 +328,7 @@ internal fun VpnScreen(
                         journal -> "Журнал туннеля"
                         schedule -> "Обновление подписок"
                         rulesPage -> "IP и домены"
-                        serverSettings != null -> "Настройки сервера"
+                        scopedSettings -> if (settingsProfileId == null) "Настройки подписки" else "Настройки сервера"
                         settings -> "Настройки"
                         else -> stringResource(R.string.app_name)
                     },
@@ -403,7 +416,8 @@ internal fun VpnScreen(
                     ),
                 ) {
                     AnimatedContent(
-                        targetState = route,
+                        // The pager owns both top-level tabs, including the drag animation.
+                        targetState = if (subpage) route else ROUTE_CONNECTIONS,
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.TopCenter,
                         transitionSpec = {
@@ -428,70 +442,69 @@ internal fun VpnScreen(
                                     proMode = lastTrafficProMode[0],
                                     networkPreset = model.networkPreset, onPresetSelected = model::applyNetworkPreset,
                                 )
-                                ROUTE_APP_HUB -> UnifiedAppHubScreen(
-                                    routing = model.appRouting,
-                                    tuning = model.connectionTuning,
-                                    onRoutingChange = model::saveAppRouting,
-                                    onTuningChange = model::saveConnectionTuning,
-                                    servers = model.groups.flatMap { group ->
-                                        group.profiles.map { profile ->
-                                            AppServerChoice(
-                                                profile.id,
-                                                profile.name,
-                                                profile.section?.let(::sectionDisplayLabel),
-                                            )
-                                        }
-                                    },
-                                    onOpenTrafficSettings = {
-                                        appHub = false
-                                        trafficFromAppHub = true
-                                        traffic = true
-                                    },
-                                )
+                                ROUTE_APP_HUB -> AppHub(model, selectedProfile) {
+                                    appHub = false
+                                    trafficFromAppHub = true
+                                    traffic = true
+                                }
                                 ROUTE_JOURNAL -> TunnelJournalScreen(model.groups, model.rejectedSubscriptionJson)
                                 ROUTE_RULES -> UserRulesScreen(model)
                                 ROUTE_SCHEDULE -> SubscriptionScheduleScreen(
                                     model.subscriptionSchedule, model::saveSubscriptionSchedule,
                                 )
-                                ROUTE_SERVER -> (serverSettings ?: lastServerProfile[0])?.let { profile ->
-                                    ServerSettingsScreen(model, profile, onClose = closeSubpage)
+                                ROUTE_SUBSCRIPTION, ROUTE_SERVER -> ServerSettingsScreen(
+                                    model, settingsGroupId, settingsProfileId, onClose = closeSubpage,
+                                )
+                                else -> tabs.SaveableStateProvider("tabs") {
+                                    HorizontalPager(
+                                        state = pager,
+                                        modifier = Modifier.fillMaxSize(),
+                                        verticalAlignment = Alignment.Top,
+                                        userScrollEnabled = !subpage,
+                                    ) { page ->
+                                        if (page == 1) SettingsListScreen(
+                                            model, model.networkPreset.label, { traffic = true }, { appHub = true },
+                                            { journal = true }, { schedule = true }, { rulesPage = true },
+                                        ) else ConnectionList(
+                                            model = model,
+                                            status = status,
+                                            idle = idle,
+                                            connect = { if (idle) selectedProfile?.let(connect) else disconnect() },
+                                            canConnect = if (idle) selectedProfile != null && !model.busy && !model.probing else status != TunnelStatus.Stopping,
+                                            selectedProfile = selectedProfile,
+                                            onDelete = { deletion = it },
+                                            onInfo = { detail = it },
+                                            onQr = { qr = it },
+                                            choose = choose,
+                                            canProbe = canProbe,
+                                            onAdd = { add = true },
+                                            onSettings = { group, profile ->
+                                                settingsGroupId = group.source.id
+                                                settingsProfileId = profile?.id
+                                                scopedSettings = true
+                                            },
+                                        )
+                                    }
                                 }
-                                ROUTE_SETTINGS -> SettingsListScreen(
-                                    model, model.networkPreset.label, { traffic = true }, { appHub = true },
-                                    { journal = true }, { schedule = true }, { rulesPage = true },
-                                )
-                                else -> ConnectionList(
-                                    model = model,
-                                    status = status,
-                                    idle = idle,
-                                    connect = { if (idle) selectedProfile?.let(connect) else disconnect() },
-                                    canConnect = if (idle) selectedProfile != null && !model.busy && !model.probing else status != TunnelStatus.Stopping,
-                                    selectedProfile = selectedProfile,
-                                    onDelete = { deletion = it },
-                                    onInfo = { detail = it },
-                                    onQr = { qr = it },
-                                    choose = choose,
-                                    canProbe = canProbe,
-                                    onAdd = { add = true },
-                                    onServerSettings = { serverSettings = it },
-                                )
                             }
                         }
                     }
                 }
                 if (!subpage) {
-                    GlassBottomBar(
-                        selectedConnection = !settings,
-                        onConnection = { settings = false },
-                        onSettings = { settings = true },
-                    )
+                    Box(Modifier.onPageSwipe(pager.currentPage, enabled = true) { openTab(pager.currentPage + it) }) {
+                        GlassBottomBar(
+                            selectedConnection = !settings,
+                            onConnection = { openTab(0) },
+                            onSettings = { openTab(1) },
+                        )
+                    }
                 }
             }
             if (add || external != null) key(external) {
                 ImportDialog(model, external, onClose = {
                     add = false
                     if (model.externalImport === external) model.externalImport = null
-                }, onImported = { settings = false })
+                }, onImported = { openTab(0) })
             }
         detail?.takeIf { external == null }?.let { profile -> ProfileDetails(profile, { detail = null }, { detail = null; qr = profile }) }
         qr?.takeIf { external == null }?.let { ProfileQr(it) { qr = null } }
@@ -541,6 +554,40 @@ internal fun VpnScreen(
 }
 
 @Composable
+private fun AppHub(model: HomeModel, selectedProfile: VlessProfile?, openTraffic: () -> Unit) {
+    val settings = remember(model.groups, model.selected, model.trafficSettings) {
+        val group = model.selected?.first
+        if (group == null || selectedProfile == null) null else model.connectionSettings(group, selectedProfile).current
+    }
+    val defaultServer = remember(model.groups, selectedProfile, settings) {
+        if (selectedProfile == null || settings == null) null else AppServerChoice(
+            selectedProfile.id, selectedProfile.displayName,
+            fragmentSummary = ConnectionSettingsTarget(listOf(selectedProfile), selectedProfile).fragmentSummary(settings),
+        )
+    }
+    // Per-app overrides are direct outbounds; they do not carry the plan's fragment.
+    val servers = remember(model.groups, settings) {
+        model.groups.flatMap { it.profiles }.associateBy { it.id }.values.map { profile ->
+            AppServerChoice(
+                profile.id, profile.displayName, profile.section?.let(::sectionDisplayLabel),
+                fragmentSummary = settings?.core?.let {
+                    it.fragmentFor(profile.primaryHop, direct = true)?.description() ?: "Выключено"
+                },
+            )
+        }
+    }
+    UnifiedAppHubScreen(
+        routing = model.appRouting,
+        tuning = model.connectionTuning,
+        onRoutingChange = model::saveAppRouting,
+        onTuningChange = model::saveConnectionTuning,
+        servers = servers,
+        defaultServer = defaultServer,
+        onOpenTrafficSettings = openTraffic,
+    )
+}
+
+@Composable
 private fun ConnectionList(
     model: HomeModel,
     status: TunnelStatus,
@@ -554,7 +601,7 @@ private fun ConnectionList(
     choose: (ProfileGroup, VlessProfile) -> Unit,
     canProbe: Boolean,
     onAdd: () -> Unit,
-    onServerSettings: (VlessProfile) -> Unit,
+    onSettings: (ProfileGroup, VlessProfile?) -> Unit,
 ) {
     HomeConnectionScreen(
         model = model,
@@ -569,7 +616,7 @@ private fun ConnectionList(
         choose = choose,
         canProbe = canProbe,
         onAdd = onAdd,
-        onServerSettings = onServerSettings,
+        onSettings = onSettings,
     )
 }
 
@@ -588,7 +635,7 @@ internal fun VlessProfile.summary(): String {
         sourceFormat == VlessSourceFormat.XRAY_JSON -> "JSON"
         else -> "Ссылка"
     }
-    return "$format · VLESS · $transportName · ${security.uppercase(Locale.ROOT)}"
+    return "$format · VLESS · $transportName · ${primaryHop.security.uppercase(Locale.ROOT)}"
 }
 
 @Composable
