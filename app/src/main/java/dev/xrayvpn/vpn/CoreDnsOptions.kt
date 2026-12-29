@@ -8,7 +8,7 @@ internal data class CoreDnsOptions(
     val enabled: Boolean = false,
     val upstream: String = "1.1.1.1",
     val port: Int = 53,
-    val queryStrategy: DnsQueryStrategy = DnsQueryStrategy.Both,
+    val queryStrategy: DnsQueryStrategy = DnsQueryStrategy.Ipv4,
     val cache: Boolean = true,
     val serveStale: Boolean = false,
     val staleTtl: Int = 0,

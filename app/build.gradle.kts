@@ -89,8 +89,8 @@ android {
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 66
-        versionName = "1.2.4"
+        versionCode = 67
+        versionName = "1.2.5"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // A universal build would package every ABI from libXray.aar and approach 250 MB.
         // Default to the phone ABI; the emulator build explicitly requests x86_64.

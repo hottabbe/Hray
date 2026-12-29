@@ -134,6 +134,7 @@ class MainActivity : ComponentActivity() {
             setIntent(Intent())
         }
         SubscriptionSchedule.reconcile(applicationContext)
+        UpdateManager.ensureImmediateCheck(applicationContext)
         window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
         val home = model
         setContent {
@@ -218,9 +219,7 @@ class MainActivity : ComponentActivity() {
                 traffic.vpn.copy(appRouting = setup.routing),
                 setup.policies,
             )
-            TunnelSession.serverName = profile.displayName
-            TunnelSession.serverHost = profile.host
-            TunnelSession.serverPort = profile.port
+            TunnelSession.setServer(profile.displayName, profile.host, profile.port)
             val request = TraceLogger.measure(TraceLayer.IPC_JNI, "vpn_prepare") { VpnService.prepare(this) }
             if (request == null) {
                 startTunnel(launch, setup)
@@ -287,9 +286,7 @@ class MainActivity : ComponentActivity() {
                 if (!TunnelService.switch(this, config) { result ->
                         when (result) {
                             SwitchResult.Committed -> {
-                                TunnelSession.serverName = profile.displayName
-                                TunnelSession.serverHost = profile.host
-                                TunnelSession.serverPort = profile.port
+                                TunnelSession.setServer(profile.displayName, profile.host, profile.port)
                                 home.select(group, profile)
                             }
                             SwitchResult.RolledBack -> home.error = "Не удалось сменить узел. Предыдущий узел восстановлен"

@@ -59,7 +59,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
@@ -218,7 +218,7 @@ internal fun VpnScreen(
     // exiting screen must not change its layout during the transition.
     val lastTrafficProMode = remember { booleanArrayOf(model.proMode || trafficFromAppHub) }
     if (traffic) lastTrafficProMode[0] = model.proMode || trafficFromAppHub
-    val traceMode by TraceLogger.mode.collectAsState()
+    val traceMode by TraceLogger.mode.collectAsStateWithLifecycle()
     if (traceMode != TraceMode.OFF) {
         LaunchedEffect(route) { TraceLogger.event(TraceLayer.APP, "screen_shown", route) }
     }
@@ -381,7 +381,7 @@ internal fun VpnScreen(
                         }
                     }
                 }
-                val breakerNotice by TunnelSession.breakerNotice.collectAsState()
+                val breakerNotice by TunnelSession.breakerNotice.collectAsStateWithLifecycle()
                 breakerNotice?.let { notice ->
                     Surface(
                         modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),

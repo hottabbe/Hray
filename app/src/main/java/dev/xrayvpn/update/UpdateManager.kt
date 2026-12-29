@@ -16,6 +16,7 @@ import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.work.Constraints
+import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
@@ -68,6 +69,7 @@ internal object UpdateManager {
     private const val PREFS = "hray_updates"
     private const val AUTO_CHECK = "auto_check"
     private const val LAST_CHECK = "last_check"
+    private const val LAST_ATTEMPT = "last_attempt"
     private const val LAST_NOTIFIED = "last_notified"
     private const val LATEST_TAG = "latest_tag"
     private const val DOWNLOADED_TAG = "downloaded_tag"
@@ -75,8 +77,8 @@ internal object UpdateManager {
     private const val CHANNEL = "hray_updates"
     private const val WORK_NAME = "hray_update_check"
     private const val IMMEDIATE_WORK = "hray_update_check_once"
+    private const val DOWNLOAD_WORK = "hray_update_download"
     private const val NOTIFICATION_ID = 2
-    private const val MIN_AUTO_INTERVAL_MILLIS = 60L * 60L * 1000L
     private const val MAX_APK_BYTES = 200L * 1024L * 1024L
 
     private val downloadMutex = Mutex()
@@ -91,12 +93,21 @@ internal object UpdateManager {
         if (enabled) {
             schedule(context)
         } else {
-            WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+            WorkManager.getInstance(context.applicationContext).apply {
+                cancelUniqueWork(WORK_NAME)
+                cancelUniqueWork(DOWNLOAD_WORK)
+            }
         }
     }
 
     fun lastCheckedAt(context: Context): Long =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getLong(LAST_CHECK, 0L)
+
+    /** Includes failures so an unreachable update feed is not retried on every process start. */
+    fun lastAttemptAt(context: Context): Long {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        return prefs.getLong(LAST_ATTEMPT, prefs.getLong(LAST_CHECK, 0L))
+    }
 
     /** Latest tag announced by GitHub, when it is newer than the installed build. */
     fun knownUpdateTag(context: Context): String? {
@@ -125,14 +136,18 @@ internal object UpdateManager {
         createChannel(context)
         if (!autoCheckEnabled(context)) return
         schedule(context)
-        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (System.currentTimeMillis() - prefs.getLong(LAST_CHECK, 0L) > MIN_AUTO_INTERVAL_MILLIS) {
-            val request = OneTimeWorkRequestBuilder<UpdateCheckWorker>()
-                .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
-                .build()
-            WorkManager.getInstance(context)
-                .enqueueUniqueWork(IMMEDIATE_WORK, ExistingWorkPolicy.KEEP, request)
+    }
+
+    /** Called when the user opens the app, never by a background worker's process start. */
+    fun ensureImmediateCheck(context: Context) {
+        val app = context.applicationContext
+        if (!UpdatePolicy.shouldCheckNow(autoCheckEnabled(app), lastAttemptAt(app), System.currentTimeMillis())) {
+            return
         }
+        val request = OneTimeWorkRequestBuilder<UpdateCheckWorker>()
+            .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
+            .build()
+        WorkManager.getInstance(app).enqueueUniqueWork(IMMEDIATE_WORK, ExistingWorkPolicy.KEEP, request)
     }
 
     private fun schedule(context: Context) {
@@ -140,7 +155,7 @@ internal object UpdateManager {
         val request = PeriodicWorkRequestBuilder<UpdateCheckWorker>(12, TimeUnit.HOURS)
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build())
             .build()
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+        WorkManager.getInstance(context.applicationContext).enqueueUniquePeriodicWork(
             WORK_NAME,
             ExistingPeriodicWorkPolicy.UPDATE,
             request,
@@ -148,8 +163,39 @@ internal object UpdateManager {
     }
 
     /**
-     * Runs the network check. When [download] is true (background worker), the
-     * APK is fetched immediately; [notify] posts one notification per tag.
+     * Metadata checks stay on any connected network. APK prefetch waits for charging,
+     * an unmetered network and sufficient battery so it does not wake the radio on cellular.
+     */
+    fun enqueueBackgroundDownload(context: Context, tag: String) {
+        val app = context.applicationContext
+        val downloaded = downloadedUpdate(app)?.tag
+        if (!UpdatePolicy.shouldPrefetch(autoCheckEnabled(app), tag, downloaded)) return
+        val request = OneTimeWorkRequestBuilder<UpdateCheckWorker>()
+            .setInputData(Data.Builder().putString(INPUT_DOWNLOAD_TAG, tag).build())
+            .setConstraints(
+                Constraints.Builder()
+                    .setRequiredNetworkType(NetworkType.UNMETERED)
+                    .setRequiresCharging(true)
+                    .setRequiresBatteryNotLow(true)
+                    .build(),
+            )
+            .build()
+        WorkManager.getInstance(app).enqueueUniqueWork(
+            DOWNLOAD_WORK,
+            ExistingWorkPolicy.REPLACE,
+            request,
+        )
+    }
+
+    fun notifyDownloaded(context: Context, tag: String) {
+        if (!autoCheckEnabled(context)) return
+        postUpdateNotification(context.applicationContext, tag)
+    }
+
+    /**
+     * Runs the lightweight release metadata check. [download] remains available
+     * for explicit callers; the background worker prefetches separately with
+     * charging and unmetered constraints. [notify] posts one notification per tag.
      */
     suspend fun check(
         context: Context,
@@ -183,8 +229,11 @@ internal object UpdateManager {
             UpdateStatus(error = "Нет связи с GitHub. Проверьте сеть.", checkedAt = checkedAt)
         }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        if (result.error == null) {
-            prefs.edit().putLong(LAST_CHECK, checkedAt).apply()
+        val update = prefs.edit().putLong(LAST_ATTEMPT, checkedAt)
+        if (result.error == null) update.putLong(LAST_CHECK, checkedAt)
+        update.apply()
+        if (result.error == null && !result.updateAvailable) {
+            WorkManager.getInstance(context.applicationContext).cancelUniqueWork(DOWNLOAD_WORK)
         }
         if (notify) {
             if (result.error == null && result.updateAvailable && result.latestTag != null) {
@@ -384,6 +433,9 @@ internal object UpdateManager {
             connection.disconnect()
         }
     }
+
+    /** The background worker validates the input before asking for any network transfer. */
+    internal fun validDownloadTag(tag: String): Boolean = UpdatePolicy.validTag(tag)
 
     private fun postUpdateNotification(context: Context, tag: String): Boolean {
         if (Build.VERSION.SDK_INT >= 33 &&

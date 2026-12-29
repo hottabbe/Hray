@@ -22,7 +22,7 @@ internal data class CoreTrafficOptions(
     val warmTelegramOnConnect: Boolean = false,
     val warmRefill: Boolean = false,
     val warmMedia: Boolean = false,
-    val icmpUdp443: Boolean = false,
+    val icmpUdp443: Boolean = true,
     val udpMux: Boolean = false,
     val fastDialBudget: Boolean = false,
     val tcpUplinkKibPerSecond: Int = 0,

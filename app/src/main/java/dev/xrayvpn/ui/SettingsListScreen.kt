@@ -27,7 +27,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -85,7 +85,7 @@ internal fun SettingsListScreen(
     var downloading by remember { mutableStateOf(false) }
     var downloadProgress by remember { mutableStateOf(0) }
     var downloadError by remember { mutableStateOf<String?>(null) }
-    val tunnelStatus by TunnelSession.status.collectAsState()
+    val tunnelStatus by TunnelSession.status.collectAsStateWithLifecycle()
     var latencyRunning by remember { mutableStateOf(false) }
     var latencyReport by remember { mutableStateOf<LatencyReport?>(null) }
     var latencyError by remember { mutableStateOf<String?>(null) }
@@ -220,7 +220,7 @@ internal fun SettingsListScreen(
                 SettingsToggle("Скорость соединения", "Показывать при активном VPN", notifications.speed) {
                     model.saveNotificationSettings(model.notificationSettings.copy(speed = it))
                 }
-                SettingsToggle("Пинг сервера", "Замерять и показывать при активном VPN", notifications.ping) {
+                SettingsToggle("Пинг сервера", "Проверять при включённом экране и VPN", notifications.ping) {
                     model.saveNotificationSettings(model.notificationSettings.copy(ping = it))
                 }
                 HapticScrubber(
@@ -300,12 +300,11 @@ internal fun SettingsListScreen(
             SettingsCard("Обновления") {
                 SettingsToggle(
                     "Проверять и скачивать автоматически",
-                    "Раз в 12 часов; установка — по кнопке «Обновить»",
+                    "Проверка раз в 12 часов; APK — при зарядке и Wi-Fi",
                     autoUpdates,
                 ) { enabled ->
                     autoUpdates = enabled
                     UpdateManager.setAutoCheck(context, enabled)
-                    if (enabled) UpdateManager.ensureScheduled(context)
                 }
                 SettingsLink(
                     if (checkingUpdates) "Проверяем…" else "Проверить сейчас",

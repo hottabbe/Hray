@@ -494,7 +494,7 @@ internal fun TrafficSettingsScreen(
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(hMaxReusableSecs = it)))) } }
                     XhttpValue(
                         "hKeepAlivePeriod", advanced.xhttp.xmux.hKeepAlivePeriod?.toString().orEmpty(), xmux.hKeepAlivePeriod,
-                        "Секунды.",
+                        "Секунды; 0 — без периодических проверок.",
                         { it.isEmpty() || it.toLongOrNull()?.let { n -> n in 0..86_400 } == true },
                     ) { update { draft.copy(advanced = advanced.copy(xhttp = advanced.xhttp.copy(xmux = advanced.xhttp.xmux.copy(hKeepAlivePeriod = it.toLongOrNull())))) } }
                 }
@@ -575,8 +575,8 @@ internal fun TrafficSettingsScreen(
                 TrafficCard("Эксперимент: старт соединений") {
                     TrafficToggle(
                         "ICMP для отклонённого UDP/443",
-                        "При Vision и политике «Блокировать» пытается вернуть ICMP port unreachable для UDP/443 по IPv4. " +
-                            "Это может ускорить переход с QUIC на TCP; реакция зависит от приложения.",
+                        "При Vision и политике «Блокировать» возвращает ICMP port unreachable для UDP/443 по IPv4. " +
+                            "Приложение быстрее переходит с QUIC на TCP и не ждёт несколько секунд; реакция зависит от приложения.",
                         core.icmpUdp443,
                         enabled = core.udp443 == "reject",
                     ) { update { draft.copy(core = core.copy(icmpUdp443 = it)) } }
@@ -691,7 +691,7 @@ internal fun TrafficSettingsScreen(
                         manualRange = KEEPALIVE_RANGE,
                     )
                     TrafficCaption(
-                        "0 — системное значение. Меньше 60 с быстрее замечает обрыв, но расходует батарею; «−1» выключает keepalive.",
+                        "0 — тихий режим Hray: первая проверка через 120 с, затем раз в 60 с (реже Chrome-профиля Xray). Меньше 60 с быстрее замечает обрыв, но расходует батарею; «−1» выключает keepalive.",
                     )
                 }
             }

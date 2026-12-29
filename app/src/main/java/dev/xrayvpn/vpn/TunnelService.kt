@@ -4,8 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.IpPrefix
 import android.net.Network
@@ -17,29 +19,32 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
+import android.os.PowerManager
 import android.os.Process
 import android.os.SystemClock
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import dev.xrayvpn.MainActivity
 import dev.xrayvpn.R
 import dev.xrayvpn.storage.NotificationSettings
 import dev.xrayvpn.storage.NotificationSettingsStore
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -82,33 +87,70 @@ internal object TunnelSession {
     private val mutableTelemetry = MutableStateFlow(TunnelTelemetry())
     val telemetry = mutableTelemetry.asStateFlow()
     val telemetrySubscribers = mutableTelemetry.subscriptionCount
+    private val telemetryLock = Any()
+    private val mutableServerTarget = MutableStateFlow<TunnelServerTarget?>(null)
+    val serverTarget = mutableServerTarget.asStateFlow()
     val breakerNotice = MutableStateFlow<String?>(null)
     var autoBreakerProfiles by mutableStateOf(emptySet<String>()) // Main-thread only.
     val disabledBreakerProfiles = mutableSetOf<String>() // Main-thread only.
 
-    fun updateTelemetry(speed: String?, pingMillis: Int?) {
-        mutableTelemetry.value = TunnelTelemetry(speed, pingMillis)
-    }
     var pendingRequest: TunnelRequest? = null // Main-thread only.
     var startupJournal: JournalSpan? = null // Main-thread only.
     var serverName: String? = null
+        private set
     var serverHost: String? = null
+        private set
     var serverPort: Int? = null
+        private set
     var activeSinceMillis: Long? = null
         private set
 
-    fun update(status: TunnelStatus) {
-        if (status == TunnelStatus.Active && activeSinceMillis == null) {
-            activeSinceMillis = SystemClock.elapsedRealtime()
-        } else if (status == TunnelStatus.Idle || status == TunnelStatus.Failed) {
-            activeSinceMillis = null
+    fun setServer(name: String?, host: String?, port: Int?) {
+        serverName = name
+        serverHost = host
+        serverPort = port
+        mutableServerTarget.value = if (host != null && port != null) TunnelServerTarget(host, port) else null
+    }
+
+    /** Merge one field under the same lock so speed and ping producers cannot overwrite each other. */
+    fun updateSpeed(speed: String?): Boolean {
+        return synchronized(telemetryLock) {
+            if (mutableStatus.value != TunnelStatus.Active) return@synchronized false
+            val previous = mutableTelemetry.value
+            val next = previous.copy(speed = speed)
+            if (next == previous) return@synchronized false
+            mutableTelemetry.value = next
+            true
         }
-        if (status != TunnelStatus.Active) updateTelemetry(null, null)
-        if (mutableStatus.value != status) {
+    }
+
+    fun updatePing(pingMillis: Int?): Boolean {
+        return synchronized(telemetryLock) {
+            if (mutableStatus.value != TunnelStatus.Active) return@synchronized false
+            val previous = mutableTelemetry.value
+            val next = previous.copy(pingMillis = pingMillis)
+            if (next == previous) return@synchronized false
+            mutableTelemetry.value = next
+            true
+        }
+    }
+
+    fun update(status: TunnelStatus) {
+        val previousStatus: TunnelStatus
+        synchronized(telemetryLock) {
+            if (status == TunnelStatus.Active && activeSinceMillis == null) {
+                activeSinceMillis = SystemClock.elapsedRealtime()
+            } else if (status == TunnelStatus.Idle || status == TunnelStatus.Failed) {
+                activeSinceMillis = null
+            }
+            if (status != TunnelStatus.Active) mutableTelemetry.value = TunnelTelemetry()
+            previousStatus = mutableStatus.value
+            mutableStatus.value = status
+        }
+        if (previousStatus != status) {
             TunnelJournal.record(TunnelJournalEvent.StatusChanged(status))
             TraceLogger.event(TraceLayer.VPN_SVC, "status", status.name)
         }
-        mutableStatus.value = status
     }
 }
 
@@ -128,6 +170,11 @@ class TunnelService : VpnService() {
     private var underlayMonitor: UnderlayNetworkMonitor? = null // Main-thread only.
     private val recovery = UnderlayRecovery<Network>(MIN_UNDERLAY_RECOVERY_INTERVAL_MS)
     private val resumeRecovery = Runnable { scheduleUnderlayRecovery() }
+    private val devicePower = MutableStateFlow(DevicePowerState())
+    private var devicePowerRegistered = false // Main-thread only.
+    private val devicePowerReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) = updateDevicePower()
+    }
     private var started = false // Main-thread only.
     private var tun: ParcelFileDescriptor? = null // Worker-thread only.
     private var coreManager: CoreManager? = null // Worker-thread only.
@@ -549,6 +596,7 @@ class TunnelService : VpnService() {
         TunnelSession.breakerNotice.value = null
         statusJob?.cancel()
         statusJob = null
+        stopDevicePowerObservation()
         stopUnderlayObservation()
         underlayMonitor?.stop()
         underlayMonitor = null
@@ -605,7 +653,38 @@ class TunnelService : VpnService() {
         startForeground(FOREGROUND_NOTIFICATION_ID, buildNotification(details))
         foregroundRoutingMode = mode
         lastNotificationDetails = details
+        startDevicePowerObservation()
         startStatusUpdates()
+    }
+
+    private fun startDevicePowerObservation() {
+        updateDevicePower()
+        if (devicePowerRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+        }
+        try {
+            ContextCompat.registerReceiver(this, devicePowerReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+            devicePowerRegistered = true
+        } catch (_: RuntimeException) {
+            // Keep the previous state; missing screen events must not stop the tunnel service.
+        }
+    }
+
+    private fun updateDevicePower() {
+        val power = getSystemService(PowerManager::class.java)
+        devicePower.value = DevicePowerState(
+            interactive = power?.isInteractive ?: true,
+            powerSave = power?.isPowerSaveMode ?: false,
+        )
+    }
+
+    private fun stopDevicePowerObservation() {
+        if (!devicePowerRegistered) return
+        devicePowerRegistered = false
+        runCatching { unregisterReceiver(devicePowerReceiver) }
     }
 
     private fun refreshForegroundNotification(settings: NotificationSettings) {
@@ -650,51 +729,71 @@ class TunnelService : VpnService() {
             .build()
     }
 
+    private data class SpeedDemand(
+        val active: Boolean,
+        val hasServer: Boolean,
+        val speedInNotification: Boolean,
+        val hasVisibleConsumer: Boolean,
+        val power: DevicePowerState,
+    )
+
+    private data class PingDemand(
+        val enabled: Boolean,
+        val host: String?,
+        val port: Int?,
+        val intervalMs: Long,
+    )
+
     private fun startStatusUpdates() {
         statusJob?.cancel()
         statusJob = statusScope.launch {
-            var lastPingAt = 0L
-            var lastPing: Int? = null
-            var lastServer: Pair<String?, Int?>? = null
-            var probe: Deferred<Int?>? = null
-            var lastRx = -1L
-            var lastTx = -1L
+            coroutineScope {
+                launch { runSpeedTelemetry() }
+                launch { runPingTelemetry() }
+            }
+        }
+    }
+
+    /** Speed sampling runs only for a visible consumer or an interactive notification. */
+    private suspend fun runSpeedTelemetry() {
+        combine(
+            TunnelSession.status,
+            liveNotificationSettings,
+            TunnelSession.telemetrySubscribers,
+            devicePower,
+            TunnelSession.serverTarget,
+        ) { status, settings, subscribers, power, server ->
+            SpeedDemand(
+                active = status == TunnelStatus.Active,
+                hasServer = server != null,
+                speedInNotification = settings.speed,
+                hasVisibleConsumer = subscribers > 0,
+                power = power,
+            )
+        }.distinctUntilChanged().collectLatest { demand ->
+            val interval = TelemetryPolicy.speedIntervalMs(
+                active = demand.active,
+                hasServer = demand.hasServer,
+                speedInNotification = demand.speedInNotification,
+                uiSubscribers = if (demand.hasVisibleConsumer) 1 else 0,
+                power = demand.power,
+            )
+            if (TunnelSession.updateSpeed(null) && liveNotificationSettings.value.speed) {
+                publishTelemetryIfActive()
+            }
+            if (interval == null) return@collectLatest
+
+            var lastRx = uidRx()
+            var lastTx = uidTx()
             var lastAt = SystemClock.elapsedRealtime()
-            while (isActive) {
-                val settings = liveNotificationSettings.value
-                val sampleSpeed = settings.speed || TunnelSession.telemetrySubscribers.value > 0
-                val now = SystemClock.elapsedRealtime()
-                val (observedStatus, server) = withContext(Dispatchers.Main) {
-                    val status = TunnelSession.status.value
-                    status to if (status == TunnelStatus.Active) TunnelSession.serverHost to TunnelSession.serverPort else null
-                }
-                if (!settings.ping || server == null || server != lastServer) {
-                    probe?.cancel()
-                    probe = null
-                    lastPing = null
-                    lastPingAt = 0L
-                }
-                lastServer = server
-                val completed = probe?.takeIf { it.isCompleted }
-                if (completed != null) {
-                    lastPing = completed.await()
-                    lastPingAt = now
-                    probe = null
-                }
-                if (probe == null && settings.ping && server != null &&
-                    (lastPingAt == 0L || now - lastPingAt >= settings.pingIntervalSeconds * 1000L)
-                ) {
-                    probe = async(Dispatchers.IO) {
-                        TraceLogger.measure(TraceLayer.VPN_SVC, "server_tcp_probe") {
-                            measureServerPing(server.first, server.second)
-                        }
-                    }
-                }
+            var lastSpeed: String? = null
+            while (currentCoroutineContext().isActive) {
+                delay(interval)
                 val sampleAt = SystemClock.elapsedRealtime()
-                val rx = if (server != null && sampleSpeed) uidRx() else -1L
-                val tx = if (server != null && sampleSpeed) uidTx() else -1L
+                val rx = uidRx()
+                val tx = uidTx()
                 val elapsed = (sampleAt - lastAt).coerceAtLeast(1L)
-                val speed = if (elapsed >= 500 && rx >= 0 && tx >= 0 && lastRx >= 0 && lastTx >= 0) {
+                val speed = if (rx >= 0 && tx >= 0 && lastRx >= 0 && lastTx >= 0) {
                     val down = (rx - lastRx).coerceAtLeast(0L) * 1000L / elapsed
                     val up = (tx - lastTx).coerceAtLeast(0L) * 1000L / elapsed
                     "↓ ${rate(down)} · ↑ ${rate(up)}"
@@ -702,26 +801,61 @@ class TunnelService : VpnService() {
                 lastRx = rx
                 lastTx = tx
                 lastAt = sampleAt
-                withContext(Dispatchers.Main) {
-                    if (!closing.get() && TunnelSession.status.value == TunnelStatus.Active &&
-                        server == (TunnelSession.serverHost to TunnelSession.serverPort)
-                    ) {
-                        TunnelSession.updateTelemetry(speed, lastPing)
-                        refreshForegroundNotification(liveNotificationSettings.value)
+                if (speed != lastSpeed) {
+                    lastSpeed = speed
+                    if (TunnelSession.updateSpeed(speed) && liveNotificationSettings.value.speed) {
+                        publishTelemetryIfActive()
                     }
                 }
-                if (server != null && (settings.ping || sampleSpeed)) {
-                    delay(1_000L)
-                } else {
-                    // This pass still refreshes static notification fields on a node change.
-                    // Wait for either a dynamic field, a visible consumer, or a status change.
-                    combine(
-                        TunnelSession.status, liveNotificationSettings, TunnelSession.telemetrySubscribers,
-                    ) { status, latest, subscribers ->
-                        status != observedStatus ||
-                            (status == TunnelStatus.Active && (latest.ping || latest.speed || subscribers > 0))
-                    }.first { it }
+            }
+        }
+    }
+
+    /** The optional probe sleeps until its next interval instead of polling for completion. */
+    private suspend fun runPingTelemetry() {
+        combine(
+            TunnelSession.status,
+            liveNotificationSettings,
+            TunnelSession.serverTarget,
+            devicePower,
+        ) { status, settings, server, power ->
+            val enabled = TelemetryPolicy.pingEnabled(
+                active = status == TunnelStatus.Active,
+                hasServer = server != null,
+                pingInNotification = settings.ping,
+                power = power,
+            )
+            PingDemand(
+                enabled = enabled,
+                host = server?.host.takeIf { enabled },
+                port = server?.port.takeIf { enabled },
+                intervalMs = if (enabled) TelemetryPolicy.pingIntervalMs(settings.pingIntervalSeconds) else 0L,
+            )
+        }.distinctUntilChanged().collectLatest { demand ->
+            if (!demand.enabled) {
+                if (TunnelSession.updatePing(null)) publishTelemetryIfActive()
+                return@collectLatest
+            }
+            val host = demand.host ?: return@collectLatest
+            val port = demand.port ?: return@collectLatest
+            while (currentCoroutineContext().isActive) {
+                val ping = withContext(Dispatchers.IO) {
+                    TraceLogger.measure(TraceLayer.VPN_SVC, "server_tcp_probe") {
+                        measureServerPing(host, port)
+                    }
                 }
+                if (TunnelSession.updatePing(ping) && liveNotificationSettings.value.ping) {
+                    publishTelemetryIfActive()
+                }
+                delay(demand.intervalMs)
+            }
+        }
+    }
+
+    private suspend fun publishTelemetryIfActive() {
+        withContext(Dispatchers.Main) {
+            if (!closing.get() && TunnelSession.status.value == TunnelStatus.Active) {
+                refreshForegroundNotification(liveNotificationSettings.value)
             }
         }
     }

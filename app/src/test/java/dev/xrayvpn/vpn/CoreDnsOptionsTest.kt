@@ -11,6 +11,7 @@ class CoreDnsOptionsTest {
         assertFalse(options.enabled)
         assertEquals("1.1.1.1", options.upstream)
         assertEquals(53, options.port)
+        assertEquals(DnsQueryStrategy.Ipv4, options.queryStrategy)
     }
 
     @Test fun acceptsOnlyCanonicalUsableIpv4Literals() {

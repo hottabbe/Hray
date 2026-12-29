@@ -276,8 +276,11 @@ internal object XrayConfig {
                     settings.put("minVersion", if (tunnel) "1.3" else "1.2")
                     settings.put("maxVersion", if (profile.allowsChimeraTls13) "1.3" else "1.2")
                     settings.put("enableSessionResumption", profile.chimeraSettings?.enableSessionResumption ?: true)
-                } else if (profile.alpn.isNotEmpty()) {
-                    settings.put("alpn", JSONArray(profile.alpn))
+                } else {
+                    if (profile.alpn.isNotEmpty()) settings.put("alpn", JSONArray(profile.alpn))
+                    // Reuse TLS 1.2/1.3 tickets on normal TLS transports instead of a full handshake
+                    // for every outer connection. Server rejection falls back to full automatically.
+                    settings.put("enableSessionResumption", true)
                 }
                 stream.put("tlsSettings", settings)
             }

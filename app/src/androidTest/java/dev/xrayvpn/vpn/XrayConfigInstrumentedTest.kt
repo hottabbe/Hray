@@ -684,6 +684,13 @@ class XrayConfigInstrumentedTest {
         assertFalse(plain.has("tlsSettings"))
     }
 
+    @Test
+    fun ordinaryTlsEnablesTicketResumption() {
+        val tls = JSONObject(XrayConfig.create(profile)).proxy()
+            .getJSONObject("streamSettings").getJSONObject("tlsSettings")
+        assertTrue(tls.getBoolean("enableSessionResumption"))
+    }
+
     private fun JSONObject.tun() = getJSONArray("inbounds").getJSONObject(0)
     private fun JSONObject.proxy() = getJSONArray("outbounds").getJSONObject(0)
 

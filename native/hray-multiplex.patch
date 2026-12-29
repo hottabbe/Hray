@@ -120,3 +120,97 @@ index 7407d5d..99ec3d6 100644
  }
  
  type deferredWriterClose struct{}
+diff --git a/proxy/vless/multiplex/session.go b/proxy/vless/multiplex/session.go
+--- a/proxy/vless/multiplex/session.go
++++ b/proxy/vless/multiplex/session.go
+@@ -190,14 +190,28 @@
+ 
+ var XUDPManager = struct {
+ 	sync.Mutex
+-	Map map[[8]byte]*inboundFlow
++	Map            map[[8]byte]*inboundFlow
++	sweepScheduled bool
++	sweepTimer     *time.Timer
+ }{Map: make(map[[8]byte]*inboundFlow)}
+ 
+-func init() { time.AfterFunc(time.Minute, scheduleXUDPSweep) }
++// Start the minute cleanup timer only while an XUDP route exists. The manager
++// mutex must be held. Idle clients otherwise keep a Go timer alive forever.
++func ensureXUDPSweepLocked() {
++	if len(XUDPManager.Map) == 0 || XUDPManager.sweepScheduled {
++		return
++	}
++	XUDPManager.sweepScheduled = true
++	XUDPManager.sweepTimer = time.AfterFunc(time.Minute, scheduleXUDPSweep)
++}
+ 
+ func scheduleXUDPSweep() {
+ 	sweepXUDP(time.Now())
+-	time.AfterFunc(time.Minute, scheduleXUDPSweep)
++	XUDPManager.Lock()
++	XUDPManager.sweepTimer = nil
++	XUDPManager.sweepScheduled = false
++	ensureXUDPSweepLocked()
++	XUDPManager.Unlock()
+ }
+ 
+ func sweepXUDP(now time.Time) {
+diff --git a/proxy/vless/multiplex/xudp.go b/proxy/vless/multiplex/xudp.go
+--- a/proxy/vless/multiplex/xudp.go
++++ b/proxy/vless/multiplex/xudp.go
+@@ -295,6 +295,7 @@
+ 		w.invalidateUnknownLocked(s.ID)
+ 		w.sessions[s.ID] = s
+ 		XUDPManager.Map[meta.GlobalID] = x
++		ensureXUDPSweepLocked()
+ 		x.binding, x.Expire = s, time.Time{}
+ 		w.scheduleLocked(s)
+ 		w.Unlock()
+diff --git a/proxy/vless/multiplex/hray_xudp_timer_test.go b/proxy/vless/multiplex/hray_xudp_timer_test.go
+new file mode 100644
+--- /dev/null
++++ b/proxy/vless/multiplex/hray_xudp_timer_test.go
+@@ -0,0 +1,43 @@
++package multiplex
++
++import (
++	"testing"
++	"time"
++)
++
++func TestHrayXUDPSweepIsLazy(t *testing.T) {
++	XUDPManager.Lock()
++	previousMap, previousScheduled, previousTimer := XUDPManager.Map, XUDPManager.sweepScheduled, XUDPManager.sweepTimer
++	XUDPManager.Map = make(map[[8]byte]*inboundFlow)
++	XUDPManager.sweepScheduled = false
++	XUDPManager.sweepTimer = nil
++	XUDPManager.Unlock()
++	t.Cleanup(func() {
++		XUDPManager.Lock()
++		if XUDPManager.sweepTimer != nil {
++			XUDPManager.sweepTimer.Stop()
++		}
++		XUDPManager.Map, XUDPManager.sweepScheduled, XUDPManager.sweepTimer = previousMap, previousScheduled, previousTimer
++		XUDPManager.Unlock()
++	})
++
++	XUDPManager.Lock()
++	ensureXUDPSweepLocked()
++	if XUDPManager.sweepScheduled || XUDPManager.sweepTimer != nil {
++		XUDPManager.Unlock()
++		t.Fatal("an empty XUDP table armed the cleanup timer")
++	}
++	XUDPManager.Map[[8]byte{1}] = &inboundFlow{Expire: time.Now().Add(time.Hour)}
++	ensureXUDPSweepLocked()
++	if !XUDPManager.sweepScheduled || XUDPManager.sweepTimer == nil {
++		XUDPManager.Unlock()
++		t.Fatal("an XUDP route did not arm cleanup")
++	}
++	first := XUDPManager.sweepTimer
++	ensureXUDPSweepLocked()
++	duplicate := XUDPManager.sweepTimer != first
++	XUDPManager.Unlock()
++	if duplicate {
++		t.Fatal("duplicate cleanup timer")
++	}
++}

@@ -52,7 +52,7 @@ class CoreDnsOptionsInstrumentedTest {
 
         val dns = config.getJSONObject("dns")
         assertTrue(dns.getBoolean("disableFallback"))
-        assertEquals("UseIP", dns.getString("queryStrategy"))
+        assertEquals("UseIPv4", dns.getString("queryStrategy"))
         val servers = dns.getJSONArray("servers")
         assertEquals(1, servers.length())
         assertEquals("tcp://9.9.9.9:5353", servers.getJSONObject(0).getString("address"))

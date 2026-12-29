@@ -64,7 +64,7 @@ private fun NetworkPreset.managedCore(core: CoreTrafficOptions): CoreTrafficOpti
         warmTelegramOnConnect = false,
         warmRefill = false,
         warmMedia = false,
-        icmpUdp443 = false,
+        icmpUdp443 = true,
         udpMux = false,
         fastDialBudget = false,
     )
@@ -84,7 +84,7 @@ private fun NetworkPreset.managedCore(core: CoreTrafficOptions): CoreTrafficOpti
         warmTelegramOnConnect = true,
         warmRefill = false,
         warmMedia = false,
-        icmpUdp443 = false,
+        icmpUdp443 = true,
         udpMux = false,
         fastDialBudget = true,
     )
@@ -103,7 +103,7 @@ private fun NetworkPreset.managedCore(core: CoreTrafficOptions): CoreTrafficOpti
         warmTelegramOnConnect = false,
         warmRefill = false,
         warmMedia = false,
-        icmpUdp443 = false,
+        icmpUdp443 = true,
         // Mux already carries XUDP; the separate UDP-mux toggle is disabled while Mux is on.
         udpMux = false,
         fastDialBudget = false,

@@ -1,3 +1,551 @@
+diff --git a/app/dns/hray_tcp_pool.go b/app/dns/hray_tcp_pool.go
+new file mode 100644
+--- /dev/null
++++ b/app/dns/hray_tcp_pool.go
+@@ -0,0 +1,103 @@
++package dns
++
++import (
++	"context"
++	"errors"
++	"net"
++	"sync"
++	"time"
++)
++
++// hrayDNSConnPool keeps a few idle TCP connections to the configured DNS
++// upstream. Plain VLESS previously opened a new stream and outer connection
++// for every A/AAAA lookup; reusing the stream for bursts avoids repeated TLS
++// handshakes while the short idle deadline releases the radio afterwards.
++type hrayDNSIdleConn struct {
++	conn  net.Conn
++	timer *time.Timer
++}
++
++type hrayDNSConnPool struct {
++	dial    func(context.Context) (net.Conn, error)
++	maxIdle int
++	idleTTL time.Duration
++
++	mu     sync.Mutex
++	closed bool
++	idle   []*hrayDNSIdleConn
++}
++
++var errHrayDNSPoolClosed = errors.New("dns tcp connection pool closed")
++
++func newHrayDNSConnPool(maxIdle int, idleTTL time.Duration, dial func(context.Context) (net.Conn, error)) *hrayDNSConnPool {
++	return &hrayDNSConnPool{dial: dial, maxIdle: maxIdle, idleTTL: idleTTL}
++}
++
++// acquire returns a pooled connection when available. The boolean reports
++// that the connection was reused and may be stale after an idle period.
++func (p *hrayDNSConnPool) acquire(ctx context.Context) (net.Conn, bool, error) {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return nil, false, errHrayDNSPoolClosed
++	}
++	if n := len(p.idle); n > 0 {
++		item := p.idle[n-1]
++		p.idle = p.idle[:n-1]
++		if item.timer != nil {
++			item.timer.Stop()
++		}
++		p.mu.Unlock()
++		return item.conn, true, nil
++	}
++	p.mu.Unlock()
++	conn, err := p.dial(ctx)
++	if err != nil {
++		return nil, false, err
++	}
++	return conn, false, nil
++}
++
++func (p *hrayDNSConnPool) release(conn net.Conn) {
++	p.mu.Lock()
++	if p.closed || len(p.idle) >= p.maxIdle {
++		p.mu.Unlock()
++		_ = conn.Close()
++		return
++	}
++	item := &hrayDNSIdleConn{conn: conn}
++	p.idle = append(p.idle, item)
++	item.timer = time.AfterFunc(p.idleTTL, func() { p.expire(item) })
++	p.mu.Unlock()
++}
++
++func (p *hrayDNSConnPool) expire(item *hrayDNSIdleConn) {
++	p.mu.Lock()
++	for i, candidate := range p.idle {
++		if candidate == item {
++			p.idle = append(p.idle[:i], p.idle[i+1:]...)
++			p.mu.Unlock()
++			_ = item.conn.Close()
++			return
++		}
++	}
++	p.mu.Unlock()
++}
++
++func (p *hrayDNSConnPool) Close() {
++	p.mu.Lock()
++	if p.closed {
++		p.mu.Unlock()
++		return
++	}
++	p.closed = true
++	idle := p.idle
++	p.idle = nil
++	p.mu.Unlock()
++	for _, item := range idle {
++		if item.timer != nil {
++			item.timer.Stop()
++		}
++		_ = item.conn.Close()
++	}
++}
+diff --git a/app/dns/hray_tcp_pool_test.go b/app/dns/hray_tcp_pool_test.go
+new file mode 100644
+--- /dev/null
++++ b/app/dns/hray_tcp_pool_test.go
+@@ -0,0 +1,191 @@
++package dns
++
++import (
++	"context"
++	"encoding/binary"
++	"io"
++	"net"
++	"net/url"
++	"testing"
++	"time"
++
++	dns_feature "github.com/xtls/xray-core/app/dns/types"
++	"golang.org/x/net/dns/dnsmessage"
++)
++
++func newPoolPipe(t *testing.T, dials *int) (*hrayDNSConnPool, net.Conn) {
++	t.Helper()
++	pool, server := net.Pipe()
++	return newHrayDNSConnPool(2, time.Minute, func(context.Context) (net.Conn, error) {
++		*dials++
++		return pool, nil
++	}), server
++}
++
++func TestHrayDNSPoolReusesIdleConnection(t *testing.T) {
++	dials := 0
++	pool, server := newPoolPipe(t, &dials)
++	defer server.Close()
++	defer pool.Close()
++	first, reused, err := pool.acquire(context.Background())
++	if err != nil || reused {
++		t.Fatalf("initial acquire: %v %v", reused, err)
++	}
++	pool.release(first)
++	second, reused, err := pool.acquire(context.Background())
++	if err != nil || !reused || second != first || dials != 1 {
++		t.Fatalf("second acquire: reused=%v dials=%d err=%v", reused, dials, err)
++	}
++	pool.release(second)
++	pool.Close()
++	if _, _, err := pool.acquire(context.Background()); err == nil {
++		t.Fatal("closed pool returned a connection")
++	}
++}
++
++func TestHrayDNSPoolCapsIdleAndExpires(t *testing.T) {
++	dials := 0
++	var servers []net.Conn
++	pool := newHrayDNSConnPool(2, 20*time.Millisecond, func(context.Context) (net.Conn, error) {
++		dials++
++		client, server := net.Pipe()
++		servers = append(servers, server)
++		return client, nil
++	})
++	defer func() {
++		pool.Close()
++		for _, server := range servers {
++			server.Close()
++		}
++	}()
++	var conns []net.Conn
++	for range 3 {
++		conn, _, err := pool.acquire(context.Background())
++		if err != nil {
++			t.Fatal(err)
++		}
++		conns = append(conns, conn)
++	}
++	for _, conn := range conns {
++		pool.release(conn)
++	}
++	pool.mu.Lock()
++	idle := len(pool.idle)
++	pool.mu.Unlock()
++	if idle != 2 || dials != 3 {
++		t.Fatalf("idle=%d dials=%d", idle, dials)
++	}
++	time.Sleep(80 * time.Millisecond)
++	conn, reused, err := pool.acquire(context.Background())
++	if err != nil || reused || dials != 4 {
++		t.Fatalf("expired acquire: reused=%v dials=%d err=%v", reused, dials, err)
++	}
++	pool.release(conn)
++}
++
++func hrayDNSAnswer(t *testing.T, query []byte) []byte {
++	t.Helper()
++	var parser dnsmessage.Parser
++	header, err := parser.Start(query)
++	if err != nil {
++		t.Fatal(err)
++	}
++	question, err := parser.Question()
++	if err != nil {
++		t.Fatal(err)
++	}
++	message := dnsmessage.Message{
++		Header:    dnsmessage.Header{ID: header.ID, Response: true, RecursionAvailable: true},
++		Questions: []dnsmessage.Question{question},
++		Answers: []dnsmessage.Resource{{
++			Header: dnsmessage.ResourceHeader{Name: question.Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
++			Body:   &dnsmessage.AResource{A: [4]byte{192, 0, 2, 1}},
++		}},
++	}
++	out, err := message.Pack()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return out
++}
++
++func runHrayDNSUpstream(t *testing.T, closeAfterEach bool) (string, <-chan struct{}) {
++	t.Helper()
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	accepted := make(chan struct{}, 16)
++	go func() {
++		for {
++			conn, err := ln.Accept()
++			if err != nil {
++				return
++			}
++			accepted <- struct{}{}
++			go func(conn net.Conn) {
++				defer conn.Close()
++				var header [2]byte
++				if _, err := io.ReadFull(conn, header[:]); err != nil {
++					return
++				}
++				query := make([]byte, binary.BigEndian.Uint16(header[:]))
++				if _, err := io.ReadFull(conn, query); err != nil {
++					return
++				}
++				answer := hrayDNSAnswer(t, query)
++				_, _ = conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(answer))), answer...))
++				if closeAfterEach {
++					return
++				}
++				for {
++					if _, err := io.ReadFull(conn, header[:]); err != nil {
++						return
++					}
++					query = make([]byte, binary.BigEndian.Uint16(header[:]))
++					if _, err := io.ReadFull(conn, query); err != nil {
++						return
++					}
++					answer = hrayDNSAnswer(t, query)
++					if _, err := conn.Write(append(binary.BigEndian.AppendUint16(nil, uint16(len(answer))), answer...)); err != nil {
++						return
++					}
++				}
++			}(conn)
++		}
++	}()
++	t.Cleanup(func() { ln.Close() })
++	return ln.Addr().String(), accepted
++}
++
++func TestHrayTCPNameServerReusesAndRetries(t *testing.T) {
++	for _, closeAfterEach := range []bool{false, true} {
++		address, accepted := runHrayDNSUpstream(t, closeAfterEach)
++		u, err := url.Parse("tcp+local://" + address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		server, err := NewTCPLocalNameServer(u, false, false, 0, nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, name := range []string{"one.test.", "two.test."} {
++			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++			ips, _, err := server.QueryIP(ctx, name, dns_feature.IPOption{IPv4Enable: true})
++			cancel()
++			if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("192.0.2.1")) {
++				t.Fatalf("close=%v query %s: %v %v", closeAfterEach, name, ips, err)
++			}
++		}
++		// One accept for a reused connection, two when the upstream closes the first.
++		time.Sleep(20 * time.Millisecond)
++		want := 1
++		if closeAfterEach {
++			want = 2
++		}
++		if len(accepted) != want {
++			t.Fatalf("close=%v accepted=%d want=%d", closeAfterEach, len(accepted), want)
++		}
++		server.Close()
++	}
++}
+diff --git a/app/dns/nameserver_tcp.go b/app/dns/nameserver_tcp.go
+--- a/app/dns/nameserver_tcp.go
++++ b/app/dns/nameserver_tcp.go
+@@ -1,16 +1,15 @@
+ package dns
+ 
+ import (
+-	"bytes"
+ 	"context"
+ 	"encoding/binary"
++	"io"
+ 	"net/url"
+ 	"sync/atomic"
+ 	"time"
+ 
+ 	dns_feature "github.com/xtls/xray-core/app/dns/types"
+ 	"github.com/xtls/xray-core/app/routing"
+-	"github.com/xtls/xray-core/common/buf"
+ 	"github.com/xtls/xray-core/common/errors"
+ 	"github.com/xtls/xray-core/common/net"
+ 	"github.com/xtls/xray-core/common/net/cnc"
+@@ -25,11 +24,15 @@
+ 	destination     *net.Destination
+ 	reqID           uint32
+ 	dial            func(context.Context) (net.Conn, error)
++	pool            *hrayDNSConnPool
+ 	clientIP        net.IP
+ }
+ 
+ // Close implements common.Closable.
+ func (s *TCPNameServer) Close() error {
++	if s.pool != nil {
++		s.pool.Close()
++	}
+ 	return s.cacheController.Close()
+ }
+ 
+@@ -56,6 +59,7 @@
+ 			cnc.ConnectionOutputMulti(link.Reader),
+ 		), nil
+ 	}
++	s.pool = newHrayDNSConnPool(4, 30*time.Second, s.dial)
+ 
+ 	errors.LogInfo(context.Background(), "DNS: created TCP client initialized for ", url.String())
+ 	return s, nil
+@@ -71,6 +75,7 @@
+ 	s.dial = func(ctx context.Context) (net.Conn, error) {
+ 		return internet.DialSystem(ctx, *s.destination, nil)
+ 	}
++	s.pool = newHrayDNSConnPool(4, 30*time.Second, s.dial)
+ 
+ 	errors.LogInfo(context.Background(), "DNS: created Local TCP client initialized for ", url.String())
+ 	return s, nil
+@@ -122,11 +127,9 @@
+ 	if err != nil {
+ 		errors.LogErrorInner(ctx, err, "failed to build dns query for ", fqdn)
+ 		if noResponseErrCh != nil {
+-			if option.IPv4Enable {
+-				noResponseErrCh <- err
+-			}
+-			if option.IPv6Enable {
+-				noResponseErrCh <- err
++			select {
++			case noResponseErrCh <- err:
++			default:
+ 			}
+ 		}
+ 		return
+@@ -141,106 +144,93 @@
+ 
+ 	for _, req := range reqs {
+ 		go func(r *dnsRequest) {
++			report := func(err error) {
++				errors.LogErrorInner(ctx, err, "failed to query DNS over TCP")
++				if noResponseErrCh != nil {
++					select {
++					case noResponseErrCh <- err:
++					default:
++					}
++				}
++			}
+ 			dnsCtx := ctx
+-
+ 			if inbound := session.InboundFromContext(ctx); inbound != nil {
+ 				dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
+ 			}
+-
+ 			dnsCtx = session.ContextWithContent(dnsCtx, &session.Content{
+ 				Protocol:       "dns",
+ 				SkipDNSResolve: true,
+ 			})
+-
+ 			var cancel context.CancelFunc
+ 			dnsCtx, cancel = context.WithDeadline(dnsCtx, deadline)
+ 			defer cancel()
+ 
+-			b, err := dns.PackMessage(r.msg)
++			packed, err := dns.PackMessage(r.msg)
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to pack dns query")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
++				report(err)
+ 				return
+ 			}
+-
+-			conn, err := s.dial(dnsCtx)
++			length := int(packed.Len())
++			wire := make([]byte, 2+length)
++			binary.BigEndian.PutUint16(wire, uint16(length))
++			copy(wire[2:], packed.Bytes())
++			packed.Release()
++
++			var response []byte
++			for attempt := 0; attempt < 2; attempt++ {
++				conn, reused, acquireErr := s.pool.acquire(dnsCtx)
++				if acquireErr != nil {
++					report(acquireErr)
++					return
++				}
++				cancelIO := context.AfterFunc(dnsCtx, func() {
++					_ = conn.SetDeadline(time.Now())
++				})
++				err = conn.SetDeadline(deadline)
++				if err == nil {
++					if _, err = conn.Write(wire); err == nil {
++						var header [2]byte
++						if _, err = io.ReadFull(conn, header[:]); err == nil {
++							size := int(binary.BigEndian.Uint16(header[:]))
++							if size == 0 {
++								err = errors.New("empty DNS over TCP response")
++							} else {
++								response = make([]byte, size)
++								_, err = io.ReadFull(conn, response)
++							}
++						}
++					}
++				}
++				if !cancelIO() {
++					_ = conn.Close()
++					if dnsCtx.Err() != nil {
++						err = dnsCtx.Err()
++					}
++					report(err)
++					return
++				}
++				if err != nil {
++					_ = conn.Close()
++					if reused && attempt == 0 && dnsCtx.Err() == nil {
++						continue
++					}
++					report(err)
++					return
++				}
++				if err = conn.SetDeadline(time.Time{}); err != nil {
++					_ = conn.Close()
++					report(err)
++					return
++				}
++				s.pool.release(conn)
++				break
++			}
++
++			rec, err := parseResponse(response)
+ 			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to dial namesever")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
++				report(err)
+ 				return
+ 			}
+-			defer conn.Close()
+-			dnsReqBuf := buf.New()
+-			err = binary.Write(dnsReqBuf, binary.BigEndian, uint16(b.Len()))
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "binary write failed")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			_, err = dnsReqBuf.Write(b.Bytes())
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "buffer write failed")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			b.Release()
+-
+-			_, err = conn.Write(dnsReqBuf.Bytes())
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to send query")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			dnsReqBuf.Release()
+-
+-			respBuf := buf.New()
+-			defer respBuf.Release()
+-			n, err := respBuf.ReadFullFrom(conn, 2)
+-			if err != nil && n == 0 {
+-				errors.LogErrorInner(ctx, err, "failed to read response length")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			var length uint16
+-			err = binary.Read(bytes.NewReader(respBuf.Bytes()), binary.BigEndian, &length)
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to parse response length")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-			respBuf.Clear()
+-			n, err = respBuf.ReadFullFrom(conn, int32(length))
+-			if err != nil && n == 0 {
+-				errors.LogErrorInner(ctx, err, "failed to read response length")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-
+-			rec, err := parseResponse(respBuf.Bytes())
+-			if err != nil {
+-				errors.LogErrorInner(ctx, err, "failed to parse DNS over TCP response")
+-				if noResponseErrCh != nil {
+-					noResponseErrCh <- err
+-				}
+-				return
+-			}
+-
+ 			s.cacheController.updateRecord(r, rec)
+ 		}(req)
+ 	}
 diff --git a/app/proxyman/outbound/handler.go b/app/proxyman/outbound/handler.go
 index 49bf0ce..4772db6 100644
 --- a/app/proxyman/outbound/handler.go
@@ -867,6 +1415,49 @@ index 3b89697..4631a80 100644
  			multiBuffer, err1 := timeoutReader.ReadMultiBufferTimeout(time.Millisecond * 500)
  			if err1 == nil {
  				if err := serverWriter.WriteMultiBuffer(multiBuffer); err != nil {
+diff --git a/transport/internet/hray_keepalive_test.go b/transport/internet/hray_keepalive_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/hray_keepalive_test.go
+@@ -0,0 +1,38 @@
++package internet
++
++import (
++	"testing"
++	"time"
++)
++
++func TestHrayTCPKeepAlive(t *testing.T) {
++	for _, sockopt := range []*SocketConfig{nil, {}} {
++		keepAlive, config, err := hrayTCPKeepAlive(sockopt)
++		if err != nil || keepAlive != 0 || !config.Enable ||
++			config.Idle != 120*time.Second || config.Interval != 60*time.Second || config.Count != -1 {
++			t.Fatalf("default keepalive: %v %#v %v", keepAlive, config, err)
++		}
++	}
++	for _, sockopt := range []*SocketConfig{
++		{TcpKeepAliveIdle: -1},
++		{TcpKeepAliveIdle: -1, TcpKeepAliveInterval: -1},
++	} {
++		keepAlive, config, err := hrayTCPKeepAlive(sockopt)
++		if err != nil || keepAlive >= 0 || config.Enable {
++			t.Fatalf("negative keepalive must be disabled: %v %#v %v", keepAlive, config, err)
++		}
++	}
++
++	keepAlive, config, err := hrayTCPKeepAlive(&SocketConfig{TcpKeepAliveIdle: 90})
++	if err != nil || keepAlive != 0 || !config.Enable ||
++		config.Idle != 90*time.Second || config.Interval != 45*time.Second || config.Count != -1 {
++		t.Fatalf("explicit idle: %v %#v %v", keepAlive, config, err)
++	}
++	_, config, err = hrayTCPKeepAlive(&SocketConfig{TcpKeepAliveIdle: 90, TcpKeepAliveInterval: 20})
++	if err != nil || !config.Enable || config.Idle != 90*time.Second || config.Interval != 20*time.Second {
++		t.Fatalf("explicit pair: %#v %v", config, err)
++	}
++	if _, _, err = hrayTCPKeepAlive(&SocketConfig{TcpKeepAliveIdle: -1, TcpKeepAliveInterval: 30}); err == nil {
++		t.Fatal("mixed disable and interval must fail")
++	}
++}
 diff --git a/transport/internet/raw/dialer.go b/transport/internet/raw/dialer.go
 index 5fdd346..9d3b2bd 100644
 --- a/transport/internet/raw/dialer.go
@@ -934,11 +1525,39 @@ index 358a5c5..82dfdee 100644
  		return nil, err
  	}
  	if config.Show {
+diff --git a/transport/internet/splithttp/dialer.go b/transport/internet/splithttp/dialer.go
+--- a/transport/internet/splithttp/dialer.go
++++ b/transport/internet/splithttp/dialer.go
+@@ -203,10 +203,6 @@
+ 		Browser:                http2.Chromium, // Until there is a Firefox one, whatever the fingerprint of TLS
+ 	}
+ 
+-	if keepAlivePeriod == 0 {
+-		httpConfig.ReadIdleTimeout = net.ChromeH2KeepAlivePeriod
+-	}
+-
+ 	var transport http.RoundTripper
+ 
+ 	switch httpVersion {
+@@ -232,12 +228,8 @@
+ 		if quicParams.MaxIdleTimeout == 0 {
+ 			quicConfig.MaxIdleTimeout = net.ConnIdleTimeout
+ 		}
+-		if quicParams.KeepAlivePeriod == 0 {
+-			if keepAlivePeriod == 0 {
+-				quicConfig.KeepAlivePeriod = net.QuicgoH3KeepAlivePeriod
+-			} else if keepAlivePeriod > 0 {
+-				quicConfig.KeepAlivePeriod = keepAlivePeriod
+-			}
++		if quicParams.KeepAlivePeriod == 0 && keepAlivePeriod > 0 {
++			quicConfig.KeepAlivePeriod = keepAlivePeriod
+ 		}
+ 		if quicParams.MaxIncomingStreams == 0 {
+ 			// these two are defaults of quic-go/http3. the default of quic-go (no
 diff --git a/transport/internet/system_dialer.go b/transport/internet/system_dialer.go
-index 6089803..4d5b980 100644
 --- a/transport/internet/system_dialer.go
 +++ b/transport/internet/system_dialer.go
-@@ -8,10 +8,9 @@ import (
+@@ -8,10 +8,9 @@
  	"syscall"
  	"time"
  
@@ -950,23 +1569,78 @@ index 6089803..4d5b980 100644
  	"github.com/xtls/xray-core/common/session"
  )
  
-@@ -27,8 +26,6 @@ type SystemDialer interface {
+@@ -27,8 +26,35 @@
  }
  
  type DefaultSystemDialer struct {
 -	dns dns.Client
 -	obm outbound.Manager
++}
++
++// Hray uses a quieter default than upstream Xray's Chrome-like 45 s probes.
++// Ordinary streams close after 120 s idle, while pooled transports can remain
++// for 300 s; one initial probe at 120 s protects pooled NAT mappings without
++// waking the radio every 45 s. A negative value keeps keepalive disabled.
++func hrayTCPKeepAlive(sockopt *SocketConfig) (time.Duration, net.KeepAliveConfig, error) {
++	if sockopt == nil || sockopt.TcpKeepAliveIdle == 0 && sockopt.TcpKeepAliveInterval == 0 {
++		return 0, net.KeepAliveConfig{Enable: true, Idle: 120 * time.Second, Interval: 60 * time.Second, Count: -1}, nil
++	}
++	if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
++		return 0, net.KeepAliveConfig{}, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: ", sockopt.TcpKeepAliveIdle, " ", sockopt.TcpKeepAliveInterval)
++	}
++	if sockopt.TcpKeepAliveIdle < 0 || sockopt.TcpKeepAliveInterval < 0 {
++		return -1, net.KeepAliveConfig{}, nil
++	}
++	config := net.KeepAliveConfig{
++		Enable:   true,
++		Idle:     45 * time.Second,
++		Interval: 45 * time.Second,
++		Count:    -1,
++	}
++	if sockopt.TcpKeepAliveIdle > 0 {
++		config.Idle = time.Duration(sockopt.TcpKeepAliveIdle) * time.Second
++	}
++	if sockopt.TcpKeepAliveInterval > 0 {
++		config.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
++	}
++	return 0, config, nil
  }
  
  func resolveSrcAddr(network net.Network, src net.Address) net.Addr {
-@@ -141,8 +138,12 @@ func (d *DefaultSystemDialer) Dial(ctx context.Context, src net.Address, dest ne
- 			keepAliveConfig.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
- 		}
+@@ -118,31 +144,16 @@
+ 			Dest:       destAddr,
+ 		}, nil
  	}
+-	// Chrome defaults
+-	keepAliveConfig := net.KeepAliveConfig{
+-		Enable:   true,
+-		Idle:     45 * time.Second,
+-		Interval: 45 * time.Second,
+-		Count:    -1,
+-	}
+-	keepAlive := time.Duration(0)
+-	if sockopt != nil {
+-		if sockopt.TcpKeepAliveIdle*sockopt.TcpKeepAliveInterval < 0 {
+-			return nil, errors.New("invalid TcpKeepAliveIdle or TcpKeepAliveInterval value: ", sockopt.TcpKeepAliveIdle, " ", sockopt.TcpKeepAliveInterval)
+-		}
+-		if sockopt.TcpKeepAliveIdle < 0 || sockopt.TcpKeepAliveInterval < 0 {
+-			keepAlive = -1
+-			keepAliveConfig.Enable = false
+-		}
+-		if sockopt.TcpKeepAliveIdle > 0 {
+-			keepAliveConfig.Idle = time.Duration(sockopt.TcpKeepAliveIdle) * time.Second
+-		}
+-		if sockopt.TcpKeepAliveInterval > 0 {
+-			keepAliveConfig.Interval = time.Duration(sockopt.TcpKeepAliveInterval) * time.Second
+-		}
++	keepAlive, keepAliveConfig, err := hrayTCPKeepAlive(sockopt)
++	if err != nil {
++		return nil, err
++	}
 +	dialTimeout := time.Second * 16
 +	if platform.NewEnvFlag("hray.dial.fast").GetValue(func() string { return "" }) == "true" {
 +		dialTimeout = time.Second * 6
-+	}
+ 	}
  	dialer := &net.Dialer{
 -		Timeout:         time.Second * 16,
 +		Timeout:         dialTimeout,

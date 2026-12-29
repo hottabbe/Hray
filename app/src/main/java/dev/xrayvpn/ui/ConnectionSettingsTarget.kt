@@ -172,7 +172,7 @@ private fun keepAlive(core: CoreTrafficOptions): String {
     fun time(value: Int) = if (value == 0) "авто" else "$value с"
     return when {
         core.tcpKeepAliveIdle < 0 || core.tcpKeepAliveInterval < 0 -> "Выключено"
-        core.tcpKeepAliveIdle == 0 && core.tcpKeepAliveInterval == 0 -> "Системный"
+        core.tcpKeepAliveIdle == 0 && core.tcpKeepAliveInterval == 0 -> "По умолчанию (120 / 60 с)"
         else -> "${time(core.tcpKeepAliveIdle)} / ${time(core.tcpKeepAliveInterval)}"
     }
 }
