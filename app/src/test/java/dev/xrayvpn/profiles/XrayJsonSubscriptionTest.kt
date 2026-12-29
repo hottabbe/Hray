@@ -150,6 +150,16 @@ class XrayJsonSubscriptionTest {
             config(outbound(stream = """$tls,"network":"chimera","chimeraSettings":{$values}""")),
         )
         val legacy = profiles("").single()
+        val standard = profiles(""""trafficProfile":"standard"""").single()
+        assertEquals(legacy.id, standard.id)
+        val chat = profiles(""""trafficProfile":"max-chat"""").single()
+        val feed = profiles(""""trafficProfile":"max-feed"""").single()
+        assertEquals(3, setOf(legacy.id, chat.id, feed.id).size)
+        val settings = requireNotNull(chat.chimeraSettings)
+        assertEquals("max-chat", settings.wireFields()["trafficProfile"])
+        assertEquals("max-feed", settings.wireFields(ChimeraTrafficProfile.MAX_FEED)["trafficProfile"])
+        assertFalse(settings.wireFields(ChimeraTrafficProfile.STANDARD).containsKey("trafficProfile"))
+        assertEquals(ChimeraTrafficProfile.MAX_CHAT, settings.trafficProfile)
         val disabled = profiles(
             """"openTimeoutMs":0,"reuseTimeoutMs":0,"tcpNotSentLowat":0,"breakerPipeline":false""",
         ).single()
@@ -170,6 +180,7 @@ class XrayJsonSubscriptionTest {
             """"reuseTimeoutMs":499""", """"reuseTimeoutMs":60001""", """"reuseTimeoutMs":null""",
             """"openTimeoutMs":1000,"reuseTimeoutMs":1000""", """"tcpNotSentLowat":4095""",
             """"tcpNotSentLowat":262145""", """"tcpNotSentLowat":4096.0""", """"breakerPipeline":1""",
+            """"trafficProfile":"custom"""", """"trafficProfile":true""", """"trafficProfile":null""",
         )) assertTrue(invalid, profiles(invalid).isEmpty())
     }
 

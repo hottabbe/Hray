@@ -354,6 +354,7 @@ internal object XrayJsonSubscription {
         }
         val options = mutableMapOf("type" to network, "security" to
             if (network in setOf("kcp", "mkcp")) security.ifEmpty { "none" } else security)
+        var tls13Tunnel = false
         when (network) {
             "kcp", "mkcp" -> {
                 checkSupported(security != "reality")
@@ -446,10 +447,13 @@ internal object XrayJsonSubscription {
                 } ?: ChimeraSettings()
                 options["host"] = settings.host
                 options["path"] = settings.path
+                tls13Tunnel = settings.tls13Tunnel
                 val tls = obj("tlsSettings")
-                val resume = tls == null || "enableSessionResumption" !in tls.fields ||
+                val resume = if (tls != null && "enableSessionResumption" in tls.fields) {
                     tls.bool("enableSessionResumption")
+                } else settings.enableSessionResumption
                 checkSupported(settings.route12?.resumeOnly != true || resume)
+                checkSupported(!settings.tls13Tunnel || !resume)
                 readChimeraSettings(settings.copy(enableSessionResumption = resume))
             }
             "grpc" -> {
@@ -481,7 +485,10 @@ internal object XrayJsonSubscription {
         }
         if (security == "tls") {
             params?.apply {
-                only("serverName", "fingerprint", "alpn", "allowInsecure", "enableSessionResumption")
+                only("serverName", "fingerprint", "alpn", "allowInsecure", "enableSessionResumption", "minVersion", "maxVersion")
+                for (name in listOf("minVersion", "maxVersion")) {
+                    if (name in fields) checkSupported(tls13Tunnel && string(name) == "1.3")
+                }
                 checkSupported(network == "chimera" || "enableSessionResumption" !in fields)
                 if (bool("allowInsecure")) throw RejectedSection(Rejection.SECURITY)
                 options["sni"] = ipLiteral(string("serverName"))

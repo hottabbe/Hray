@@ -77,6 +77,9 @@ internal data class CoreTrafficOptions(
 
 internal fun VlessProfile.validateChimeraProfile() {
     if (transport != VlessTransport.CHIMERA) return
+    if (chimeraSettings?.tls13Tunnel == true && (alpn.isNotEmpty() || fingerprint.isNotEmpty())) {
+        throw ChimeraProfileIncompatible("для tls13-full нужны пустые ALPN и отпечаток TLS")
+    }
     if (security != "tls" || flow.isNotEmpty() || alpn.any { it != "h2" }) {
         throw ChimeraProfileIncompatible("транспорт chimera требует TLS и HTTP/2 без Vision")
     }

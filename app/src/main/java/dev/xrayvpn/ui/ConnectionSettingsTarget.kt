@@ -2,12 +2,14 @@ package dev.xrayvpn.ui
 
 import dev.xrayvpn.profiles.ChimeraMode
 import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.SubscriptionFragment
 import dev.xrayvpn.profiles.UserRouteRule
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessSourceFormat
 import dev.xrayvpn.profiles.VlessTransport
 import dev.xrayvpn.profiles.XhttpSettings
+import dev.xrayvpn.profiles.chimeraBreakerConfigured
 import dev.xrayvpn.profiles.chimeraMode
 import dev.xrayvpn.profiles.chimeraOuterProfile
 import dev.xrayvpn.storage.TrafficSettings
@@ -39,6 +41,9 @@ internal class ConnectionSettingsTarget(
     val transport = primary?.transport
     val requiredSniffing = profile?.requiredSniffing(userRules)
     private val targets = if (profile == null) profiles else listOf(profile)
+    val hasChimera = targets.any { it.chimeraMode != null }
+    val importedTraffic = relay?.let { it.chimeraSettings?.trafficProfile ?: ChimeraTrafficProfile.STANDARD }
+    val breakerActive = relay != null && (autoBreaker || relay.chimeraBreakerConfigured)
     val tlsFingerprint = targets.any { it.primaryHop.supportsFingerprint("tls") }
     val realityFingerprint = targets.any { it.primaryHop.supportsFingerprint("reality") }
     val providerFragment = targets.any { it.subscriptionPlan?.nodes?.any { node -> node.fragment != null } == true }
@@ -110,20 +115,23 @@ internal class ConnectionSettingsTarget(
         val outer = relay ?: return@buildList
         val chimera = outer.chimeraSettings ?: ChimeraSettings()
         val mode = if (autoBreaker) ChimeraSettings.BREAKER_MODE else chimera.mode.ifEmpty { "stream-one" }
-        val breaker = mode == ChimeraSettings.BREAKER_MODE
         add("Режим" to mode)
-        add("Обход 16 КБ" to if (autoBreaker) "Включено автоматически" else flag(breaker))
+        add("Обход 16 КБ" to if (autoBreaker) "Включено автоматически" else flag(breakerActive))
         add((if (profile?.chimeraMode == ChimeraMode.A2) "Внешний порт" else "Порт") to outer.port.toString())
-        add("Версии TLS" to if (outer.allowsChimeraTls13) "1.2–1.3" else "Только 1.2")
+        add("Версии TLS" to when {
+            chimera.tls13Tunnel -> "Только 1.3"
+            outer.allowsChimeraTls13 -> "1.2–1.3"
+            else -> "Только 1.2"
+        })
         add("SNI" to outer.visibleName(outer.serverName))
-        add("ALPN" to "h2")
-        add("Отпечаток TLS" to outer.clientHello(advanced, primary = direct))
+        add("ALPN" to if (chimera.tls13Tunnel) "Не передаётся" else "h2")
+        add("Отпечаток TLS" to outer.clientHello(advanced, primary = direct).ifEmpty { "Chimera TLS 1.3" })
         add("Host" to outer.visibleName(chimera.host.ifEmpty { outer.transportHost.ifEmpty { outer.serverName } }))
         add("Токен доступа" to if (chimera.bearerToken.isNotEmpty()) "Задан" else "Не задан")
         add("Возобновление TLS" to flag(chimera.enableSessionResumption))
         val headerLimit = chimera.maxHeaderBytes.takeIf { it > 0 } ?: 262_144
         add("Лимит заголовков" to "$headerLimit Б")
-        if (breaker) {
+        if (breakerActive) {
             add("Конвейер 16 КБ" to flag(chimera.breakerPipeline))
         } else {
             if (chimera.openTimeoutMs > 0) add("Открытие соединения" to "${chimera.openTimeoutMs} мс")
@@ -134,8 +142,8 @@ internal class ConnectionSettingsTarget(
         add("route12" to if (route == null) "Выключено" else "v${route.version} · ${route.direct.ifEmpty { "full-or-resume" }}")
         if (route != null) {
             add("SNI route12" to outer.visibleName(route.sni))
-            add("Предложение TLS" to route.offer.ifEmpty { "browser" })
-            add("Совпадение имён" to flag(route.requireSameName || route.resumeOnly))
+            if (!route.tls13Full) add("Предложение TLS" to route.offer.ifEmpty { "browser" })
+            add("Совпадение имён" to flag(route.bindsName))
             if (route.resumeOnly) {
                 add("Порт bootstrap" to route.bootstrapPort.toString())
                 if (route.ticketMaxUses > 0) add("Использований билета" to route.ticketMaxUses.toString())
@@ -144,6 +152,13 @@ internal class ConnectionSettingsTarget(
         }
     }
 }
+
+internal val ChimeraTrafficProfile.title: String
+    get() = when (this) {
+        ChimeraTrafficProfile.STANDARD -> "Стандартный"
+        ChimeraTrafficProfile.MAX_CHAT -> "MAX · Чат"
+        ChimeraTrafficProfile.MAX_FEED -> "MAX · Лента"
+    }
 
 private val VlessProfile.usesTcp: Boolean
     get() = transport != VlessTransport.MKCP && !(transport == VlessTransport.XHTTP && alpn == listOf("h3"))

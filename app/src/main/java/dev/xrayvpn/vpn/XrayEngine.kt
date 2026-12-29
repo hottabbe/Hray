@@ -6,6 +6,8 @@ import android.net.InetAddresses
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
+import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import libXray.DialerController
 import libXray.LibXray
 import libXray.ProcessFinder
@@ -237,8 +239,8 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
     val udpMux = (mux?.optInt("xudpMaxInnerConns") ?: 0) > 0
     val keepalive = stream?.optJSONObject("sockopt")
     val dialerTag = keepalive?.optString("dialerProxy").orEmpty()
-    val relay = if (dialerTag.isEmpty()) stream else
-        vless.firstOrNull { it.optString("tag") == dialerTag }?.optJSONObject("streamSettings")
+    val relay = outerChimera()?.optJSONObject("streamSettings")
+    val settings = relay?.optJSONObject("chimeraSettings")
     val chimera = when {
         relay?.optString("network") != "chimera" -> JournalChimera.Off
         dialerTag.isNotEmpty() -> JournalChimera.A2
@@ -302,5 +304,8 @@ private fun JSONObject.journalCoreSettings(tunedAppCount: Int): TunnelJournalEve
         },
         telegramWarm = vless.any { it.optString("tag") == TELEGRAM_WARM_TAG },
         chimera = chimera,
+        chimeraTraffic = ChimeraTrafficProfile.fromWire(settings?.optString("trafficProfile")) ?: ChimeraTrafficProfile.STANDARD,
+        chimeraBreaker = settings?.optString("mode") == ChimeraSettings.BREAKER_MODE,
+        chimeraTls13Full = settings?.optJSONObject("route12")?.optString("direct") == "tls13-full",
     )
 }

@@ -1,6 +1,7 @@
 package dev.xrayvpn.storage
 
 import android.content.Context
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.XhttpSettings
 import dev.xrayvpn.profiles.MkcpSettings
@@ -107,6 +108,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             httpUpgradePath = prefs.getString("httpUpgradePath", null).orEmpty(),
             tlsFingerprint = prefs.getString("tlsFingerprint", null).orEmpty(),
             realityFingerprint = prefs.getString("realityFingerprint", null).orEmpty(),
+            chimeraTrafficProfile = ChimeraTrafficProfile.fromWire(prefs.getString("chimeraTrafficProfile", null)),
             httpUpgradeEarlyData = prefs.getInt("earlyData", 0),
             useSubscriptionFragment = prefs.getBoolean("useSubscriptionFragment", true),
             xhttp = XhttpSettings(
@@ -215,6 +217,7 @@ internal class TrafficSettingsStore(context: Context, prefsName: String = "traff
             .putString("httpUpgradePath", advanced.httpUpgradePath)
             .putString("tlsFingerprint", advanced.tlsFingerprint)
             .putString("realityFingerprint", advanced.realityFingerprint)
+            .putString("chimeraTrafficProfile", advanced.chimeraTrafficProfile?.wireName)
             .putInt("earlyData", advanced.httpUpgradeEarlyData)
             .putString("xhMode", advanced.xhttp.mode)
             .putString("xhPaddingBytes", advanced.xhttp.xPaddingBytes)

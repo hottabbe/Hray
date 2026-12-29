@@ -1,7 +1,9 @@
 # Xray compatibility on Android
 
-This guide covers Hray 1.2.4 and the Xray-core revision embedded in
-`app/libs/libXray.aar` (see the [native build](../native/README.md)). A
+This guide covers the Android importer and the patched Xray-core embedded in
+`app/libs/libXray.aar` on `main` (see the [native build](../native/README.md)).
+Chimera traffic presets and Route12 `tls13-full` were added **after**
+[v1.2.4](https://github.com/hottabbe/Hray/blob/v1.2.4/docs/XRAY_COMPATIBILITY.md). A
 feature in Xray-core is not automatically an Hray setting or an importable field.
 
 With Xray-core 26.12.22, Hray generates flat VLESS `settings` and, when needed,
@@ -34,10 +36,44 @@ sorting stays within each section. Other incomplete records remain visible
 as rejected profiles. If strict import fails, supported cases offer an
 explicit [Import nodes only retry](SUBSCRIPTION_REFRESH.md#importing-links).
 
-Chimera uses `network: "chimera"` and `chimeraSettings` on the outer hop.
 The Android importer accepts `auto`, `packet-up`, `stream-up` and `stream-one`
 for `xhttp` / `splithttp`. It rejects nonempty XHTTP headers and the
 `chimera-16kb` mode rather than importing a profile without its credentials.
+
+## Chimera traffic presets
+
+Set `network: "chimera"` on the outer hop. The optional
+`chimeraSettings.trafficProfile` selects a connection policy in `stream-one`.
+See [subscription compatibility and identity](SUBSCRIPTION_REFRESH.md#chimera-subscriptions)
+before adding the field to a feed shared with older clients.
+
+| Preset | Data connections | Periodic checks |
+| --- | --- | --- |
+| Omitted or `standard` | Normal HTTP/2 pooling | Off |
+| `max-chat` | One shared data connection | One separate TLS connection |
+| `max-feed` | One primary and up to three more as demand grows; extras expire after 5 s idle | One separate TLS connection for the entire pool |
+
+After the first successful stream, a check runs immediately and every 29 s.
+When the control connection fails, the client leaves active streams alone and
+retries after 29 s. Five minutes without streams or stopping the outbound
+ends the checks. `chimera-16kb` suspends the policy, including when activated
+automatically. Returning to `stream-one` restores the selection.
+
+| Outer route | TLS and ALPN | Check with a MAX preset |
+| --- | --- | --- |
+| No Route12 | TLS 1.2, or 1.2–1.3 with `chimeraSettings.tls13: true`; `h2` | HTTP/2 PING |
+| Route12 `full-or-resume` or `resume-only` | TLS 1.2, `h2` | HTTP/2 PING |
+| Route12 `tls13-full` | Verified TLS 1.3 only, no ALPN, no resumption | Encrypted challenge and receipt (46/32-byte TLS records) when negotiated; separate HTTP/2 PING on earlier `tls13-full` listeners |
+
+For `tls13-full`, set `chimeraSettings.route12.direct` on the client and
+`routes[].direct` on the dispatcher. The server uses `chimeraSettings.tls13Tunnel: true`
+on its dedicated inbound. Keep the SNI, verified DNS name and authority host
+identical. Supply a Bearer token. Omit `fingerprint`, `alpn`, the TLS 1.2
+`offer` and bootstrap/ticket fields. Hray infers TLS 1.3 and disables
+resumption; if supplied, both version bounds must be `"1.3"` and
+`enableSessionResumption` must be `false`. A failed TLS check never triggers
+a downgrade. [Client template](chimera-relay/hray-route12-tls13.json.template) ·
+[Setup and upgrades](CHIMERA_TLS13_SETUP.md).
 
 ## Import details and limits
 

@@ -22,3 +22,23 @@ format; see [Xray compatibility](XRAY_COMPATIBILITY.md).
 Supported wrappers include `happ://add/`, `v2raytun://import/`, `streisand://import/`, `hiddify://import/`, `hiddify://install-config?url=`, `v2rayng://install-config?url=` / `install-sub?url=`, `sing-box://import-remote-profile?url=`, and `exclave://subscription?url=`. Encode the entire inner URL in a `url=` parameter when it contains its own query parameters. Wrapper support does not add new configuration formats or protocols; encrypted client-specific links are not supported.
 
 If strict import rejects a downloaded Xray JSON profile because of DNS, inbound or routing settings, the dialog offers an explicit **Import nodes only** retry. This mode replaces those sections with Hray's own behavior; provider DNS resolvers, custom routes and local listeners are not applied. Outbound and transport validation still applies, including to any chained VLESS nodes or fragmentation. The chosen mode is stored per subscription and reused on manual and background refresh.
+
+## Chimera subscriptions
+
+Use Xray JSON for Chimera credentials and Route12. Set
+`streamSettings.chimeraSettings.trafficProfile` on the **outer** VLESS
+outbound (`relay` in A2). The values are `standard`, `max-chat` and
+`max-feed`. Unknown values, `null` and non-strings are rejected.
+
+- **Mixed client versions:** keep the existing profile and omit
+  `trafficProfile`. Hray `v1.2.4` rejects the new field, including an explicit
+  `standard`. New clients can select presets locally. Publish a separate
+  [TLS 1.3 profile](CHIMERA_TLS13_SETUP.md) for clients that support `tls13-full`.
+- **Profile identity:** on new clients, an omitted field and `standard`
+  produce the same identity. A provider-supplied `max-chat` or `max-feed`
+  distinguishes otherwise identical nodes. Switching the preset in the UI
+  retains the node ID and leaves the downloaded profile intact.
+- **Local overrides:** a server can override the subscription default, use
+  the imported value («Из профиля») or force `standard`. Reconnect to apply.
+  These settings affect the [Chimera transport](XRAY_COMPATIBILITY.md#chimera-traffic-presets);
+  they do not change the subscription request's User-Agent, HWID or refresh schedule.

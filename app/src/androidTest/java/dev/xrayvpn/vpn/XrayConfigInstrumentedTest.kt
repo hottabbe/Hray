@@ -1,6 +1,8 @@
 package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
+import dev.xrayvpn.profiles.Route12Settings
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MkcpSettings
@@ -54,6 +56,7 @@ class XrayConfigInstrumentedTest {
         val rich = relayStream.getJSONObject("chimeraSettings")
         assertEquals("stream-one", rich.getString("mode"))
         assertEquals("test-credential", rich.getString("token"))
+        assertFalse(rich.has("trafficProfile"))
 
         val withoutVision = SubscriptionParser.parse(
             body.replace(""","flow":"xtls-rprx-vision"""", ""),
@@ -77,7 +80,8 @@ class XrayConfigInstrumentedTest {
         assertEquals("/api/stream/?site=1", breakerRelay.getString("path"))
         assertEquals("chimera-16kb", breakerRelay.getString("mode"))
         val running = CoreConfig(
-            XrayConfig.create(withoutVision, chimeraAutoBreaker = true),
+            XrayConfig.create(withoutVision, chimeraAutoBreaker = true,
+                advanced = XrayAdvancedOptions(chimeraTrafficProfile = ChimeraTrafficProfile.MAX_FEED)),
             AutoChimeraBreaker(withoutVision.id, autoProbeTarget(withoutVision), enabled = true),
         )
         val disabled = requireNotNull(running.withAutoChimeraBreaker(false))
@@ -86,6 +90,7 @@ class XrayConfigInstrumentedTest {
             .getJSONObject("chimeraSettings")
         assertEquals(edge.toString(), disabledOutbounds.getJSONObject(0).getJSONObject("streamSettings").toString())
         assertEquals("stream-one", disabledRelay.getString("mode"))
+        assertEquals("max-feed", disabledRelay.getString("trafficProfile"))
         assertEquals("/api/stream/?site=1", disabledRelay.getString("path"))
         assertFalse(requireNotNull(disabled.breaker).enabled)
         val plan = requireNotNull(profile.subscriptionPlan)
@@ -95,6 +100,30 @@ class XrayConfigInstrumentedTest {
         assertThrows(ChimeraProfileIncompatible::class.java) {
             XrayConfig.create(profile.withSubscriptionPlan(profile.id, invalidPlan))
         }
+    }
+
+    @Test
+    fun tls13RouteDoesNotInheritBrowserAlpnOrFingerprint() {
+        val endpoint = profile.copy(
+            transport = VlessTransport.CHIMERA, serverName = "relay.example", fingerprint = "", alpn = emptyList(),
+            chimeraSettings = ChimeraSettings(
+                host = "relay.example", bearerToken = "test-only", allowTls13 = true,
+                route12 = Route12Settings(sni = "relay.example", key = "11".repeat(32), direct = "tls13-full"),
+                trafficProfile = ChimeraTrafficProfile.MAX_CHAT,
+            ),
+        )
+        fun stream(preset: ChimeraTrafficProfile?) = JSONObject(XrayConfig.create(
+            endpoint, advanced = XrayAdvancedOptions(tlsFingerprint = "chrome", chimeraTrafficProfile = preset),
+        )).proxy().getJSONObject("streamSettings")
+        val tls = stream(null).getJSONObject("tlsSettings")
+        assertEquals("1.3", tls.getString("minVersion"))
+        assertEquals("1.3", tls.getString("maxVersion"))
+        assertFalse(tls.getBoolean("enableSessionResumption"))
+        assertFalse(tls.has("alpn") || tls.has("fingerprint"))
+        assertEquals("max-chat", stream(null).getJSONObject("chimeraSettings").getString("trafficProfile"))
+        val standard = stream(ChimeraTrafficProfile.STANDARD).getJSONObject("chimeraSettings")
+        assertFalse(standard.has("trafficProfile"))
+        assertEquals("tls13-full", standard.getJSONObject("route12").getString("direct"))
     }
 
     @Test

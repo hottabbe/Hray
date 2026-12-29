@@ -54,10 +54,10 @@ index 79c6d42..7f319d9 100644
  	"hysteria":       {NewConfig: hysteria.NewConfig, NewDialer: hysteria.NewDialer, Listen: hysteria.Listen},
 diff --git a/infra/conf/hray_chimera_transport_test.go b/infra/conf/hray_chimera_transport_test.go
 new file mode 100644
-index 0000000..759f2a2
+index 0000000..68d3167
 --- /dev/null
 +++ b/infra/conf/hray_chimera_transport_test.go
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,306 @@
 +package conf
 +
 +import (
@@ -70,7 +70,7 @@ index 0000000..759f2a2
 +)
 +
 +func TestHrayChimeraNetworkOptions(t *testing.T) {
-+	const profile = `{"openTimeoutMs":15000,"reuseTimeoutMs":3000,"tcpNotSentLowat":16384,"breakerPipeline":true}`
++	const profile = `{"openTimeoutMs":15000,"reuseTimeoutMs":3000,"tcpNotSentLowat":16384,"breakerPipeline":true,"trafficProfile":"max-feed"}`
 +	var c ChimeraConfig
 +	if err := json.Unmarshal([]byte(profile), &c); err != nil {
 +		t.Fatal(err)
@@ -80,13 +80,14 @@ index 0000000..759f2a2
 +		t.Fatal(err)
 +	}
 +	got := msg.(*chimera.Config)
-+	if got.OpenTimeoutMs != 15000 || got.ReuseTimeoutMs != 3000 || got.TcpNotSentLowat != 16384 || !got.BreakerPipeline {
++	if got.OpenTimeoutMs != 15000 || got.ReuseTimeoutMs != 3000 || got.TcpNotSentLowat != 16384 || !got.BreakerPipeline || got.TrafficProfile != "max-feed" {
 +		t.Fatalf("profile tuning lost: %v", got)
 +	}
 +	for _, invalid := range []string{
 +		`{"openTimeoutMs":999}`, `{"openTimeoutMs":120001}`, `{"openTimeoutMs":1000,"reuseTimeoutMs":1000}`,
 +		`{"reuseTimeoutMs":499}`, `{"reuseTimeoutMs":60001}`, `{"tcpNotSentLowat":4095}`,
 +		`{"tcpNotSentLowat":262145}`, `{"tcpNotSentLowat":-1}`, `{"breakerPipeline":"true"}`,
++		`{"trafficProfile":"custom"}`, `{"trafficProfile":1}`, `{"tls13Tunnel":true}`,
 +	} {
 +		var bad ChimeraConfig
 +		if json.Unmarshal([]byte(invalid), &bad) == nil {
@@ -94,6 +95,64 @@ index 0000000..759f2a2
 +				t.Errorf("accepted %s", invalid)
 +			}
 +		}
++	}
++}
++
++func TestHrayRoute12TLS13Policy(t *testing.T) {
++	const profile = `{"network":"chimera","security":"tls",
++		"tlsSettings":{"serverName":"entry.test","minVersion":"1.3","maxVersion":"1.3","enableSessionResumption":false},
++		"chimeraSettings":{"host":"entry.test","token":"fixture","trafficProfile":"max-chat",
++			"route12":{"version":1,"sni":"entry.test","key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","direct":"tls13-full"}}}`
++	for _, test := range []string{"valid", "host", "name", "alpn", "fingerprint", "version", "ticket", "token", "listener", "offer", "bootstrap", "log"} {
++		t.Run(test, func(t *testing.T) {
++			var stream StreamConfig
++			if err := json.Unmarshal([]byte(profile), &stream); err != nil {
++				t.Fatal(err)
++			}
++			c, tc := stream.ChimeraSettings, stream.TLSSettings
++			switch test {
++			case "host":
++				c.Host = "other.test"
++			case "name":
++				tc.ServerName = "other.test"
++			case "alpn":
++				tc.ALPN = &StringList{"h2"}
++			case "fingerprint":
++				tc.Fingerprint = "yandex"
++			case "version":
++				tc.MinVersion = "1.2"
++			case "ticket":
++				tc.EnableSessionResumption = true
++			case "token":
++				c.Token = ""
++			case "listener":
++				c.TLS13Tunnel = true
++			case "offer":
++				c.Route12.Offer = "browser"
++			case "bootstrap":
++				c.Route12.BootstrapPort = 8443
++			case "log":
++				tc.MasterKeyLog = "forbidden"
++			}
++			built, err := stream.Build()
++			if test != "valid" {
++				if err == nil {
++					t.Fatal("accepted inconsistent TLS 1.3 policy")
++				}
++				return
++			}
++			if err != nil {
++				t.Fatal(err)
++			}
++			settings, err := built.GetEffectiveSecuritySettings()
++			if err != nil {
++				t.Fatal(err)
++			}
++			got := settings.(*xraytls.Config)
++			if got.Fingerprint != "" || got.EnableSessionResumption || len(got.NextProtocol) != 0 {
++				t.Fatal("unexpected TLS defaults")
++			}
++		})
 +	}
 +}
 +
@@ -307,10 +366,10 @@ index 0000000..759f2a2
 +}
 diff --git a/infra/conf/transport_chimera.go b/infra/conf/transport_chimera.go
 new file mode 100644
-index 0000000..951e48c
+index 0000000..1d672a7
 --- /dev/null
 +++ b/infra/conf/transport_chimera.go
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,120 @@
 +package conf
 +
 +import (
@@ -354,6 +413,8 @@ index 0000000..951e48c
 +	ReuseTimeoutMs  uint32            `json:"reuseTimeoutMs"`
 +	TcpNotSentLowat uint32            `json:"tcpNotSentLowat"`
 +	BreakerPipeline bool              `json:"breakerPipeline"`
++	TrafficProfile  string            `json:"trafficProfile"`
++	TLS13Tunnel     bool              `json:"tls13Tunnel"`
 +}
 +
 +// Build implements Buildable.
@@ -374,6 +435,8 @@ index 0000000..951e48c
 +		ReuseTimeoutMs:  c.ReuseTimeoutMs,
 +		TcpNotSentLowat: c.TcpNotSentLowat,
 +		BreakerPipeline: c.BreakerPipeline,
++		TrafficProfile:  c.TrafficProfile,
++		Tls13Tunnel:     c.TLS13Tunnel,
 +	}
 +	if c.Route12 != nil {
 +		config.Route12 = &chimera.Route12{
@@ -397,6 +460,20 @@ index 0000000..951e48c
 +
 +func (c *ChimeraConfig) validateTLS(security string, tls *TLSConfig) error {
 +	r := c.Route12
++	if c.TLS13Tunnel || r != nil && r.Direct == chimera.RouteTLS13Full {
++		if !strings.EqualFold(security, "tls") || tls == nil || tls.AllowInsecure ||
++			tls.MinVersion != "1.3" || tls.MaxVersion != "1.3" || tls.EnableSessionResumption ||
++			tls.Fingerprint != "" || (tls.ALPN != nil && len(*tls.ALPN) != 0) ||
++			tls.VerifyPeerCertByName != "" || tls.PinnedPeerCertSha256 != "" ||
++			tls.ECHConfigList != "" || tls.ECHServerKeys != "" ||
++			(tls.MasterKeyLog != "" && tls.MasterKeyLog != "none") {
++			return errors.New("chimera: dedicated TLS 1.3 tunnel requires verified, full TLS 1.3 without ALPN or fingerprint")
++		}
++		if r != nil {
++			return chimera.CheckRoute12Identity(r.Sni, tls.ServerName, c.Host, false, false)
++		}
++		return nil
++	}
 +	if r == nil || (!r.RequireSameName && r.Direct != "resume-only") {
 +		return nil
 +	}
@@ -1521,12 +1598,350 @@ index 0000000..3fd17b1
 +		t.Fatalf("GET differs: %d %q vs %d %q", status3, body3, status, body)
 +	}
 +}
+diff --git a/transport/internet/chimera/companion.go b/transport/internet/chimera/companion.go
+new file mode 100644
+index 0000000..62d0276
+--- /dev/null
++++ b/transport/internet/chimera/companion.go
+@@ -0,0 +1,159 @@
++package chimera
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/subtle"
++	"crypto/tls"
++	"encoding/binary"
++	"errors"
++	"io"
++	"net"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	chimerah2 "golang.org/x/net/http2/chimera"
++)
++
++const (
++	companionHeader   = "Chimera-Companion"
++	companionVersion  = 1
++	companionInterval = 29 * time.Second
++	companionTimeout  = 10 * time.Second
++)
++
++// Independently dial the same verified destination. Only the TLS dialer
++// (including its ticket budget) is shared, never an HTTP/2 connection.
++// On failure wait a whole interval; user streams never observe the error.
++func runCompanion(ctx context.Context, tr *chimerah2.Transport, token string) {
++	for ctx.Err() == nil {
++		dialCtx, cancel := context.WithTimeout(ctx, companionTimeout)
++		conn, err := tr.DialTLSContext(dialCtx, "tcp", "", tr.TLSClientConfig)
++		cancel()
++		if err == nil {
++			keepCompanion(ctx, conn, tr, token)
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(companionInterval):
++		}
++	}
++}
++
++func keepCompanion(ctx context.Context, conn net.Conn, tr *chimerah2.Transport, token string) {
++	defer conn.Close()
++	stop := context.AfterFunc(ctx, func() { conn.Close() })
++	defer stop()
++	var export exporter
++	var legacy *chimerah2.ClientConn
++	if token != "" {
++		c, ok := conn.(*utls.UConn)
++		if !ok {
++			return
++		}
++		state := c.ConnectionState()
++		if !state.HandshakeComplete || state.Version != tls.VersionTLS13 || state.NegotiatedProtocol != "" {
++			return
++		}
++		export = state.ExportKeyingMaterial
++	} else {
++		// Older relays only understand HTTP/2. Keep PING off the data
++		// sockets too, without opening a POST or using a VLESS identity.
++		if err := conn.SetDeadline(time.Now().Add(companionTimeout)); err != nil {
++			return
++		}
++		h2 := &chimerah2.Transport{Route12: tr.Route12, MaxHeaderListSize: tr.MaxHeaderListSize}
++		var err error
++		legacy, err = h2.NewClientConn(conn)
++		if err != nil {
++			return
++		}
++		defer legacy.Close()
++	}
++	ticker := time.NewTicker(companionInterval)
++	defer ticker.Stop()
++	for round := uint64(1); ctx.Err() == nil; round++ {
++		if err := conn.SetDeadline(time.Now().Add(companionTimeout)); err != nil {
++			return
++		}
++		if legacy != nil {
++			if err := legacy.Ping(ctx); err != nil {
++				return
++			}
++		} else if err := exchangeCompanion(conn, export, token, round); err != nil {
++			return
++		}
++		if err := conn.SetDeadline(time.Time{}); err != nil {
++			return
++		}
++		select {
++		case <-ctx.Done():
++			return
++		case <-ticker.C:
++		}
++	}
++}
++
++type exporter func(label string, context []byte, length int) ([]byte, error)
++
++// RFC 8446 §7.5: derive a client proof and a separate server receipt from
++// this TLS connection, the configured bearer, the round and a fresh challenge.
++// These values are only used inside authenticated TLS, never as TLS keys.
++func companionProof(export exporter, token string, round uint64, challenge []byte) ([]byte, error) {
++	context := binary.BigEndian.AppendUint64(nil, round)
++	context = append(context, challenge...)
++	context = append(context, token...)
++	return export("EXPORTER-Hray-Chimera-Companion-v1", context, 16+10)
++}
++
++// TLS 1.3 adds 5 bytes of record header, 1 content type and a 16-byte
++// authentication tag. One Write per message yields 46 and 32 bytes.
++func exchangeCompanion(conn net.Conn, export exporter, token string, round uint64) error {
++	var request [24]byte
++	request[0] = companionVersion
++	rand.Read(request[1:8])
++	proof, err := companionProof(export, token, round, request[:8])
++	if err != nil {
++		return err
++	}
++	copy(request[8:], proof[:16])
++	if _, err := conn.Write(request[:]); err != nil {
++		return err
++	}
++	var receipt [10]byte
++	if _, err := io.ReadFull(conn, receipt[:]); err != nil {
++		return err
++	}
++	if subtle.ConstantTimeCompare(receipt[:], proof[16:]) != 1 {
++		return errors.New("chimera: invalid companion receipt")
++	}
++	return nil
++}
++
++func serveCompanion(conn *tls.Conn, token string) {
++	state := conn.ConnectionState()
++	var request [24]byte
++	request[0] = companionVersion
++	next := request[1:] // the listener consumed only the first version byte
++	for round := uint64(1); ; round++ {
++		// Keep the initial header deadline until the first proof succeeds.
++		if _, err := io.ReadFull(conn, next); err != nil || request[0] != companionVersion {
++			return
++		}
++		proof, err := companionProof(state.ExportKeyingMaterial, token, round, request[:8])
++		if err != nil || subtle.ConstantTimeCompare(request[8:], proof[:16]) != 1 {
++			return
++		}
++		if err := conn.SetWriteDeadline(time.Now().Add(companionTimeout)); err != nil {
++			return
++		}
++		if _, err := conn.Write(proof[16:]); err != nil {
++			return
++		}
++		if err := conn.SetReadDeadline(time.Now().Add(2 * companionInterval)); err != nil {
++			return
++		}
++		next = request[:]
++	}
++}
+diff --git a/transport/internet/chimera/companion_test.go b/transport/internet/chimera/companion_test.go
+new file mode 100644
+index 0000000..f051429
+--- /dev/null
++++ b/transport/internet/chimera/companion_test.go
+@@ -0,0 +1,167 @@
++package chimera
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"os"
++	"strings"
++	"sync"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	chimerah2 "golang.org/x/net/http2/chimera"
++)
++
++// Observe below TLS. Neither read boundaries nor application Write sizes
++// alone prove the sizes of encrypted records.
++type companionWire struct {
++	net.Conn
++	mu    sync.Mutex
++	sizes []int
++}
++
++func (c *companionWire) Write(p []byte) (int, error) {
++	c.mu.Lock()
++	c.sizes = append(c.sizes, len(p))
++	c.mu.Unlock()
++	return c.Conn.Write(p)
++}
++
++func (c *companionWire) takeSizes() []int {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	recorded := c.sizes
++	c.sizes = nil
++	return recorded
++}
++
++func TestHrayCompanionLifetimeAndRecords(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		cert, roots, pin := route12TestCertificate(t)
++		up, down := net.Pipe()
++		defer up.Close()
++		defer down.Close()
++		client := &companionWire{Conn: up}
++		server := &companionWire{Conn: down}
++		const token = "test-token"
++		go func() {
++			secured := tls.Server(server, &tls.Config{
++				Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
++				MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
++			})
++			conn := &tunnelConn{Conn: secured, token: token}
++			defer conn.Close()
++			if n, err := conn.Read(make([]byte, 24)); n != 0 || err == nil {
++				t.Error("control message reached HTTP")
++			}
++		}()
++		dials := 0
++		tr := &chimerah2.Transport{
++			IdleConnTimeout: 75 * time.Second,
++			DialTLSContext: func(ctx context.Context, _, _ string, _ *tls.Config) (net.Conn, error) {
++				dials++
++				if dials != 1 {
++					return nil, errors.New("extra dial")
++				}
++				return dialRoute12(ctx, client, &tls.Config{
++					RootCAs: roots, ServerName: "entry.test", SessionTicketsDisabled: true,
++					MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
++				}, &Route12{Version: 1, Direct: RouteTLS13Full, Sni: "entry.test",
++					Key: strings.Repeat("07", 32), SpkiSha256: []string{pin}}, nil)
++			},
++		}
++		pool := newStreamPool(trafficMaxFeed, tr)
++		defer pool.retire()
++		_, release := pool.reserve(func() {})
++		var wg sync.WaitGroup
++		for range 8 {
++			wg.Go(func() { pool.startCompanion(token) })
++		}
++		wg.Wait()
++		synctest.Wait()
++		for i := 0; i < 3; i++ {
++			sent, received := client.takeSizes(), server.takeSizes()
++			if dials != 1 || len(sent) == 0 || len(received) == 0 ||
++				sent[len(sent)-1] != 46 || received[len(received)-1] != 32 ||
++				(i > 0 && (len(sent) != 1 || len(received) != 1)) {
++				t.Fatalf("round %d: dials=%d TLS writes=%v/%v", i+1, dials, sent, received)
++			}
++			if i == 2 {
++				break
++			}
++			if i == 0 {
++				release()
++			}
++			time.Sleep(29 * time.Second)
++			synctest.Wait()
++		}
++		time.Sleep(18 * time.Second)
++		synctest.Wait()
++		if pool.stop != nil || dials != 1 {
++			t.Fatal("control exchange renewed the pool's idle budget")
++		}
++	})
++}
++
++func TestHrayCompanionRejectsInvalidExchange(t *testing.T) {
++	cert, roots, _ := route12TestCertificate(t)
++	for _, mode := range []string{"wrong-token", "old-round", "wrong-receipt"} {
++		t.Run(mode, func(t *testing.T) {
++			client, server := net.Pipe()
++			defer client.Close()
++			defer server.Close()
++			client.SetDeadline(time.Now().Add(3 * time.Second))
++			go func() {
++				c := tls.Server(server, &tls.Config{
++					Certificates: []tls.Certificate{cert}, SessionTicketsDisabled: true,
++					MinVersion: tls.VersionTLS13,
++				})
++				defer c.Close()
++				if mode == "wrong-receipt" {
++					var request [24]byte
++					if _, err := io.ReadFull(c, request[:]); err == nil {
++						state := c.ConnectionState()
++						proof, err := companionProof(state.ExportKeyingMaterial, "token", 1, request[:8])
++						if err != nil {
++							t.Error(err)
++							return
++						}
++						proof[16] ^= 1
++						c.Write(proof[16:])
++					}
++					return
++				}
++				_, _ = (&tunnelConn{Conn: c, token: "token"}).Read(make([]byte, 32))
++			}()
++			c := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: "entry.test", MinVersion: tls.VersionTLS13})
++			if err := c.Handshake(); err != nil {
++				t.Fatal(err)
++			}
++			state := c.ConnectionState()
++			if mode != "wrong-receipt" {
++				if err := expectTunnelGreeting(t.Context(), c); err != nil {
++					t.Fatal(err)
++				}
++			}
++			token := "token"
++			if mode == "old-round" {
++				if err := exchangeCompanion(c, state.ExportKeyingMaterial, token, 1); err != nil {
++					t.Fatal(err)
++				}
++			} else if mode == "wrong-token" {
++				token = "other-token"
++			}
++			err := exchangeCompanion(c, state.ExportKeyingMaterial, token, 1)
++			if err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
++				t.Fatalf("failed to reject %s: %v", mode, err)
++			}
++			if mode == "wrong-receipt" && !strings.Contains(err.Error(), "invalid companion receipt") {
++				t.Fatal(err)
++			}
++		})
++	}
++}
 diff --git a/transport/internet/chimera/config.go b/transport/internet/chimera/config.go
 new file mode 100644
-index 0000000..561c3ac
+index 0000000..8139dbd
 --- /dev/null
 +++ b/transport/internet/chimera/config.go
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,210 @@
 +package chimera
 +
 +import (
@@ -1633,6 +2048,19 @@ index 0000000..561c3ac
 +	default:
 +		return errors.New("chimera: unsupported mode")
 +	}
++	switch c.TrafficProfile {
++	case "", "standard", trafficMaxChat, trafficMaxFeed:
++	default:
++		return errors.New("chimera: unsupported trafficProfile")
++	}
++	if c.Tls13Tunnel {
++		if c.Route12 != nil || c.Token == "" || validateRoute12SNI(c.Host) != nil {
++			return errors.New("chimera: tls13Tunnel listener requires a DNS host, token and no client route12")
++		}
++	}
++	if c.Route12.GetDirect() == RouteTLS13Full && c.Token == "" {
++		return errors.New("chimera: tls13-full requires a token")
++	}
 +	if root := c.GetWebRoot(); len(root) > 4096 || strings.ContainsAny(root, "\x00\r\n") {
 +		return errors.New("chimera: invalid webRoot")
 +	}
@@ -1726,10 +2154,10 @@ index 0000000..561c3ac
 +}
 diff --git a/transport/internet/chimera/config.pb.go b/transport/internet/chimera/config.pb.go
 new file mode 100644
-index 0000000..d7ca5cd
+index 0000000..a37f673
 --- /dev/null
 +++ b/transport/internet/chimera/config.pb.go
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,413 @@
 +// Code generated by protoc-gen-go. DO NOT EDIT.
 +// versions:
 +// 	protoc-gen-go v1.36.12
@@ -1887,6 +2315,8 @@ index 0000000..d7ca5cd
 +	ReuseTimeoutMs  uint32                 `protobuf:"varint,14,opt,name=reuse_timeout_ms,json=reuseTimeoutMs,proto3" json:"reuse_timeout_ms,omitempty"`
 +	TcpNotSentLowat uint32                 `protobuf:"varint,15,opt,name=tcp_not_sent_lowat,json=tcpNotSentLowat,proto3" json:"tcp_not_sent_lowat,omitempty"`
 +	BreakerPipeline bool                   `protobuf:"varint,16,opt,name=breaker_pipeline,json=breakerPipeline,proto3" json:"breaker_pipeline,omitempty"`
++	TrafficProfile  string                 `protobuf:"bytes,17,opt,name=traffic_profile,json=trafficProfile,proto3" json:"traffic_profile,omitempty"`
++	Tls13Tunnel     bool                   `protobuf:"varint,18,opt,name=tls13_tunnel,json=tls13Tunnel,proto3" json:"tls13_tunnel,omitempty"`
 +	unknownFields   protoimpl.UnknownFields
 +	sizeCache       protoimpl.SizeCache
 +}
@@ -2033,6 +2463,20 @@ index 0000000..d7ca5cd
 +	return false
 +}
 +
++func (x *Config) GetTrafficProfile() string {
++	if x != nil {
++		return x.TrafficProfile
++	}
++	return ""
++}
++
++func (x *Config) GetTls13Tunnel() bool {
++	if x != nil {
++		return x.Tls13Tunnel
++	}
++	return false
++}
++
 +var File_transport_internet_chimera_config_proto protoreflect.FileDescriptor
 +
 +const file_transport_internet_chimera_config_proto_rawDesc = "" +
@@ -2050,7 +2494,7 @@ index 0000000..d7ca5cd
 +	"\x0fticket_max_uses\x18\b \x01(\rR\rticketMaxUses\x123\n" +
 +	"\x16ticket_max_age_seconds\x18\t \x01(\rR\x13ticketMaxAgeSeconds\x12*\n" +
 +	"\x11require_same_name\x18\n" +
-+	" \x01(\bR\x0frequireSameName\"\xa6\x05\n" +
++	" \x01(\bR\x0frequireSameName\"\xf2\x05\n" +
 +	"\x06Config\x12\x12\n" +
 +	"\x04host\x18\x01 \x01(\tR\x04host\x12\x12\n" +
 +	"\x04path\x18\x02 \x01(\tR\x04path\x12N\n" +
@@ -2069,7 +2513,9 @@ index 0000000..d7ca5cd
 +	"\x0fopen_timeout_ms\x18\r \x01(\rR\ropenTimeoutMs\x12(\n" +
 +	"\x10reuse_timeout_ms\x18\x0e \x01(\rR\x0ereuseTimeoutMs\x12+\n" +
 +	"\x12tcp_not_sent_lowat\x18\x0f \x01(\rR\x0ftcpNotSentLowat\x12)\n" +
-+	"\x10breaker_pipeline\x18\x10 \x01(\bR\x0fbreakerPipeline\x1a:\n" +
++	"\x10breaker_pipeline\x18\x10 \x01(\bR\x0fbreakerPipeline\x12'\n" +
++	"\x0ftraffic_profile\x18\x11 \x01(\tR\x0etrafficProfile\x12!\n" +
++	"\ftls13_tunnel\x18\x12 \x01(\bR\vtls13Tunnel\x1a:\n" +
 +	"\fHeadersEntry\x12\x10\n" +
 +	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
 +	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01B6Z4github.com/xtls/xray-core/transport/internet/chimerab\x06proto3"
@@ -2127,10 +2573,10 @@ index 0000000..d7ca5cd
 +}
 diff --git a/transport/internet/chimera/config.proto b/transport/internet/chimera/config.proto
 new file mode 100644
-index 0000000..501c7a3
+index 0000000..a875ec1
 --- /dev/null
 +++ b/transport/internet/chimera/config.proto
-@@ -0,0 +1,36 @@
+@@ -0,0 +1,38 @@
 +syntax = "proto3";
 +
 +package xray.transport.internet.chimera;
@@ -2166,6 +2612,8 @@ index 0000000..501c7a3
 +  uint32 reuse_timeout_ms = 14;
 +  uint32 tcp_not_sent_lowat = 15;
 +  bool breaker_pipeline = 16;
++  string traffic_profile = 17;
++  bool tls13_tunnel = 18;
 +}
 diff --git a/transport/internet/chimera/connection.go b/transport/internet/chimera/connection.go
 new file mode 100644
@@ -2285,10 +2733,10 @@ index 0000000..659a2e9
 +}
 diff --git a/transport/internet/chimera/dialer.go b/transport/internet/chimera/dialer.go
 new file mode 100644
-index 0000000..f930048
+index 0000000..b8cbffc
 --- /dev/null
 +++ b/transport/internet/chimera/dialer.go
-@@ -0,0 +1,376 @@
+@@ -0,0 +1,405 @@
 +package chimera
 +
 +import (
@@ -2320,12 +2768,31 @@ index 0000000..f930048
 +	dest    string
 +}
 +
-+var clientPool sync.Map // clientKey -> *chimerah2.Transport
++var clientPool sync.Map // clientKey -> *streamPool
++
++func retireClientPool(key clientKey) {
++	if old, ok := clientPool.LoadAndDelete(key); ok {
++		old.(*streamPool).retire()
++	}
++}
 +
 +func strictTLSConfig(streamSettings *internet.MemoryStreamConfig) (*tls.Config, error) {
 +	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 +	if tlsConfig == nil {
 +		return nil, errors.New("chimera requires TLS security")
++	}
++	cfg, _ := streamSettings.ProtocolSettings.(*Config)
++	if cfg.GetTls13Tunnel() {
++		return nil, errors.New("chimera: tls13Tunnel is a listener setting")
++	}
++	if r := cfg.GetRoute12(); r.GetDirect() == RouteTLS13Full {
++		if err := checkTunnelTLS(tlsConfig); err != nil {
++			return nil, err
++		}
++		if err := CheckRoute12Identity(r.Sni, tlsConfig.ServerName, cfg.Host, false, false); err != nil {
++			return nil, err
++		}
++		return tlsConfig, nil
 +	}
 +	if tlsConfig.Fingerprint != "yandex" || len(tlsConfig.NextProtocol) != 1 || tlsConfig.NextProtocol[0] != "h2" {
 +		return nil, errors.New("chimera requires fingerprint yandex and ALPN h2")
@@ -2340,7 +2807,7 @@ index 0000000..f930048
 +	if tls.GetFingerprint(tlsConfig.Fingerprint) == nil {
 +		return nil, errors.New("chimera: unknown TLS fingerprint")
 +	}
-+	if cfg, ok := streamSettings.ProtocolSettings.(*Config); ok && cfg != nil && cfg.Route12 != nil {
++	if cfg.GetRoute12() != nil {
 +		if tlsConfig.MinVersion != "1.2" || tlsConfig.MaxVersion != "1.2" {
 +			return nil, errors.New("chimera route12 requires TLS 1.2 only")
 +		}
@@ -2457,38 +2924,38 @@ index 0000000..f930048
 +			}
 +			return conn, err
 +		},
-+		MaxHeaderListSize: uint32(cfg.MaxHeaderBytes),
-+		IdleConnTimeout:   xnet.ConnIdleTimeout,
-+		// Strict Chimera deliberately sends no HTTP/2 PINGs while idle.
-+		ReadIdleTimeout:    0,
++		MaxHeaderListSize:  uint32(cfg.MaxHeaderBytes),
++		IdleConnTimeout:    xnet.ConnIdleTimeout,
 +		DisableCompression: true,
 +		Route12:            cfg.Route12 != nil,
 +	}
 +}
 +
 +func getTransport(dest xnet.Destination, cfg *Config, streamSettings *internet.MemoryStreamConfig,
-+	tlsConfig *tls.Config, authority string) (*chimerah2.Transport, error) {
++	tlsConfig *tls.Config, authority string) (*streamPool, error) {
 +	key := clientKey{weak.Make(streamSettings), dest.String()}
 +	if cached, ok := clientPool.Load(key); ok {
 +		// The profile is immutable. Recheck the request against the actual
 +		// verified name without rebuilding the root pool for every stream.
-+		t := cached.(*chimerah2.Transport)
-+		return t, verifyStrictAuthority(t.TLSClientConfig, authority)
++		pool := cached.(*streamPool)
++		return pool, verifyStrictAuthority(pool.lanes[0].TLSClientConfig, authority)
 +	}
 +	gotlsConfig := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 +	if err := verifyStrictAuthority(gotlsConfig, authority); err != nil {
 +		return nil, err
 +	}
-+	built := newTransport(dest, cfg, key.profile, tlsConfig, gotlsConfig)
++	built := newStreamPool(cfg.TrafficProfile, newTransport(dest, cfg, key.profile, tlsConfig, gotlsConfig))
 +	actual, loaded := clientPool.LoadOrStore(key, built)
 +	if !loaded {
-+		runtime.AddCleanup(streamSettings, func(k clientKey) {
-+			if old, ok := clientPool.LoadAndDelete(k); ok {
-+				old.(*chimerah2.Transport).Retire()
-+			}
-+		}, key)
++		runtime.AddCleanup(streamSettings, retireClientPool, key)
++		// Stop background dials when Xray stops or switches profiles,
++		// without waiting for GC. Keep only the weak key in the callback:
++		// the owner's context itself references the outbound and profile.
++		if owner := streamSettings.FinalMask.OwnerCtx; built.companion && owner != nil {
++			context.AfterFunc(owner, func() { retireClientPool(key) })
++		}
 +	}
-+	return actual.(*chimerah2.Transport), nil
++	return actual.(*streamPool), nil
 +}
 +
 +func buildRequest(ctx context.Context, authority string, cfg *Config, body io.Reader) (*http.Request, error) {
@@ -2585,13 +3052,15 @@ index 0000000..f930048
 +		ctx, stop = context.WithTimeout(ctx, time.Duration(cfg.OpenTimeoutMs)*time.Millisecond)
 +		defer stop()
 +	}
-+	transport, err := getTransport(dest, cfg, streamSettings, tlsConfig, authority)
++	pool, err := getTransport(dest, cfg, streamSettings, tlsConfig, authority)
 +	if err != nil {
 +		return nil, err
 +	}
++	offerCompanion := pool.companion && cfg.Route12.GetDirect() == RouteTLS13Full
 +
 +	upReader, upWriter := newUploadPipe()
-+	reqCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
++	reqCtx, stopRequest := context.WithCancel(context.WithoutCancel(ctx))
++	transport, cancel := pool.reserve(stopRequest)
 +	abort := func() {
 +		cancel()
 +		upReader.Close()
@@ -2601,6 +3070,9 @@ index 0000000..f930048
 +	if err != nil {
 +		abort()
 +		return nil, err
++	}
++	if offerCompanion {
++		req.Header.Set(companionHeader, "1")
 +	}
 +	// No application bytes can enter the pipe until Dial returns. Allow
 +	// just one fresh pipe for a request rejected before response headers
@@ -2656,6 +3128,11 @@ index 0000000..f930048
 +		}
 +		return nil, errors.New("chimera: unexpected HTTP status ", resp.StatusCode)
 +	}
++	var companionToken string
++	if offerCompanion && resp.Header.Get(companionHeader) == "1" {
++		companionToken = cfg.Token
++	}
++	pool.startCompanion(companionToken)
 +	errors.LogInfo(ctx, "Chimera is dialing ", authority, cfg.GetNormalizedPath())
 +	return stat.Connection(&splitConn{
 +		writer: upWriter,
@@ -3103,10 +3580,10 @@ index 0000000..1aaa8e2
 +}
 diff --git a/transport/internet/chimera/hub.go b/transport/internet/chimera/hub.go
 new file mode 100644
-index 0000000..8eab80b
+index 0000000..23a178b
 --- /dev/null
 +++ b/transport/internet/chimera/hub.go
-@@ -0,0 +1,440 @@
+@@ -0,0 +1,456 @@
 +package chimera
 +
 +import (
@@ -3262,6 +3739,9 @@ index 0000000..8eab80b
 +		return
 +	}
 +
++	if h.config.Tls13Tunnel && request.Header.Get(companionHeader) == "1" {
++		writer.Header().Set(companionHeader, "1")
++	}
 +	writer.Header().Set("Content-Type", "application/octet-stream")
 +	writer.Header().Set("Cache-Control", "no-store")
 +	writer.WriteHeader(http.StatusOK)
@@ -3465,6 +3945,17 @@ index 0000000..8eab80b
 +	if reality.ConfigFromStreamSettings(streamSettings) != nil {
 +		return nil, errors.New("chimera: REALITY is not supported; use security tls or none")
 +	}
++	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
++	if cfg.Tls13Tunnel {
++		if err := checkTunnelTLS(tlsConfig); err != nil {
++			return nil, err
++		}
++		if len(tlsConfig.Certificate) == 0 {
++			return nil, errors.New("chimera: tls13Tunnel listener requires a certificate")
++		}
++	} else if cfg.Route12.GetDirect() == RouteTLS13Full {
++		return nil, errors.New("chimera: tls13-full is a client route, use tls13Tunnel on the listener")
++	}
 +	if streamSettings.SocketSettings == nil {
 +		streamSettings.SocketSettings = &internet.SocketConfig{}
 +	}
@@ -3481,7 +3972,9 @@ index 0000000..8eab80b
 +	if err != nil {
 +		return nil, errors.New("failed to listen ", addr.Network(), " for Chimera on ", address, ":", port).Base(err)
 +	}
-+	if tlsConfig := tls.ConfigFromStreamSettings(streamSettings); tlsConfig != nil {
++	if cfg.Tls13Tunnel {
++		ln = newTunnelListener(ln, tlsConfig.GetTLSConfig().Clone(), cfg.Host, cfg.Token)
++	} else if tlsConfig != nil {
 +		if gotlsConfig := tlsConfig.GetTLSConfig(); gotlsConfig != nil {
 +			serverTLS := gotlsConfig.Clone()
 +			hasH2, hasHTTP1 := false, false
@@ -3509,8 +4002,8 @@ index 0000000..8eab80b
 +		socketSettings: streamSettings.SocketSettings,
 +	}
 +	protocols := new(http.Protocols)
-+	protocols.SetHTTP1(true)
-+	protocols.SetHTTP2(true)
++	protocols.SetHTTP1(!cfg.Tls13Tunnel)
++	protocols.SetHTTP2(!cfg.Tls13Tunnel)
 +	protocols.SetUnencryptedHTTP2(true)
 +	server := &http.Server{
 +		Handler:           handler,
@@ -3549,10 +4042,10 @@ index 0000000..8eab80b
 +}
 diff --git a/transport/internet/chimera/lifecycle_test.go b/transport/internet/chimera/lifecycle_test.go
 new file mode 100644
-index 0000000..6b6efb7
+index 0000000..309cbd1
 --- /dev/null
 +++ b/transport/internet/chimera/lifecycle_test.go
-@@ -0,0 +1,371 @@
+@@ -0,0 +1,416 @@
 +package chimera
 +
 +import (
@@ -3850,12 +4343,23 @@ index 0000000..6b6efb7
 +}
 +
 +func TestHrayRetireLiveProfile(t *testing.T) {
++	t.Run("default", func(t *testing.T) { testRetireProfile(t, "", 1, false) })
++	t.Run("feed", func(t *testing.T) { testRetireProfile(t, trafficMaxFeed, 2, false) })
++	t.Run("stop outbound", func(t *testing.T) { testRetireProfile(t, trafficMaxChat, 1, true) })
++}
++
++func testRetireProfile(t *testing.T, profile string, sockets int, closeOwner bool) {
 +	cert, key := testCertificate(t)
 +	pair, err := tls.X509KeyPair(cert, key)
 +	if err != nil {
 +		t.Fatal(err)
 +	}
-+	closed := make(chan struct{}, 1)
++	total := sockets
++	if profile != "" {
++		total++ // one non-pooled companion socket
++	}
++	opened := make(chan struct{}, total)
++	closed := make(chan string, total)
 +	s := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 +		w.(http.Flusher).Flush()
 +		var b [1]byte
@@ -3867,9 +4371,12 @@ index 0000000..6b6efb7
 +			w.(http.Flusher).Flush()
 +		}
 +	}))
-+	s.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-+		if state == http.StateClosed {
-+			closed <- struct{}{}
++	s.Config.ConnState = func(c net.Conn, state http.ConnState) {
++		switch state {
++		case http.StateNew:
++			opened <- struct{}{}
++		case http.StateClosed:
++			closed <- c.RemoteAddr().String()
 +		}
 +	}
 +	s.EnableHTTP2 = true
@@ -3878,6 +4385,12 @@ index 0000000..6b6efb7
 +	defer s.Close()
 +	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(s.Listener.Addr().(*net.TCPAddr).Port))
 +	cfg := transportSettings(false, "", cert, key)
++	cfg.ProtocolSettings.(*Config).TrafficProfile = profile
++	owner, stop := context.WithCancel(t.Context())
++	defer stop()
++	if closeOwner {
++		cfg.FinalMask.OwnerCtx = owner
++	}
 +	k := clientKey{weak.Make(cfg), dest.String()}
 +	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 +	defer cancel()
@@ -3891,19 +4404,42 @@ index 0000000..6b6efb7
 +		t.Fatal(err)
 +	}
 +	defer b.Close()
-+	if a.LocalAddr().String() != b.LocalAddr().String() {
-+		t.Fatal("expected reuse")
++	if (a.LocalAddr().String() == b.LocalAddr().String()) != (sockets == 1) {
++		t.Fatal("wrong number of pooled connections")
 +	}
-+	cfg = nil
-+	for {
-+		runtime.GC()
-+		if _, ok := clientPool.Load(k); !ok && k.profile.Value() == nil {
-+			break
-+		}
++	for range total {
 +		select {
++		case <-opened:
 +		case <-ctx.Done():
-+			t.Fatal("pool retained unreachable profile")
-+		case <-time.After(10 * time.Millisecond):
++			t.Fatal("missing data or companion socket")
++		}
++	}
++	if closeOwner {
++		defer runtime.KeepAlive(cfg)
++		stop()
++	} else {
++		runtime.KeepAlive(cfg)
++		cfg = nil
++		for {
++			runtime.GC()
++			if _, ok := clientPool.Load(k); !ok && k.profile.Value() == nil {
++				break
++			}
++			select {
++			case <-ctx.Done():
++				t.Fatal("pool retained unreachable profile")
++			case <-time.After(10 * time.Millisecond):
++			}
++		}
++	}
++	if profile != "" {
++		select {
++		case addr := <-closed:
++			if addr == a.LocalAddr().String() || addr == b.LocalAddr().String() {
++				t.Fatal("retirement closed a live data socket instead of the companion")
++			}
++		case <-ctx.Done():
++			t.Fatal("companion survived profile retirement")
 +		}
 +	}
 +	a.Close()
@@ -3918,10 +4454,12 @@ index 0000000..6b6efb7
 +		t.Fatalf("active stream interrupted by cleanup: %q, %v", data, err)
 +	}
 +	b.Close()
-+	select {
-+	case <-closed:
-+	case <-time.After(2 * time.Second):
-+		t.Fatal("retired TLS connection still open after last stream")
++	for range sockets {
++		select {
++		case <-closed:
++		case <-time.After(2 * time.Second):
++			t.Fatal("retired TLS connection still open after last stream")
++		}
 +	}
 +}
 diff --git a/transport/internet/chimera/network_test.go b/transport/internet/chimera/network_test.go
@@ -4390,10 +4928,10 @@ index 0000000..7a3392d
 +}
 diff --git a/transport/internet/chimera/route12.go b/transport/internet/chimera/route12.go
 new file mode 100644
-index 0000000..41dedbc
+index 0000000..14593ab
 --- /dev/null
 +++ b/transport/internet/chimera/route12.go
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,440 @@
 +package chimera
 +
 +import (
@@ -4419,8 +4957,10 @@ index 0000000..41dedbc
 +	route12BucketSeconds    = 30
 +	route12DirectFullResume = "full-or-resume"
 +	route12DirectResumeOnly = "resume-only"
-+	route12OfferBrowser     = "browser"
-+	route12OfferNoTLS13     = "no-1.3-offer"
++	// RouteTLS13Full uses a dedicated TLS socket, not an HTTPS virtual host.
++	RouteTLS13Full      = "tls13-full"
++	route12OfferBrowser = "browser"
++	route12OfferNoTLS13 = "no-1.3-offer"
 +)
 +
 +var route12MACLabel = []byte("Hray/route12/v1\x00")
@@ -4516,7 +5056,7 @@ index 0000000..41dedbc
 +		return err
 +	}
 +	switch config.Direct {
-+	case "", route12DirectFullResume:
++	case "", route12DirectFullResume, RouteTLS13Full:
 +		if config.BootstrapPort != 0 || config.TicketMaxUses != 0 || config.TicketMaxAgeSeconds != 0 {
 +			return errors.New("chimera: bootstrap and ticket limits require resume-only")
 +		}
@@ -4529,6 +5069,9 @@ index 0000000..41dedbc
 +		}
 +	default:
 +		return errors.New("chimera: unsupported route12.direct")
++	}
++	if config.Direct == RouteTLS13Full && config.Offer != "" {
++		return errors.New("chimera: tls13-full does not take a TLS 1.2 offer")
 +	}
 +	switch config.Offer {
 +	case "", route12OfferBrowser, route12OfferNoTLS13:
@@ -4564,7 +5107,7 @@ index 0000000..41dedbc
 +	if config == nil {
 +		return nil, nil
 +	}
-+	if (config.RequireSameName || config.Direct == route12DirectResumeOnly) && !strings.EqualFold(config.Sni, verifyName) {
++	if (config.RequireSameName || config.Direct == route12DirectResumeOnly || config.Direct == RouteTLS13Full) && !strings.EqualFold(config.Sni, verifyName) {
 +		return nil, errors.New("chimera: effective TLS name does not match route12.sni")
 +	}
 +	verifyName = strings.TrimSuffix(verifyName, ".")
@@ -4587,7 +5130,7 @@ index 0000000..41dedbc
 +		offer:      config.Offer,
 +		direct:     config.Direct,
 +	}
-+	if plan.offer == "" {
++	if plan.offer == "" && plan.direct != RouteTLS13Full {
 +		plan.offer = route12OfferBrowser
 +	}
 +	if plan.direct == "" {
@@ -4715,6 +5258,12 @@ index 0000000..41dedbc
 +	}
 +	config.VerifyConnection = func(state utls.ConnectionState) error {
 +		// Check before uTLS can save a session on the wrong protocol.
++		if plan.direct == RouteTLS13Full {
++			if state.Version != utls.VersionTLS13 || state.NegotiatedProtocol != "" || state.DidResume {
++				return errors.New("chimera: expected full TLS 1.3 without ALPN")
++			}
++			return verifyRoute12Pins(state, plan.pins)
++		}
 +		if state.Version != utls.VersionTLS12 || state.NegotiatedProtocol != "h2" {
 +			return errors.New("chimera: route12 requires TLS 1.2 and h2")
 +		}
@@ -4724,7 +5273,20 @@ index 0000000..41dedbc
 +		return verifyRoute12Pins(state, plan.pins)
 +	}
 +	var client *utls.UConn
-+	if plan.offer == route12OfferNoTLS13 {
++	if plan.direct == RouteTLS13Full {
++		// SID-MAC covers the complete ClientHello. TLS 1.3 PSK binders
++		// depend on that same SID, so this mode only does full handshakes.
++		if !gotlsConfig.SessionTicketsDisabled || cache != nil ||
++			gotlsConfig.MinVersion != gotls.VersionTLS13 || gotlsConfig.MaxVersion != gotls.VersionTLS13 {
++			return nil, errors.New("chimera: tls13-full requires TLS 1.3 only and no session cache")
++		}
++		config.NextProtos = nil
++		config.MinVersion, config.MaxVersion = utls.VersionTLS13, utls.VersionTLS13
++		client = utls.UClient(raw, config, utls.HelloCustom)
++		if err := client.ApplyPreset(tunnelHelloSpec()); err != nil {
++			return nil, errors.New("chimera: failed to build TLS 1.3 ClientHello").Base(err)
++		}
++	} else if plan.offer == route12OfferNoTLS13 {
 +		client = utls.UClient(raw, config, utls.HelloCustom)
 +		if err := client.ApplyPreset(route12HelloSpec()); err != nil {
 +			return nil, errors.New("chimera: failed to build no-1.3-offer ClientHello").Base(err)
@@ -4743,6 +5305,12 @@ index 0000000..41dedbc
 +		return errors.New("chimera: route12 handshake missing")
 +	}
 +	state := client.ConnectionState()
++	if plan.direct == RouteTLS13Full {
++		if !state.HandshakeComplete || state.Version != gotls.VersionTLS13 || state.NegotiatedProtocol != "" || state.DidResume {
++			return errors.New("chimera: invalid TLS 1.3 tunnel handshake")
++		}
++		return verifyRoute12Pins(state, plan.pins)
++	}
 +	if !state.HandshakeComplete || state.Version != gotls.VersionTLS12 ||
 +		state.NegotiatedProtocol != "h2" {
 +		return errors.New("chimera: route12 requires TLS 1.2 and h2, got ",
@@ -4795,6 +5363,12 @@ index 0000000..41dedbc
 +	if err := validateRoute12Handshake(client, plan); err != nil {
 +		raw.Close()
 +		return nil, err
++	}
++	if plan.direct == RouteTLS13Full {
++		if err := expectTunnelGreeting(ctx, client); err != nil {
++			raw.Close()
++			return nil, err
++		}
 +	}
 +	return client, nil
 +}
@@ -6341,6 +6915,551 @@ index 0000000..98434b1
 +	if string(got) != "tls13" {
 +		t.Fatalf("got %q", got)
 +	}
++}
+diff --git a/transport/internet/chimera/traffic.go b/transport/internet/chimera/traffic.go
+new file mode 100644
+index 0000000..3368a73
+--- /dev/null
++++ b/transport/internet/chimera/traffic.go
+@@ -0,0 +1,127 @@
++package chimera
++
++import (
++	"context"
++	"sync"
++	"time"
++
++	chimerah2 "golang.org/x/net/http2/chimera"
++)
++
++const (
++	trafficMaxChat = "max-chat"
++	trafficMaxFeed = "max-feed"
++	feedLanes      = 4
++)
++
++// Each lane is a lazy H2 connection pool. Share the verified TLS dialer
++// (including its single ticket budget) but never copy an initialized Transport.
++type streamPool struct {
++	lanes  []*chimerah2.Transport
++	mu     sync.Mutex
++	active [feedLanes]int
++
++	// One independent control socket per live profile/destination. It is
++	// never eligible for stream reservations, even in the feed preset.
++	companion bool
++	retired   bool
++	stop      context.CancelFunc
++	expiry    *time.Timer
++}
++
++func newStreamPool(profile string, primary *chimerah2.Transport) *streamPool {
++	p := &streamPool{lanes: []*chimerah2.Transport{primary}}
++	if profile == trafficMaxChat || profile == trafficMaxFeed {
++		primary.StrictMaxConcurrentStreams = true
++		p.companion = true
++	}
++	if profile == trafficMaxFeed {
++		for len(p.lanes) < feedLanes {
++			p.lanes = append(p.lanes, &chimerah2.Transport{
++				TLSClientConfig:            primary.TLSClientConfig,
++				DialTLSContext:             primary.DialTLSContext,
++				MaxHeaderListSize:          primary.MaxHeaderListSize,
++				DisableCompression:         primary.DisableCompression,
++				Route12:                    primary.Route12,
++				StrictMaxConcurrentStreams: true,
++				IdleConnTimeout:            5 * time.Second,
++			})
++		}
++	}
++	return p
++}
++
++// Count opening and established streams, including their pre-header retry.
++// Prefer the primary on ties so a serial workload never opens extra sockets.
++// The open timeout and splitConn.Close can race; release a reservation once.
++func (p *streamPool) reserve(cancel context.CancelFunc) (*chimerah2.Transport, context.CancelFunc) {
++	if !p.companion {
++		return p.lanes[0], cancel
++	}
++	p.mu.Lock()
++	if p.expiry != nil {
++		p.expiry.Stop()
++		p.expiry = nil
++	}
++	best := 0
++	for i := 1; i < len(p.lanes); i++ {
++		if p.active[i] < p.active[best] {
++			best = i
++		}
++	}
++	p.active[best]++
++	p.mu.Unlock()
++	return p.lanes[best], sync.OnceFunc(func() {
++		cancel()
++		p.mu.Lock()
++		p.active[best]--
++		if p.stop != nil && p.active == [feedLanes]int{} {
++			// Only application streams renew the idle budget. A timer that
++			// raced a new reservation must not cancel its successor.
++			var timer *time.Timer
++			timer = time.AfterFunc(p.lanes[0].IdleConnTimeout, func() {
++				p.mu.Lock()
++				defer p.mu.Unlock()
++				if p.expiry == timer {
++					p.stop()
++					p.stop, p.expiry = nil, nil
++				}
++			})
++			p.expiry = timer
++		}
++		p.mu.Unlock()
++	})
++}
++
++// Start only after a successful authenticated HTTP/2 open, never for a
++// probe, a failed dial or a breaker request. No stream waits on this dial.
++func (p *streamPool) startCompanion(token string) {
++	if !p.companion {
++		return
++	}
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	if p.stop != nil || p.retired {
++		return
++	}
++	ctx, stop := context.WithCancel(context.Background())
++	p.stop = stop
++	go runCompanion(ctx, p.lanes[0], token)
++}
++
++func (p *streamPool) retire() {
++	p.mu.Lock()
++	p.retired = true
++	if p.expiry != nil {
++		p.expiry.Stop()
++		p.expiry = nil
++	}
++	if p.stop != nil {
++		p.stop()
++		p.stop = nil
++	}
++	p.mu.Unlock()
++	for _, lane := range p.lanes {
++		lane.Retire()
++	}
++}
+diff --git a/transport/internet/chimera/traffic_test.go b/transport/internet/chimera/traffic_test.go
+new file mode 100644
+index 0000000..e100b2f
+--- /dev/null
++++ b/transport/internet/chimera/traffic_test.go
+@@ -0,0 +1,265 @@
++package chimera
++
++import (
++	"bytes"
++	"context"
++	"crypto/tls"
++	"crypto/x509"
++	"io"
++	"net"
++	"net/http"
++	"runtime"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	xnet "github.com/xtls/xray-core/common/net"
++	"github.com/xtls/xray-core/transport/internet"
++	"github.com/xtls/xray-core/transport/internet/stat"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++func TestHrayTrafficConnections(t *testing.T) {
++	for _, tt := range []struct {
++		profile string
++		want    int
++	}{{"", 1}, {"standard", 1}, {"max-chat", 1}, {"max-feed", 4}} {
++		t.Run(tt.profile, func(t *testing.T) {
++			dest, settings := testH2Relay(t, func(w http.ResponseWriter, r *http.Request) {
++				w.WriteHeader(200)
++				w.(http.Flusher).Flush()
++				<-r.Context().Done()
++			})
++			defer runtime.KeepAlive(settings)
++			settings.ProtocolSettings.(*Config).TrafficProfile = tt.profile
++			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++			defer cancel()
++			var streams []net.Conn
++			sockets := map[string]int{}
++			for range 8 {
++				c, err := Dial(ctx, dest, settings)
++				if err != nil {
++					t.Fatal(err)
++				}
++				defer c.Close()
++				streams = append(streams, c)
++				sockets[c.LocalAddr().String()]++
++			}
++			if len(sockets) != tt.want {
++				t.Fatalf("concurrent streams used %v, want %d sockets", sockets, tt.want)
++			}
++			for _, count := range sockets {
++				if count != 8/tt.want {
++					t.Fatalf("imbalanced streams: %v", sockets)
++				}
++			}
++			for _, c := range streams {
++				c.Close()
++			}
++			next, err := Dial(ctx, dest, settings)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer next.Close()
++			if next.LocalAddr().String() != streams[0].LocalAddr().String() {
++				t.Fatal("serial workload did not reuse primary")
++			}
++		})
++	}
++}
++
++func TestHrayTrafficConcurrentOpen(t *testing.T) {
++	reached := make(chan string, 16)
++	dest, settings := testH2Relay(t, func(w http.ResponseWriter, r *http.Request) {
++		reached <- r.RemoteAddr
++		<-r.Context().Done()
++	})
++	defer runtime.KeepAlive(settings)
++	settings.ProtocolSettings.(*Config).TrafficProfile = trafficMaxFeed
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	var wg sync.WaitGroup
++	for range cap(reached) {
++		wg.Go(func() {
++			c, err := Dial(ctx, dest, settings)
++			if err == nil {
++				c.Close()
++				t.Error("unexpected response")
++			}
++		})
++	}
++	peers := make(map[string]int)
++	for range cap(reached) {
++		select {
++		case addr := <-reached:
++			peers[addr]++
++		case <-ctx.Done():
++			t.Fatalf("concurrent opens stalled: %v", peers)
++		}
++	}
++	cancel()
++	wg.Wait()
++	for _, count := range peers {
++		if count != cap(reached)/feedLanes {
++			t.Fatalf("unbalanced reservations: %v", peers)
++		}
++	}
++	tc, err := strictTLSConfig(settings)
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool, err := getTransport(dest, settings.ProtocolSettings.(*Config), settings, tc, "localhost")
++	if err != nil {
++		t.Fatal(err)
++	}
++	pool.mu.Lock()
++	defer pool.mu.Unlock()
++	if pool.active != [feedLanes]int{} {
++		t.Fatalf("leaked or double-released reservations: %v", pool.active)
++	}
++}
++
++func tunnelTestSettings(server bool, cert, key []byte) *internet.MemoryStreamConfig {
++	s := transportSettings(server, "fixture", cert, key)
++	tc := s.SecuritySettings.(*xraytls.Config)
++	tc.Fingerprint, tc.NextProtocol, tc.MinVersion, tc.MaxVersion = "", nil, "1.3", "1.3"
++	cfg := s.ProtocolSettings.(*Config)
++	if server {
++		cfg.Tls13Tunnel = true
++	} else {
++		cfg.TrafficProfile = trafficMaxFeed
++		cfg.Route12 = &Route12{Version: 1, Sni: "localhost", Key: strings.Repeat("07", 32), Direct: RouteTLS13Full}
++	}
++	return s
++}
++
++func TestHrayTLS13Tunnel(t *testing.T) {
++	cert, key := testCertificate(t)
++	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(freeTCPPort(t)))
++	l, err := Listen(t.Context(), xnet.LocalHostIP, dest.Port, tunnelTestSettings(true, cert, key),
++		func(_ context.Context, c stat.Connection) {
++			go func() {
++				defer c.Close()
++				io.Copy(c, c)
++			}()
++		})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close()
++	roots := x509.NewCertPool()
++	roots.AppendCertsFromPEM(cert)
++	for _, offered := range [][]string{{"h2"}, {"http/1.1"}} {
++		c, err := tls.DialWithDialer(&net.Dialer{Timeout: 2 * time.Second}, "tcp", l.Addr().String(), &tls.Config{
++			RootCAs: roots, ServerName: "localhost", NextProtos: offered, MinVersion: tls.VersionTLS13,
++		})
++		if err == nil {
++			c.Close()
++			t.Fatalf("dedicated listener accepted ALPN %v", offered)
++		}
++	}
++	for _, mode := range []string{"stream-one", breakerMode} {
++		t.Run(mode, func(t *testing.T) {
++			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
++			defer cancel()
++			s := tunnelTestSettings(false, cert, nil)
++			s.ProtocolSettings.(*Config).Mode = mode
++			c, err := Dial(ctx, dest, s)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer c.Close()
++			c.SetDeadline(time.Now().Add(5 * time.Second))
++			want := bytes.Repeat([]byte("tunnel"), 8192)
++			write := make(chan error, 1)
++			go func() { _, err := c.Write(want); write <- err }()
++			got := make([]byte, len(want))
++			if _, err := io.ReadFull(c, got); err != nil || !bytes.Equal(got, want) {
++				t.Fatalf("round trip: %v", err)
++			}
++			if err := <-write; err != nil {
++				t.Fatal(err)
++			}
++		})
++	}
++	for _, bad := range []string{"pin", "name", "alpn", "resumption", "version", "token"} {
++		t.Run("reject-"+bad, func(t *testing.T) {
++			s := tunnelTestSettings(false, cert, nil)
++			cfg := s.ProtocolSettings.(*Config)
++			tc := s.SecuritySettings.(*xraytls.Config)
++			switch bad {
++			case "pin":
++				cfg.Route12.SpkiSha256 = []string{strings.Repeat("01", 32)}
++			case "name":
++				cfg.Route12.Sni = "other.test"
++			case "alpn":
++				tc.NextProtocol = []string{"h2"}
++			case "resumption":
++				tc.EnableSessionResumption = true
++			case "version":
++				tc.MinVersion = "1.2"
++			case "token":
++				cfg.Token = "wrong"
++			}
++			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
++			defer cancel()
++			if c, err := Dial(ctx, dest, s); err == nil {
++				c.Close()
++				t.Fatal("unexpected success")
++			} else if ctx.Err() != nil {
++				t.Fatal("open hung until timeout")
++			}
++		})
++	}
++}
++
++func TestHrayTLS13GuestGetsNoRequest(t *testing.T) {
++	cert, key := testCertificate(t)
++	pair, err := tls.X509KeyPair(cert, key)
++	if err != nil {
++		t.Fatal(err)
++	}
++	guest, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{pair}})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer guest.Close()
++	observed := make(chan error, 1)
++	go func() {
++		c, err := guest.Accept()
++		if err == nil {
++			defer c.Close()
++			c.SetDeadline(time.Now().Add(3 * time.Second))
++			if _, err = io.WriteString(c, "other-protocol"); err == nil {
++				n, e := c.Read(make([]byte, 1024))
++				if n != 0 || !isClosedRead(e) {
++					err = io.ErrUnexpectedEOF
++				}
++			}
++		}
++		observed <- err
++	}()
++	dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(guest.Addr().(*net.TCPAddr).Port))
++	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++	defer cancel()
++	if c, err := Dial(ctx, dest, tunnelTestSettings(false, cert, nil)); err == nil {
++		c.Close()
++		t.Fatal("guest accepted as tunnel")
++	}
++	select {
++	case err := <-observed:
++		if err != nil {
++			t.Fatalf("guest: %v", err)
++		}
++	case <-ctx.Done():
++		t.Fatal(ctx.Err())
++	}
++}
++
++func isClosedRead(err error) bool {
++	if e, ok := err.(net.Error); ok && e.Timeout() {
++		return false
++	}
++	return err != nil
++}
+diff --git a/transport/internet/chimera/tunnel13.go b/transport/internet/chimera/tunnel13.go
+new file mode 100644
+index 0000000..faf27d8
+--- /dev/null
++++ b/transport/internet/chimera/tunnel13.go
+@@ -0,0 +1,135 @@
++package chimera
++
++import (
++	"context"
++	"crypto/tls"
++	"errors"
++	"io"
++	"net"
++	"strings"
++	"sync"
++	"time"
++
++	utls "github.com/refraction-networking/utls"
++	xraytls "github.com/xtls/xray-core/transport/internet/tls"
++)
++
++// This protocol is configured on both endpoints. It is not HTTPS without
++// ALPN: the listener identifies the protocol inside TLS before the client
++// can send even the first HTTP/2 header block (including Authorization).
++const tunnelGreeting = "Chimera/1\n"
++
++func checkTunnelTLS(tc *xraytls.Config) error {
++	if tc == nil || tc.MinVersion != "1.3" || tc.MaxVersion != "1.3" ||
++		tc.EnableSessionResumption || len(tc.NextProtocol) != 0 || tc.Fingerprint != "" ||
++		len(tc.VerifyPeerCertByName) != 0 || len(tc.PinnedPeerCertSha256) != 0 ||
++		len(tc.EchServerKeys) != 0 || tc.EchConfigList != "" ||
++		(tc.MasterKeyLog != "" && tc.MasterKeyLog != "none") {
++		return errors.New("chimera: invalid dedicated TLS 1.3 tunnel settings")
++	}
++	return nil
++}
++
++func tunnelHelloSpec() *utls.ClientHelloSpec {
++	return &utls.ClientHelloSpec{
++		TLSVersMin: utls.VersionTLS13,
++		TLSVersMax: utls.VersionTLS13,
++		CipherSuites: []uint16{
++			utls.TLS_AES_128_GCM_SHA256, utls.TLS_AES_256_GCM_SHA384, utls.TLS_CHACHA20_POLY1305_SHA256,
++		},
++		Extensions: []utls.TLSExtension{
++			&utls.SNIExtension{},
++			&utls.SupportedCurvesExtension{Curves: []utls.CurveID{utls.X25519, utls.CurveP256, utls.CurveP384}},
++			&utls.SignatureAlgorithmsExtension{SupportedSignatureAlgorithms: []utls.SignatureScheme{
++				utls.ECDSAWithP256AndSHA256, utls.ECDSAWithP384AndSHA384, utls.ECDSAWithP521AndSHA512,
++				utls.PSSWithSHA256, utls.PSSWithSHA384, utls.PSSWithSHA512, utls.Ed25519,
++				utls.PKCS1WithSHA256, utls.PKCS1WithSHA384, utls.PKCS1WithSHA512,
++			}},
++			&utls.SupportedVersionsExtension{Versions: []uint16{utls.VersionTLS13}},
++			&utls.KeyShareExtension{KeyShares: []utls.KeyShare{{Group: utls.X25519}}},
++		},
++	}
++}
++
++func expectTunnelGreeting(ctx context.Context, conn net.Conn) error {
++	if err := conn.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
++		return err
++	}
++	stop := context.AfterFunc(ctx, func() { conn.SetReadDeadline(time.Now()) })
++	var greeting [len(tunnelGreeting)]byte
++	_, err := io.ReadFull(conn, greeting[:])
++	if !stop() || ctx.Err() != nil {
++		return ctx.Err()
++	}
++	if err != nil {
++		return err
++	}
++	if string(greeting[:]) != tunnelGreeting {
++		return errors.New("chimera: unexpected TLS tunnel greeting")
++	}
++	return conn.SetReadDeadline(time.Time{})
++}
++
++// Do not block Accept on TLS: the http.Server worker owns the handshake
++// and its read deadline. Only data connections reach the HTTP/2 parser.
++type tunnelListener struct {
++	net.Listener
++	token string
++}
++
++func newTunnelListener(ln net.Listener, tc *tls.Config, host, token string) net.Listener {
++	tc.NextProtos = nil
++	tc.GetConfigForClient = func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
++		if !strings.EqualFold(hello.ServerName, host) || len(hello.SupportedProtos) != 0 {
++			return nil, errors.New("chimera: unexpected TLS tunnel SNI or ALPN")
++		}
++		return nil, nil
++	}
++	return tunnelListener{tls.NewListener(ln, tc), token}
++}
++
++func (l tunnelListener) Accept() (net.Conn, error) {
++	conn, err := l.Listener.Accept()
++	if err != nil {
++		return nil, err
++	}
++	return &tunnelConn{Conn: conn, token: l.token}, nil
++}
++
++type tunnelConn struct {
++	net.Conn
++	token string
++	once  sync.Once
++	err   error
++}
++
++func (c *tunnelConn) Read(p []byte) (int, error) {
++	if len(p) == 0 {
++		return 0, nil
++	}
++	var n int
++	c.once.Do(func() {
++		if c.err = c.SetWriteDeadline(time.Now().Add(4 * time.Second)); c.err != nil {
++			return
++		}
++		// The first TLS Write completes the handshake before sending data.
++		if _, c.err = io.WriteString(c.Conn, tunnelGreeting); c.err != nil {
++			return
++		}
++		if c.err = c.SetWriteDeadline(time.Time{}); c.err != nil {
++			return
++		}
++		// The HTTP/2 preface starts with 'P'. A binary first byte selects
++		// a control-only connection for its entire life, never a VLESS stream.
++		n, c.err = io.ReadFull(c.Conn, p[:1])
++		if c.err == nil && p[0] == companionVersion {
++			serveCompanion(c.Conn.(*tls.Conn), c.token)
++			c.Conn.Close()
++			n, c.err = 0, io.EOF
++		}
++	})
++	if n != 0 || c.err != nil {
++		return n, c.err
++	}
++	return c.Conn.Read(p)
 +}
 diff --git a/transport/internet/chimera/upload_pipe.go b/transport/internet/chimera/upload_pipe.go
 new file mode 100644

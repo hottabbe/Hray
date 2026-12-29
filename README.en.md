@@ -30,13 +30,15 @@ One subscription, typed Xray controls, no extra noise.
 
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Android asks for VPN permission on the first connection. APKs from **Releases** update Hray installations with the same signing key. **Hray Preview** uses a separate package so it can be installed alongside Hray.
+>
+> **Added to `main` after [v1.2.4](https://github.com/hottabbe/Hray/releases/tag/v1.2.4):** [Chimera traffic presets](docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) and [Route12 over TLS 1.3 without ALPN](docs/CHIMERA_TLS13_SETUP.md). [Build Preview](#build) to try them. The `v1.2.4` APK does not include them.
 
 Hray imports a subscription or a single node from one field: `vless://`, `https://`, Xray JSON, YAML using the Xray schema, and [link wrappers](docs/SUBSCRIPTION_REFRESH.md#importing-links). The response format is detected from the content, not the file extension.
 
 ## Highlights
 
 - **Xray options.** REALITY, Vision, XHTTP, gRPC, WebSocket, HTTPUpgrade, mKCP, XUDP, Mux, TLS fragmentation and DNS. The [compatibility guide](docs/XRAY_COMPATIBILITY.md) lists what profiles and imports support.
-- **Chimera and route12.** A profile-driven TLS 1.2/HTTP/2 relay transport with `16KB-Breaker`, the SID-MAC `ServerHello` fork (`tools/route12d`), configurable hybrid fallback (`fallback_cert`), `resume-only`/bootstrap and weak-mobile-network tuning.
+- **Chimera and Route12.** Direct egress (A1) or a two-hop chain (A2), automatic `16KB-Breaker` and routing before `ServerHello` via `route12d`. Route policies include `full-or-resume`, `resume-only` with ticket bootstrap and a dedicated `tls13-full` listener.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
 - **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
@@ -65,6 +67,18 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 4. Use **Settings → Traffic settings** when needed: the Balanced, Anti-TSPU and Speed presets only change acceleration fields.
 5. When a new version is available, open **Settings → Updates**. Download the APK there if it is not already cached. Android may ask you to allow installs from Hray.
 
+### Chimera traffic presets
+
+Open the server menu → **Настройки → Chimera A1/A2 → Профиль трафика**.
+Choose **MAX · Чат** for one data connection or **MAX · Лента** for up to
+four under concurrent load. Reconnect to apply. Both presets use a separate
+TLS connection for periodic checks. **Стандартный** disables those checks.
+
+Existing HTTP/2 relays need only a client update for separate PING checks.
+The [encrypted 46/32-byte exchange every 29 seconds](docs/CHIMERA_ROUTE12.md#служебное-соединение)
+requires a compatible client and Xray `tls13-full` listener. Those sizes
+describe control records, not application requests or responses.
+
 ## Build
 
 Requires JDK 21, Android SDK 36 and the Gradle wrapper from the repository.
@@ -82,6 +96,10 @@ Requires JDK 21, Android SDK 36 and the Gradle wrapper from the repository.
 # Unit tests
 ./gradlew :app:testDebugUnitTest --offline
 ```
+
+Preview output: `app/build/field-arm64-v8a/outputs/apk/debug/app-debug.apk`.
+The `dev.xrayvpn.preview` package stores settings separately. Updates to an
+existing Preview installation require the same signing key.
 
 The release build reads the signing key from `HRAY_KEYSTORE`,
 `HRAY_KEYSTORE_PASSWORD`, `HRAY_KEY_ALIAS` and `HRAY_KEY_PASSWORD`. Without

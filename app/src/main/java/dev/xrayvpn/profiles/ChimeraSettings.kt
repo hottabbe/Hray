@@ -6,8 +6,18 @@ import java.util.Base64
 
 internal object UnsupportedChimera : RuntimeException(null, null, false, false)
 
+enum class ChimeraTrafficProfile(val wireName: String) {
+    STANDARD("standard"),
+    MAX_CHAT("max-chat"),
+    MAX_FEED("max-feed");
+
+    companion object {
+        fun fromWire(value: String?): ChimeraTrafficProfile? = entries.firstOrNull { it.wireName == value }
+    }
+}
+
 /**
- * Client-side SID-MAC route selection for Chimera (TLS 1.2 only).
+ * Client-side SID-MAC route selection for Chimera.
  * The route key and pins are subscription secrets and are never displayed.
  */
 data class Route12Settings(
@@ -16,13 +26,15 @@ data class Route12Settings(
     val key: String,
     val spkiSha256: List<String> = emptyList(),
     val direct: String = "full-or-resume",
-    val offer: String = "browser",
+    val offer: String = if (direct == "tls13-full") "" else "browser",
     val bootstrapPort: Int = 0,
     val ticketMaxUses: Int = 0,
     val ticketMaxAgeSeconds: Int = 0,
     val requireSameName: Boolean = false,
 ) {
     internal val resumeOnly: Boolean get() = direct == "resume-only"
+    internal val tls13Full: Boolean get() = direct == "tls13-full"
+    internal val bindsName: Boolean get() = requireSameName || resumeOnly || tls13Full
 
     init {
         require(version == 1)
@@ -33,10 +45,10 @@ data class Route12Settings(
             require(bootstrapPort in 1..65535)
             require(ticketMaxUses in 0..1_000_000 && ticketMaxAgeSeconds in 0..604800)
         } else {
-            require(direct.isEmpty() || direct == "full-or-resume")
+            require(direct.isEmpty() || direct == "full-or-resume" || tls13Full)
             require(bootstrapPort == 0 && ticketMaxUses == 0 && ticketMaxAgeSeconds == 0)
         }
-        require(offer.isEmpty() || offer in OFFERS)
+        require(offer.isEmpty() || (!tls13Full && offer in OFFERS))
     }
 
     internal fun signature(): String {
@@ -48,7 +60,7 @@ data class Route12Settings(
     }
 
     internal fun acceptsEndpoint(port: Int, verifiedName: String, authority: String): Boolean {
-        if (!requireSameName && !resumeOnly) return true
+        if (!bindsName) return true
         if (port == bootstrapPort || !verifiedName.equals(sni, ignoreCase = true)) return false
         if (authority.isEmpty()) return true
         val normalized = SubscriptionParser.normalizeHttpAuthority(authority) ?: return false
@@ -120,14 +132,15 @@ data class Route12Settings(
                 is List<*> -> raw.map { it as? String ?: throw UnsupportedChimera }
                 else -> throw UnsupportedChimera
             }
+            val direct = text("direct").ifEmpty { "full-or-resume" }
             try {
                 Route12Settings(
                     version = version,
                     sni = text("sni"),
                     key = text("key"),
                     spkiSha256 = pins,
-                    direct = text("direct").ifEmpty { "full-or-resume" },
-                    offer = text("offer").ifEmpty { "browser" },
+                    direct = direct,
+                    offer = text("offer").ifEmpty { if (direct == "tls13-full") "" else "browser" },
                     bootstrapPort = limit("bootstrapPort"),
                     ticketMaxUses = limit("ticketMaxUses"),
                     ticketMaxAgeSeconds = limit("ticketMaxAgeSeconds"),
@@ -154,12 +167,15 @@ data class ChimeraSettings(
     val mode: String = "",
     val allowTls13: Boolean = false,
     val route12: Route12Settings? = null,
-    val enableSessionResumption: Boolean = true,
+    val enableSessionResumption: Boolean = route12?.tls13Full != true,
     val openTimeoutMs: Int = 0,
     val reuseTimeoutMs: Int = 0,
     val tcpNotSentLowat: Int = 0,
     val breakerPipeline: Boolean = false,
+    val trafficProfile: ChimeraTrafficProfile = ChimeraTrafficProfile.STANDARD,
 ) {
+    internal val tls13Tunnel: Boolean get() = route12?.tls13Full == true
+
     init {
         require(host.length <= 512 && host.none { it.isISOControl() || it == ' ' })
         require(path.length <= 2048 && path.startsWith("/") && !path.startsWith("//") &&
@@ -167,7 +183,8 @@ data class ChimeraSettings(
         require(bearerToken.isEmpty() || BEARER_TOKEN.matches(bearerToken))
         require(maxHeaderBytes in 0..1_048_576)
         require(mode.isEmpty() || mode in MODES)
-        require(route12 == null || !allowTls13)
+        require(route12 == null || tls13Tunnel == allowTls13)
+        require(!tls13Tunnel || (!enableSessionResumption && bearerToken.isNotEmpty()))
         require(route12?.resumeOnly != true || enableSessionResumption)
         require(openTimeoutMs == 0 || openTimeoutMs in 1_000..120_000)
         require(reuseTimeoutMs == 0 || reuseTimeoutMs in 500..60_000)
@@ -180,9 +197,10 @@ data class ChimeraSettings(
 
     internal val isEmpty: Boolean
         get() = host.isEmpty() && path == "/" && bearerToken.isEmpty() && maxHeaderBytes == 0 &&
-            mode.isEmpty() && !allowTls13 && route12 == null && enableSessionResumption && !hasTuning
+            mode.isEmpty() && !allowTls13 && route12 == null && enableSessionResumption && !hasTuning &&
+            trafficProfile == ChimeraTrafficProfile.STANDARD
 
-    internal fun wireFields(): Map<String, Any> = buildMap {
+    internal fun wireFields(trafficOverride: ChimeraTrafficProfile? = null): Map<String, Any> = buildMap {
         if (host.isNotEmpty()) put("host", host)
         if (path.isNotEmpty()) put("path", path)
         if (bearerToken.isNotEmpty()) put("token", bearerToken)
@@ -193,6 +211,8 @@ data class ChimeraSettings(
         if (reuseTimeoutMs != 0) put("reuseTimeoutMs", reuseTimeoutMs)
         if (tcpNotSentLowat != 0) put("tcpNotSentLowat", tcpNotSentLowat)
         if (breakerPipeline) put("breakerPipeline", true)
+        val effective = trafficOverride ?: trafficProfile
+        if (effective != ChimeraTrafficProfile.STANDARD) put("trafficProfile", effective.wireName)
     }
 
     internal fun signature(): String {
@@ -202,8 +222,9 @@ data class ChimeraSettings(
         ).joinToString("\u0000")
         // Keep both old signatures, including profiles that disabled tickets.
         val original = if (enableSessionResumption) base else "$base\u0000no-resumption"
-        if (!hasTuning) return original
-        return "$original\u0000tuning:$openTimeoutMs:$reuseTimeoutMs:$tcpNotSentLowat:$breakerPipeline"
+        val tuned = if (!hasTuning) original else
+            "$original\u0000tuning:$openTimeoutMs:$reuseTimeoutMs:$tcpNotSentLowat:$breakerPipeline"
+        return if (trafficProfile == ChimeraTrafficProfile.STANDARD) tuned else "$tuned\u0000traffic:${trafficProfile.wireName}"
     }
 
     override fun toString(): String = "ChimeraSettings([redacted])"
@@ -216,7 +237,7 @@ data class ChimeraSettings(
         internal fun read(value: Object?): ChimeraSettings? = value?.let { obj ->
             val allowed = setOf(
                 "host", "path", "token", "headers", "maxHeaderBytes", "mode", "tls13", "route12",
-                "openTimeoutMs", "reuseTimeoutMs", "tcpNotSentLowat", "breakerPipeline",
+                "openTimeoutMs", "reuseTimeoutMs", "tcpNotSentLowat", "breakerPipeline", "trafficProfile",
             )
             if (!allowed.containsAll(obj.fields.keys)) throw UnsupportedChimera
             fun text(key: String): String = when (val raw = obj.fields[key]) {
@@ -240,18 +261,18 @@ data class ChimeraSettings(
                 if (key !in obj.fields) return 0
                 return (obj.fields[key] as? Number)?.literal?.toIntOrNull() ?: throw UnsupportedChimera
             }
-            val allowTls13 = when (val raw = obj.fields["tls13"]) {
-                null -> false
-                is Boolean -> raw
-                else -> throw UnsupportedChimera
-            }
             val pipeline = if ("breakerPipeline" in obj.fields) {
                 obj.fields["breakerPipeline"] as? Boolean ?: throw UnsupportedChimera
             } else false
             val route12 = obj.fields["route12"]?.let { raw ->
                 (raw as? Object) ?: throw UnsupportedChimera
             }?.let { Route12Settings.read(it) }
-            if (route12 != null && allowTls13) throw UnsupportedChimera
+            val allowTls13 = if ("tls13" in obj.fields) {
+                obj.fields["tls13"] as? Boolean ?: throw UnsupportedChimera
+            } else route12?.tls13Full == true
+            val traffic = if ("trafficProfile" in obj.fields) {
+                ChimeraTrafficProfile.fromWire(text("trafficProfile")) ?: throw UnsupportedChimera
+            } else ChimeraTrafficProfile.STANDARD
             val path = text("path").ifEmpty { "/" }
             if (path.length > 2048 || !path.startsWith("/") || path.startsWith("//") || path.any { it.isISOControl() }) {
                 throw UnsupportedChimera
@@ -259,7 +280,7 @@ data class ChimeraSettings(
             try {
                 ChimeraSettings(host = text("host"), path = path,
                     bearerToken = directToken.ifEmpty { headerToken }, maxHeaderBytes = maxHeaderBytes,
-                    mode = text("mode"), allowTls13 = allowTls13, route12 = route12,
+                    mode = text("mode"), allowTls13 = allowTls13, route12 = route12, trafficProfile = traffic,
                     openTimeoutMs = limit("openTimeoutMs"), reuseTimeoutMs = limit("reuseTimeoutMs"),
                     tcpNotSentLowat = limit("tcpNotSentLowat"), breakerPipeline = pipeline)
             } catch (_: IllegalArgumentException) {

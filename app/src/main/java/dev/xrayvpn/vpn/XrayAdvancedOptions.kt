@@ -1,5 +1,6 @@
 package dev.xrayvpn.vpn
 
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MkcpSettings
 import dev.xrayvpn.profiles.MAX_WEB_SOCKET_HEARTBEAT_SECONDS
@@ -24,6 +25,7 @@ internal data class XrayAdvancedOptions(
     val xhttp: XhttpSettings = XhttpSettings(),
     val mkcp: MkcpSettings = MkcpSettings(),
     val useSubscriptionFragment: Boolean = true,
+    val chimeraTrafficProfile: ChimeraTrafficProfile? = null,
 ) {
     init {
         require(httpUpgradeEarlyData in 0..65_535)

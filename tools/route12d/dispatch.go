@@ -155,8 +155,11 @@ func (d *Dispatcher) handleConn(ctx context.Context, client net.Conn) {
 			if rt.resumeOnly && len(hello.Ticket) == 0 {
 				return
 			}
+			if rt.tls13Full && !hello.fullTLS13Offer() {
+				return
+			}
 			backend = rt.local
-			gate = &responseGate{hello: hello, resumeOnly: rt.resumeOnly}
+			gate = &responseGate{hello: hello, resumeOnly: rt.resumeOnly, tls13Full: rt.tls13Full}
 		}
 	} else if backend == "" {
 		return
@@ -239,17 +242,17 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
-// responseGate holds the local TLS server's first clear flight until it is
-// confirmed to be a TLS 1.2/h2 ServerHello with EMS (and, in resume-only
-// mode, an abbreviated handshake echoing the fresh SessionID).
+// The configured route selects the gate, never the offered TLS versions.
+// In TLS 1.3 only the endpoints can check the encrypted extensions.
 type responseGate struct {
 	hello      *clientHello
 	resumeOnly bool
+	tls13Full  bool
 }
 
 func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
 	const maxFlight = 128 << 10
-	var parser serverFlight
+	parser := serverFlight{tls13Full: g.tls13Full}
 	flight := make([]byte, 0, 4096)
 	for {
 		if len(flight) == maxFlight {
@@ -281,6 +284,7 @@ func (g *responseGate) forwardHello(client io.Writer, upstream net.Conn) error {
 // offset advances only over complete records. pending holds a handshake
 // fragment across records, independently of how TCP split the flight.
 type serverFlight struct {
+	tls13Full bool
 	offset    int
 	pending   []byte
 	sawHello  bool
@@ -337,8 +341,11 @@ func (s *serverFlight) inspect(wire []byte, hello *clientHello, resumeOnly bool)
 				if msg[0] != 2 {
 					return false, errors.New("route12d: local server did not start with ServerHello")
 				}
-				if err := validateServerHello(msg, hello, resumeOnly); err != nil {
+				if err := validateServerHello(msg, hello, resumeOnly, s.tls13Full); err != nil {
 					return false, err
+				}
+				if s.tls13Full && len(s.pending) != 0 {
+					return false, errors.New("route12d: unexpected plaintext after TLS 1.3 ServerHello")
 				}
 				s.sawHello = true
 				if !resumeOnly {
@@ -358,7 +365,7 @@ func (s *serverFlight) inspect(wire []byte, hello *clientHello, resumeOnly bool)
 	}
 }
 
-func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error {
+func validateServerHello(msg []byte, hello *clientHello, resumeOnly, tls13Full bool) error {
 	if len(msg) < 4 || msg[0] != 2 {
 		return errors.New("route12d: invalid ServerHello")
 	}
@@ -369,10 +376,11 @@ func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error 
 	r := &helloReader{b: msg[4:]}
 	version, err := r.u16()
 	if err != nil || version != 0x0303 {
-		return errors.New("route12d: local server did not select TLS 1.2")
+		return errors.New("route12d: invalid ServerHello legacy_version")
 	}
-	if _, err := r.take(32); err != nil {
-		return errBadClientHello
+	random, err := r.take(32)
+	if err != nil || (tls13Full && bytes.Equal(random, helloRetryRequestRandom[:])) {
+		return errors.New("route12d: invalid ServerHello random or unexpected HelloRetryRequest")
 	}
 	sidLen, err := r.u8()
 	if err != nil || sidLen > 32 {
@@ -382,14 +390,14 @@ func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error 
 	if err != nil {
 		return errors.New("route12d: invalid ServerHello SessionID")
 	}
-	if resumeOnly {
+	if resumeOnly || tls13Full {
 		if len(sid) != 32 || !bytes.Equal(sid, hello.SessionID) {
-			return errors.New("route12d: resume-only ServerHello did not echo SessionID")
+			return errors.New("route12d: ServerHello did not echo SessionID")
 		}
 	}
 	suite, err := r.u16()
-	if err != nil || (suite >= 0x1301 && suite <= 0x1305) {
-		return errors.New("route12d: local server selected TLS 1.3 cipher suite")
+	if err != nil || tls13Full != (suite >= 0x1301 && suite <= 0x1305) {
+		return errors.New("route12d: wrong cipher suite for local TLS version")
 	}
 	offered := false
 	for c := hello.CipherSuites; len(c) >= 2; c = c[2:] {
@@ -398,7 +406,13 @@ func validateServerHello(msg []byte, hello *clientHello, resumeOnly bool) error 
 			break
 		}
 	}
-	if !offered || !hello.EMS || !slices.Contains(hello.ALPN, "h2") ||
+	if !offered {
+		return errors.New("route12d: local cipher suite not offered by client")
+	}
+	if tls13Full {
+		return validateTLS13Selection(r, hello)
+	}
+	if !hello.EMS || !slices.Contains(hello.ALPN, "h2") ||
 		(len(hello.SupportedVersions) > 0 && !slices.Contains(hello.SupportedVersions, uint16(0x0303))) {
 		return errors.New("route12d: local TLS parameters not offered by client")
 	}

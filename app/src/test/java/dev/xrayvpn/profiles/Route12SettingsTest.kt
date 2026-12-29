@@ -76,6 +76,41 @@ class Route12SettingsTest {
     }
 
     @Test
+    fun dedicatedTls13RequiresFullHandshakeAndMatchingNames() {
+        val body = """
+            {"outbounds":[{"tag":"proxy","protocol":"vless",
+              "settings":{"address":"entry.test","port":443,
+                "id":"00000000-0000-4000-8000-000000000001","encryption":"none"},
+              "streamSettings":{"network":"chimera","security":"tls",
+                "tlsSettings":{"serverName":"entry.test"},
+                "chimeraSettings":{"host":"entry.test:443","token":"test-only","trafficProfile":"max-feed",
+                  "route12":{"sni":"entry.test","key":"$key","direct":"tls13-full"}}}}]}
+        """.trimIndent()
+        val profile = SubscriptionParser.parse(body).single()
+        val settings = requireNotNull(profile.chimeraSettings)
+        assertTrue(profile.alpn.isEmpty() && profile.fingerprint.isEmpty())
+        assertTrue(settings.allowTls13 && settings.tls13Tunnel)
+        assertFalse(settings.enableSessionResumption)
+        assertFalse(requireNotNull(settings.route12).toJsonFields().containsKey("offer"))
+        assertEquals(ChimeraTrafficProfile.MAX_FEED, settings.trafficProfile)
+        assertFalse(profile.canShareLink)
+        fun tls(values: String) = body.replace("\"tlsSettings\":{", "\"tlsSettings\":{$values,")
+        val explicit = tls(""""minVersion":"1.3","maxVersion":"1.3","enableSessionResumption":false""")
+            .replace("\"token\":", "\"tls13\":true,\"token\":")
+        assertEquals(profile.id, SubscriptionParser.parse(explicit).single().id)
+        for (invalid in listOf(
+            tls(""""enableSessionResumption":true"""), tls(""""minVersion":"1.2""""),
+            tls(""""alpn":["h2"]"""), tls(""""fingerprint":"yandex""""), tls(""""allowInsecure":true"""),
+            body.replace("test-only", ""), body.replace("entry.test:443", "other.test"),
+            body.replace("sni\":\"entry", "sni\":\"other"), body.replace("serverName\":\"entry", "serverName\":\"other"),
+            body.replace("\"direct\":", "\"offer\":\"browser\",\"direct\":"),
+            body.replace("\"direct\":", "\"bootstrapPort\":8443,\"direct\":"),
+            body.replace("\"token\":", "\"tls13\":false,\"token\":"),
+            body.replace("\"token\":", "\"tls13Tunnel\":true,\"token\":"),
+        )) assertTrue(SubscriptionParser.parse(invalid).isEmpty())
+    }
+
+    @Test
     fun resumeOnlyRequiresASeparatePortTicketsAndOneVerifiedName() {
         val body = """
             {"outbounds":[{"tag":"proxy","protocol":"vless",

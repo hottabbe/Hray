@@ -5,6 +5,7 @@ import android.os.Build
 import android.os.Process
 import android.os.SystemClock
 import dev.xrayvpn.BuildConfig
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.ArrayDeque
@@ -71,6 +72,9 @@ internal sealed interface TunnelJournalEvent {
         val tcpFastOpen: Boolean,
         val telegramWarm: Boolean,
         val chimera: JournalChimera = JournalChimera.Off,
+        val chimeraTraffic: ChimeraTrafficProfile = ChimeraTrafficProfile.STANDARD,
+        val chimeraBreaker: Boolean = false,
+        val chimeraTls13Full: Boolean = false,
     ) : TunnelJournalEvent
     data class FeatureSettings(
         val warm: Boolean,
@@ -298,7 +302,9 @@ internal fun TunnelJournalEvent.exportLine(): String = when (this) {
             "keepalive_interval_s=$keepaliveIntervalSeconds sniffing=${sniffing.name} core_dns=$coreDns " +
             "tuned_app_count=$tunedAppCount vless_outbounds=$vlessOutbounds chained_outbounds=$chainedOutbounds " +
             "fragmented_outbounds=$fragmentedOutbounds route_count=$routeCount tcp_fast_open_configured=$tcpFastOpen " +
-            "telegram_warm_configured=$telegramWarm chimera=${chimera.label}"
+            "telegram_warm_configured=$telegramWarm chimera=${chimera.label}" +
+            if (chimera == JournalChimera.Off) "" else
+                " chimera_traffic=${chimeraTraffic.wireName} chimera_breaker=$chimeraBreaker chimera_tls13_full=$chimeraTls13Full"
     is TunnelJournalEvent.FeatureSettings ->
         "settings.features warm=$warm warm_refill=$warmRefill warm_media=$warmMedia " +
             "icmp_udp443=$icmpUdp443 udp_mux=$udpMux fast_dial=$fastDial"

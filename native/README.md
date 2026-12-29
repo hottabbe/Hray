@@ -5,6 +5,12 @@ After a native change, rebuild the AAR and update its checksum here. Android
 and Linux use the same engine patches. The Linux binary includes both the
 client and the server for `network: "chimera"`.
 
+The code on `main` adds `trafficProfile`, `tls13-full` and an independent
+control connection after `v1.2.4`. Both revisions use Xray-core 26.12.22.
+Check the Hray revision or the AAR digest below when matching a client and
+relay. [Compatibility matrix](../docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) ·
+[TLS 1.3 deployment](../docs/CHIMERA_TLS13_SETUP.md).
+
 ## Interactive patch installer
 
 Clone Hray or download **Code → Download ZIP** from GitHub and extract it.
@@ -50,6 +56,9 @@ HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$PWD/xray"
 
 # Patched sources only: the destination must not exist.
 HRAY_BUILD_TARGET=sources bash native/build-hray-libxray.sh "$PWD/hray-patched"
+
+# Optional Route12 dispatcher, built separately for the host.
+GO111MODULE=off CGO_ENABLED=0 go build -trimpath -o "$PWD/route12d" ./tools/route12d
 ```
 
 The Linux-only `HRAY_BUILD_SAME_STACK=1` option builds the loopback
@@ -63,7 +72,7 @@ The app's minimum API and packaged ABI are set in [Gradle](../app/build.gradle.k
 
 | Artifact | SHA-256 |
 | --- | --- |
-| **Hray `app/libs/libXray.aar`** | `b8367ba4dba9165ff236c8db476ecdbbaa192eaf50cb74456de29fc108285e23` |
+| **Hray `app/libs/libXray.aar`** | `2fcdcf7ed45486fed05c8cd68cbcaa3d94c99578f14d8f6937f5eb74c2408d05` |
 | Upstream `libxray-android.zip` | `1b1aa12124a7112af983a6cea74c77f27aadc6b650acf3c5a57019619ba9fa48` |
 | Upstream `libXray.aar` | `4ddb0608ffee6e642ab9cda056c37df0b420a6b1e2be7292de33a1a3f3ca7a9a` |
 
@@ -88,7 +97,7 @@ pinned sources, leaving the Go module cache untouched.
 | [hray-core](hray-core.patch) | TUN and VLESS: lazy dialing, optional warm sockets, flow metrics, UDP/443 handling, fast dial budget and aggregate TCP uplink pacing. |
 | [hray-tls12](hray-tls12.patch) | Explicit TLS 1.2-only bounds use Go TLS by default and reject ECH and XHTTP/3. Normal version negotiation is unchanged. |
 | [hray-yandex-fingerprint](hray-yandex-fingerprint.patch) | Maps `yandex` to the measured uTLS `HelloChrome_155` preset. |
-| [hray-chimera-transport](hray-chimera-transport.patch) | Registers `chimera` and `chimeraSettings`. Implements the client, server, streaming and breaker modes, session handling and Route12. Only Chimera retains the `yandex`/`h2` preset with strict version bounds and checks the actual TLS result before HTTP. |
+| [hray-chimera-transport](hray-chimera-transport.patch) | Registers `chimera` and `chimeraSettings`. Includes traffic presets, breaker, session handling and Route12. The default uses `yandex`/`h2`. An explicit `tls13-full` route uses a dedicated TLS 1.3 `tls13Tunnel` listener without ALPN. Preset checks run on an independent TLS socket using a negotiated exporter-bound exchange or standard HTTP/2 PING for older relays. |
 | [hray-chimera-h2](hray-chimera-h2.patch) | Patches a private copy under `golang.org/x/net/http2/chimera`. Go 1.27's normal HTTP/2 wrappers remain in place. |
 | [hray-multiplex](hray-multiplex.patch) | Preserves explicit UDP mux opt-out and UDP/443 policy when per-protocol pools are disabled. |
 | [hray-libxray-26.12.22](hray-libxray-26.12.22.patch) | Adapts the pinned Android wrapper's share conversion and validation to the new core. |
@@ -99,6 +108,20 @@ Chimera, see the [profile reference](../docs/CHIMERA.md),
 [16 KiB mode](../docs/CHIMERA_16KB.md) and [Route12](../docs/CHIMERA_ROUTE12.md).
 The Android binding also exposes `probeHrayRoute12`, which checks the relay
 over authenticated, protected Route12 sockets using the existing probe paths.
+Each probe opens a fresh socket. Neither probes nor `chimera-16kb` start the
+periodic exchange.
+
+### Connection lifetime
+
+In `stream-one`, `max-chat` and `max-feed` start one control connection
+per profile and destination after the first successful stream. The control
+socket is independent of the HTTP/2 data pools. On `tls13-full` the client
+and listener negotiate support in the authenticated POST response. The
+separate socket then carries an application challenge and receipt inside
+verified TLS 1.3. Other HTTP/2 relays use a separate PING connection.
+Only application streams refresh the five-minute idle budget. Cancelling
+the outbound owner stops background dials even if the profile is still
+reachable. [Protocol and record sizes](../docs/CHIMERA_ROUTE12.md#служебное-соединение).
 
 The dedicated Telegram pool holds up to three single-use sockets for 20 s.
 Optional refill runs for 60 s. With debug logging armed, `hray.flow` reports
@@ -119,11 +142,23 @@ work=$(mktemp -d)
 TMPDIR="$work" HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$work/xray"
 (
   cd "$work"/hray-libxray.*/core
-  go test ./infra/conf -run '^TestHray'
-  go test ./transport/internet/chimera golang.org/x/net/http2/chimera ./transport/internet/splithttp
+  go test -race -count=1 -run '^TestHray' ./infra/conf
+  go test -race -count=1 ./transport/internet/chimera golang.org/x/net/http2/chimera
+  go test ./transport/internet/splithttp
+  go vet ./transport/internet/chimera
 )
 (cd tools/route12d && GO111MODULE=off go test -race .)
 ```
+
+`TestHrayCompanionLifetimeAndRecords` observes encrypted writes below TLS
+and advances a test clock through multiple exchanges. The companion,
+traffic and lifecycle tests also cover invalid credentials, stale exchanges,
+concurrent opens, retirement and active data streams. The dispatcher has
+separate [TLS 1.3 routing tests](../tools/route12d/tls13_test.go).
+For Android import and config generation, run
+`./gradlew :app:testDebugUnitTest :app:compileDebugAndroidTestKotlin`.
+The second task compiles device tests; use `:app:connectedDebugAndroidTest`
+with a compatible device to run them.
 
 ## Android binding
 

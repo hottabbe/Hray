@@ -1,6 +1,7 @@
 package dev.xrayvpn.vpn
 
 import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.chimeraOuterProfile
 import dev.xrayvpn.profiles.VlessProfile
 import dev.xrayvpn.profiles.VlessTransport
@@ -41,11 +42,12 @@ internal object XrayConfig {
         val balancingTags = plan?.balancers.orEmpty().mapIndexed { i, item -> item.tag to "subscription-balancer-$i" }.toMap()
         val needsDirect = userRules.any { it.action == UserRouteAction.DIRECT }
         val needsBlock = userRules.any { it.action == UserRouteAction.BLOCK }
-        val breakerHop = if (chimeraAutoBreaker) profile.chimeraOuterProfile else null
+        val outer = profile.chimeraOuterProfile
         val outbounds = if (plan == null) JSONArray().apply {
             put(outbound(
                 profile, options, "proxy", advanced = advanced,
                 chimeraAutoBreaker = chimeraAutoBreaker,
+                chimeraTraffic = advanced.chimeraTrafficProfile,
             ))
             if (needsDirect) put(json("tag" to "direct", "protocol" to "freedom"))
             if (needsBlock) put(json("tag" to "block", "protocol" to "blackhole"))
@@ -61,7 +63,8 @@ internal object XrayConfig {
                 val fragment = if (advanced.useSubscriptionFragment) node.fragment else null
                 put(outbound(
                     node.profile, local, tags.getValue(node.tag), dialer, fragment, advanced, node.socketStrategy,
-                    chimeraAutoBreaker = node.profile === breakerHop,
+                    chimeraAutoBreaker = chimeraAutoBreaker && node.profile === outer,
+                    chimeraTraffic = if (node.profile === outer) advanced.chimeraTrafficProfile else null,
                 ))
             }
             plan.blockTags.forEach { put(json("tag" to tags.getValue(it), "protocol" to "blackhole")) }
@@ -196,6 +199,7 @@ internal object XrayConfig {
         advanced: XrayAdvancedOptions,
         socketStrategy: SocketDomainStrategy = SocketDomainStrategy.AsIs,
         chimeraAutoBreaker: Boolean = false,
+        chimeraTraffic: ChimeraTrafficProfile? = null,
     ): JSONObject {
         profile.validateChimeraProfile()
         val stream = json("security" to profile.security)
@@ -238,7 +242,7 @@ internal object XrayConfig {
                 val chimera = profile.chimeraSettings ?: ChimeraSettings()
                 val host = chimera.host.ifEmpty { profile.transportHost.ifEmpty { profile.serverName } }
                 chimera.route12?.let { require(it.acceptsEndpoint(profile.port, profile.serverName, host)) }
-                stream.put("chimeraSettings", JSONObject(chimera.wireFields()).apply {
+                stream.put("chimeraSettings", JSONObject(chimera.wireFields(chimeraTraffic)).apply {
                     put("host", host)
                     if (chimeraAutoBreaker) put("mode", ChimeraSettings.BREAKER_MODE)
                 })
@@ -267,8 +271,9 @@ internal object XrayConfig {
             }
             "tls" -> {
                 if (profile.transport == VlessTransport.CHIMERA) {
-                    settings.put("alpn", JSONArray(listOf("h2")))
-                    settings.put("minVersion", "1.2")
+                    val tunnel = profile.chimeraSettings?.tls13Tunnel == true
+                    if (!tunnel) settings.put("alpn", JSONArray(listOf("h2")))
+                    settings.put("minVersion", if (tunnel) "1.3" else "1.2")
                     settings.put("maxVersion", if (profile.allowsChimeraTls13) "1.3" else "1.2")
                     settings.put("enableSessionResumption", profile.chimeraSettings?.enableSessionResumption ?: true)
                 } else if (profile.alpn.isNotEmpty()) {

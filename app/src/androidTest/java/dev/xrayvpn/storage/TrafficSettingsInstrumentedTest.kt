@@ -1,6 +1,7 @@
 package dev.xrayvpn.storage
 
 import androidx.test.platform.app.InstrumentationRegistry
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.vpn.DnsQueryStrategy
 import dev.xrayvpn.vpn.XrayAdvancedOptions
@@ -11,6 +12,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class TrafficSettingsInstrumentedTest {
+    @Test fun chimeraServerOverrideCanClearTheSubscriptionPreset() {
+        val store = ServerSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
+        val id = "test-traffic-${System.nanoTime()}"
+        val base = TrafficSettings()
+        val group = base.copy(advanced = XrayAdvancedOptions(chimeraTrafficProfile = ChimeraTrafficProfile.MAX_FEED))
+        try {
+            store.write(id, null, base, group)
+            val subscription = store.read(id, null).applyTo(base)
+            assertEquals(group, subscription)
+            for (choice in listOf(ChimeraTrafficProfile.STANDARD, ChimeraTrafficProfile.MAX_CHAT, null)) {
+                val value = base.copy(advanced = XrayAdvancedOptions(chimeraTrafficProfile = choice))
+                store.write(id, "node", subscription, value)
+                assertEquals(value, store.read(id, "node").applyTo(subscription))
+            }
+        } finally {
+            store.delete(id, listOf("node"))
+        }
+    }
+
     @Test fun xrayControlsSurviveWriteAndRead() {
         val store = TrafficSettingsStore(InstrumentationRegistry.getInstrumentation().targetContext)
         val original = store.read()

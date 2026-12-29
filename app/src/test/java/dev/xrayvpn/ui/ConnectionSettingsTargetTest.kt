@@ -1,6 +1,7 @@
 package dev.xrayvpn.ui
 
 import dev.xrayvpn.profiles.ChimeraSettings
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.Route12Settings
 import dev.xrayvpn.profiles.SubscriptionFragment
 import dev.xrayvpn.profiles.SubscriptionNode
@@ -132,6 +133,27 @@ class ConnectionSettingsTargetTest {
         assertEquals("1.2–1.3", outside["Версии TLS"])
         assertEquals("h2", outside["ALPN"])
         assertEquals("Задан", outside["Токен доступа"])
+    }
+
+    @Test fun trafficSelectorAndTunnelDetailsFollowThePhysicalRelay() {
+        val special = relay.copy(
+            fingerprint = "", chimeraSettings = ChimeraSettings(
+                route12 = Route12Settings(sni = relay.serverName, key = "a".repeat(64), direct = "tls13-full"),
+                allowTls13 = true, bearerToken = "test-only", trafficProfile = ChimeraTrafficProfile.MAX_CHAT,
+            ),
+        )
+        val chain = requireNotNull(special.withA2Reality(reality))
+        val editor = target(chain)
+        assertFalse(target(node).hasChimera)
+        assertTrue(ConnectionSettingsTarget(listOf(node, chain)).hasChimera)
+        assertTrue(editor.hasChimera)
+        assertEquals(ChimeraTrafficProfile.MAX_CHAT, editor.importedTraffic)
+        val values = editor.chimeraDetails(XrayAdvancedOptions(tlsFingerprint = "firefox")).toMap()
+        assertEquals("Только 1.3", values["Версии TLS"])
+        assertEquals("Не передаётся", values["ALPN"])
+        assertEquals("Включено", values["Совпадение имён"])
+        assertFalse("Предложение TLS" in values)
+        assertTrue(ConnectionSettingsTarget(listOf(chain), chain, autoBreaker = true).breakerActive)
     }
 
     @Test fun route12ShowsConfiguredLimitsButNoCredentialsOrJsonAddress() {

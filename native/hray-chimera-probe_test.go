@@ -51,12 +51,16 @@ func TestHrayRoute12AutomaticProbe(t *testing.T) {
 		token      string
 		capped     bool
 		resumeOnly bool
+		tls13Full  bool
 		want       bool
 	}{
 		{name: "healthy", token: "test-token"},
 		{name: "silent cutoff", token: "test-token", capped: true, want: true},
 		{name: "unauthorized", token: "invalid-token", capped: true},
 		{name: "resume-only cutoff", token: "test-token", capped: true, resumeOnly: true, want: true},
+		{name: "tls13-full healthy", token: "test-token", tls13Full: true},
+		{name: "tls13-full cutoff", token: "test-token", capped: true, tls13Full: true, want: true},
+		{name: "tls13-full unauthorized", token: "invalid-token", capped: true, tls13Full: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -71,14 +75,24 @@ func TestHrayRoute12AutomaticProbe(t *testing.T) {
 			if tt.capped {
 				server.Listener = probeCappedListener{server.Listener}
 			}
-			server.EnableHTTP2 = true
-			server.TLS = &gotls.Config{
-				Certificates: []gotls.Certificate{cert},
-				MinVersion:   gotls.VersionTLS12,
-				MaxVersion:   gotls.VersionTLS12,
+			if tt.tls13Full {
+				server.Config.Protocols = new(http.Protocols)
+				server.Config.Protocols.SetUnencryptedHTTP2(true)
+				server.Listener = newTunnelListener(server.Listener, &gotls.Config{
+					Certificates: []gotls.Certificate{cert}, SessionTicketsDisabled: true,
+					MinVersion: gotls.VersionTLS13, MaxVersion: gotls.VersionTLS13,
+				}, cfg.Host, cfg.Token)
+				server.Start()
+			} else {
+				server.EnableHTTP2 = true
+				server.TLS = &gotls.Config{
+					Certificates: []gotls.Certificate{cert},
+					MinVersion:   gotls.VersionTLS12,
+					MaxVersion:   gotls.VersionTLS12,
+				}
+				server.TLS.SetSessionTicketKeys([][32]byte{{1}})
+				server.StartTLS()
 			}
-			server.TLS.SetSessionTicketKeys([][32]byte{{1}})
-			server.StartTLS()
 			defer server.Close()
 			port := server.Listener.Addr().(*net.TCPAddr).Port
 			client := transportSettings(false, tt.token, certPEM, nil)
@@ -100,6 +114,11 @@ func TestHrayRoute12AutomaticProbe(t *testing.T) {
 			clientTLS := client.SecuritySettings.(*tls.Config)
 			clientTLS.ServerName = "entry.test"
 			clientTLS.EnableSessionResumption = tt.resumeOnly
+			if tt.tls13Full {
+				route.Direct = RouteTLS13Full
+				clientTLS.MinVersion, clientTLS.MaxVersion = "1.3", "1.3"
+				clientTLS.NextProtocol, clientTLS.Fingerprint = nil, ""
+			}
 			dest := xnet.TCPDestination(xnet.LocalHostIP, xnet.Port(port))
 			if got := ProbeRoute12(t.Context(), dest, client); got != tt.want {
 				t.Fatalf("ProbeRoute12 = %t, want %t", got, tt.want)

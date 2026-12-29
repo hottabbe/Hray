@@ -215,11 +215,12 @@ object SubscriptionParser {
         val serverName = query["sni"]?.takeIf { it.isNotEmpty() }?.let {
             normalizeHost(it) ?: return null
         } ?: if (security == "tls" || security == "none") host else return null
+        val chimeraFp = if (chimeraSettings?.tls13Tunnel == true) "" else "yandex"
         val fingerprint = query["fp"].orEmpty().ifEmpty {
-            if (security == "reality") "chrome" else if (transport == VlessTransport.CHIMERA) "yandex" else ""
+            if (security == "reality") "chrome" else if (transport == VlessTransport.CHIMERA) chimeraFp else ""
         }
         if (!validFingerprint(fingerprint, reality = security == "reality")) return null
-        if (transport == VlessTransport.CHIMERA && fingerprint != "yandex") return null
+        if (transport == VlessTransport.CHIMERA && fingerprint != chimeraFp) return null
 
         val publicKey: String
         val shortId: String
@@ -248,7 +249,8 @@ object SubscriptionParser {
                 if ("h3" in alpn && (transport != VlessTransport.XHTTP || alpn.size != 1)) return null
                 if (usesHttp1Upgrade && "h2" in alpn) return null
                 if (transport == VlessTransport.GRPC && alpn.isNotEmpty() && alpn != listOf("h2")) return null
-                if (transport == VlessTransport.CHIMERA && alpn.isNotEmpty() && alpn != listOf("h2")) return null
+                if (transport == VlessTransport.CHIMERA && alpn.isNotEmpty() &&
+                    (chimeraSettings?.tls13Tunnel == true || alpn != listOf("h2"))) return null
             }
             "none" -> {
                 if (listOf("sni", "pbk", "sid", "fp", "alpn").any { !query[it].isNullOrEmpty() }) {

@@ -1,0 +1,11 @@
+{
+  "listen": "0.0.0.0:${CHIMERA_PUBLIC_PORT}",
+  "fallback_cert": 1,
+  "routes": [{
+    "sni": "${CHIMERA_HOST}",
+    "target": "${CHIMERA_PUBLIC_TARGET}",
+    "local": "127.0.0.1:${CHIMERA_BACKEND_PORT}",
+    "key": "${CHIMERA_ROUTE_KEY}",
+    "direct": "tls13-full"
+  }]
+}

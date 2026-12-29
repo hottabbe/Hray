@@ -1,5 +1,6 @@
 package dev.xrayvpn.storage
 
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.XhttpSettings
 import dev.xrayvpn.vpn.CoreTrafficOptions
@@ -11,6 +12,18 @@ import org.junit.Test
 
 class ConnectionOverridesTest {
     private val global = TrafficSettings(core = CoreTrafficOptions(sniffing = true, tcpKeepAliveIdle = 60))
+
+    @Test fun serverCanUseImportedChimeraPresetOrForceStandardOverSubscription() {
+        fun traffic(preset: ChimeraTrafficProfile?) = global.copy(advanced = XrayAdvancedOptions(chimeraTrafficProfile = preset))
+        val subscription = traffic(ChimeraTrafficProfile.MAX_CHAT)
+        val refreshed = traffic(ChimeraTrafficProfile.MAX_FEED)
+        for (preset in listOf(null, ChimeraTrafficProfile.STANDARD)) {
+            val diff = ConnectionOverrides.between(subscription, traffic(preset))
+            val restored = ConnectionOverrides(diff.applyTo(TrafficSettings()), diff.fields)
+            assertEquals(traffic(preset), restored.applyTo(refreshed))
+        }
+        assertEquals(refreshed, ConnectionOverrides.between(subscription, subscription).applyTo(refreshed))
+    }
 
     @Test fun changingOneServerFieldDoesNotPinTheOtherSubscriptionDefaults() {
         val group = global.copy(

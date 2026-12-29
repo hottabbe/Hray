@@ -47,6 +47,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.xrayvpn.profiles.ChimeraTrafficProfile
 import dev.xrayvpn.profiles.GrpcSettings
 import dev.xrayvpn.profiles.MAX_WEB_SOCKET_HEARTBEAT_SECONDS
 import dev.xrayvpn.profiles.MkcpSettings
@@ -157,14 +158,38 @@ internal fun TrafficSettingsScreen(
             }
         }
         if (target != null) {
-            if (primary != null) {
-                target.profile?.chimeraMode?.let { mode ->
-                    item("server-chimera") {
-                        TrafficCard(mode.displayName, "Параметры ретранслятора заданы профилем.") {
-                            target.chimeraDetails(advanced).forEach { (name, value) -> ProfileValue(name, value) }
+            if (target.hasChimera) item("server-chimera") {
+                TrafficCard(target.profile?.chimeraMode?.displayName ?: "Chimera") {
+                    val selected = advanced.chimeraTrafficProfile
+                    val imported = target.importedTraffic
+                    val inherited = defaults.advanced.chimeraTrafficProfile
+                    TrafficChoice(
+                        "Профиль трафика", selected?.wireName.orEmpty(),
+                        buildMap {
+                            put("", if (imported == null) "Из профиля каждого сервера" else "Из профиля · ${imported.title}")
+                            for (preset in ChimeraTrafficProfile.entries) {
+                                val suffix = if (!subscription && inherited == preset) " · подписка" else ""
+                                put(preset.wireName, preset.title + suffix)
+                            }
+                        }, enabled = true,
+                    ) {
+                        update {
+                            draft.copy(advanced = advanced.copy(chimeraTrafficProfile = ChimeraTrafficProfile.fromWire(it)))
                         }
                     }
+                    TrafficCaption(when (selected ?: imported) {
+                        null -> "Применяется только к серверам Chimera."
+                        ChimeraTrafficProfile.STANDARD -> "Обычное соединение Chimera без периодических проверок."
+                        ChimeraTrafficProfile.MAX_CHAT -> "Одно соединение для данных. Проверка каждые 29 секунд идёт по отдельному TLS-соединению."
+                        ChimeraTrafficProfile.MAX_FEED -> "До четырёх соединений для данных. Дополнительные закрываются после 5 секунд простоя. Для проверки каждые 29 секунд используется отдельное TLS-соединение."
+                    })
+                    if (target.breakerActive) TrafficCaption(
+                        "Пока работает 16KB-Breaker, он сам управляет соединениями. Выбранный профиль сохранён.",
+                    )
+                    target.chimeraDetails(advanced).forEach { (name, value) -> ProfileValue(name, value) }
                 }
+            }
+            if (primary != null) {
                 item("server-connection") {
                     TrafficCard("Соединение") {
                         target.details(draft).forEach { (name, value) -> ProfileValue(name, value) }

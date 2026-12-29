@@ -11,7 +11,7 @@ internal class AutoChimeraBreaker(
 )
 
 /** Follow the selected proxy's dialer chain, never a balancer or a per-app outbound. */
-private fun JSONObject.outerChimera(): JSONObject? {
+internal fun JSONObject.outerChimera(): JSONObject? {
     val outbounds = getJSONArray("outbounds")
     val byTag = (0 until outbounds.length()).map(outbounds::getJSONObject).associateBy { it.getString("tag") }
     var node = byTag["proxy"] ?: return null

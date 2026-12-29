@@ -1,5 +1,17 @@
 # Документация Hray
 
+Эти инструкции относятся к `main`. Для APK **v1.2.4** откройте
+[документацию тега](https://github.com/hottabbe/Hray/tree/v1.2.4/docs).
+Профили трафика Chimera и `tls13-full` добавлены после этого выпуска.
+
+| Задача | С чего начать |
+| --- | --- |
+| Попробовать новый клиент рядом с обычным Hray | [Сборка Preview](../README.md#сборка) |
+| Выбрать «Чат» или «Лента» на имеющемся сервере | [Настройки сервера и подписки](CHIMERA.md#профили-трафика) |
+| Развернуть обычный A1 или A2 с Nginx | [Базовая установка](CHIMERA_SERVER_SETUP.md) |
+| Включить отдельный обмен 46/32 Б | [Установка и обновление `tls13-full`](CHIMERA_TLS13_SETUP.md) |
+| Понять, почему нет служебного обмена | [Журнал и диагностика](NETWORK_COMPATIBILITY.md#диагностика-chimera) |
+
 ## Клиент Android
 
 - [Установка и быстрый старт](../README.md#быстрый-старт)
@@ -11,7 +23,8 @@
 ## Chimera и сервер
 
 - [Профили A1 и A2](CHIMERA.md) и [установка ретранслятора](CHIMERA_SERVER_SETUP.md)
-- [Route12 и `resume-only`](CHIMERA_ROUTE12.md)
+- [Route12: `full-or-resume`, `resume-only` и `tls13-full`](CHIMERA_ROUTE12.md)
+- [Служебное соединение](CHIMERA_ROUTE12.md#служебное-соединение) и [результаты проверок A1/A2](CHIMERA.md#проверки-и-отчёты)
 - [Серверные и клиентские шаблоны](chimera-relay/README.md)
 - [16KB-Breaker](CHIMERA_16KB.md) и [проверка HTTP-ответов](CHIMERA_ACTIVE_PROBE.md)
 - [Установщик патчей, сборка и состав ядра](../native/README.md) (англ.)

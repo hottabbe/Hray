@@ -24,6 +24,8 @@ type clientHello struct {
 	Ticket            []byte
 	EMS               bool
 	SupportedVersions []uint16
+	KeyShare          []byte
+	HasPSK            bool
 }
 
 type helloReader struct {
@@ -219,6 +221,10 @@ func parseClientHello(raw []byte) (*clientHello, error) {
 			hello.EMS = true
 		case 35: // session_ticket
 			hello.Ticket = data
+		case 41, 42: // pre_shared_key, early_data
+			hello.HasPSK = true
+		case 51: // key_share; an opaque view until a TLS 1.3 route is authenticated
+			hello.KeyShare = data
 		case 43: // supported_versions
 			if len(data) < 3 {
 				return nil, errBadClientHello

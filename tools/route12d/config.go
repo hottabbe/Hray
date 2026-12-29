@@ -63,6 +63,7 @@ type route struct {
 	target     string
 	local      string
 	resumeOnly bool
+	tls13Full  bool
 }
 
 func decodeKey32(value string) ([]byte, error) {
@@ -202,11 +203,8 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 		if err != nil {
 			return nil, fmt.Errorf("routes[%d].key: %w", i, err)
 		}
-		resumeOnly := false
 		switch entry.Direct {
-		case "", "full-or-resume":
-		case "resume-only":
-			resumeOnly = true
+		case "", "full-or-resume", "resume-only", "tls13-full":
 		default:
 			return nil, fmt.Errorf("routes[%d].direct: unsupported value %q", i, entry.Direct)
 		}
@@ -215,7 +213,8 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 			key:        key,
 			target:     entry.Target,
 			local:      entry.Local,
-			resumeOnly: resumeOnly,
+			resumeOnly: entry.Direct == "resume-only",
+			tls13Full:  entry.Direct == "tls13-full",
 		}
 	}
 	fallbackViaNginx := false
@@ -240,6 +239,9 @@ func buildRuntimeConfig(c Config) (*runtimeConfig, error) {
 		// With fallback_cert=0, unmatched/malformed traffic terminates at the
 		// route's local Nginx listener instead.
 		if fallbackViaNginx {
+			if fallback.tls13Full {
+				return nil, errors.New("fallback_cert=0 requires a separate public TLS listener")
+			}
 			rc.fallbackTarget = fallback.local
 		} else {
 			rc.fallbackTarget = fallback.target

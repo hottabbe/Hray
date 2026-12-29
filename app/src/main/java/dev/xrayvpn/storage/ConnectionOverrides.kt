@@ -89,6 +89,7 @@ internal class ConnectionOverrides(val values: TrafficSettings, val fields: Set<
                     useSubscriptionFragment = pick("providerFragment", advanced.useSubscriptionFragment, other.useSubscriptionFragment),
                     tlsFingerprint = pick("tlsFp", advanced.tlsFingerprint, other.tlsFingerprint),
                     realityFingerprint = pick("realityFp", advanced.realityFingerprint, other.realityFingerprint),
+                    chimeraTrafficProfile = pick("chimeraTraffic", advanced.chimeraTrafficProfile, other.chimeraTrafficProfile),
                     grpcOverride = pick("grpcOverride", advanced.grpcOverride, other.grpcOverride),
                     grpc = if (use("legacyGrpc", false)) custom else GrpcSettings(
                         serviceName = pick("grpcService", grpc.serviceName, custom.serviceName),

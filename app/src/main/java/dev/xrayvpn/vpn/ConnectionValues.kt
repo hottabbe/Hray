@@ -22,11 +22,11 @@ internal fun VlessProfile.requiredSniffing(userRules: List<UserRouteRule>): List
 }
 
 internal val VlessProfile.allowsChimeraTls13: Boolean
-    get() = transport == VlessTransport.CHIMERA && chimeraSettings?.allowTls13 == true && chimeraSettings.route12 == null
+    get() = transport == VlessTransport.CHIMERA && chimeraSettings?.allowTls13 == true
 
 internal fun VlessProfile.clientHello(advanced: XrayAdvancedOptions, primary: Boolean): String = when {
     transport == VlessTransport.MKCP || security == "none" -> ""
-    transport == VlessTransport.CHIMERA -> "yandex"
+    transport == VlessTransport.CHIMERA -> if (chimeraSettings?.tls13Tunnel == true) "" else "yandex"
     else -> advanced.fingerprintFor(fingerprint, security, primary)
 }
 

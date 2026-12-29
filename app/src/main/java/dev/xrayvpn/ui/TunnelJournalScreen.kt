@@ -1022,7 +1022,9 @@ private fun TunnelJournalEvent.title(): String = when (this) {
     is TunnelJournalEvent.InterfaceSettings -> "Настройки VPN-интерфейса"
     is TunnelJournalEvent.CoreSettings ->
         if (chimera == dev.xrayvpn.vpn.JournalChimera.Off) "Настройки ядра Xray"
-        else "Настройки ядра Xray · Chimera ${chimera.label}"
+        else "Настройки ядра Xray · Chimera ${chimera.label} · " +
+            (if (chimeraBreaker) "16KB-Breaker" else chimeraTraffic.title) +
+            (if (chimeraTls13Full) " · TLS 1.3 без ALPN" else "")
     is TunnelJournalEvent.Underlay -> "Доступные сети Android"
     TunnelJournalEvent.UnderlayUnavailable -> "Не удалось наблюдать сеть"
     TunnelJournalEvent.UserMarkedDelay -> "Задержка отмечена вручную"
