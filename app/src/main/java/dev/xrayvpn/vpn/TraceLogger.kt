@@ -34,9 +34,9 @@ internal const val DEFAULT_TRACE_GAP_MILLIS = 50
 internal const val MIN_TRACE_GAP_MILLIS = 10
 internal const val MAX_TRACE_GAP_MILLIS = 5000
 
-// Pinned upstream versions from native/README.md. The header must stay truthful if they change.
-internal const val TRACE_LIBXRAY_VERSION = "26.11.9"
-internal const val TRACE_XRAY_CORE_VERSION = "26.12.22"
+// Pinned core versions from native/README.md. The header must stay truthful if they change.
+internal const val TRACE_LIBXRAY_VERSION = "0.1.0"
+internal const val TRACE_XRUSTCORE_VERSION = "0.1.0"
 
 internal data class TraceEnvironment(
     val buildVersionName: String,
@@ -613,8 +613,9 @@ internal class TraceStore(
             .append(" (API ").append(environment.androidApi).append("); abi ")
             .append(headerText(environment.abi, 16)).append('\n')
         append("# core: libXray v").append(TRACE_LIBXRAY_VERSION)
-            .append("; Xray-core v").append(TRACE_XRAY_CORE_VERSION).append('\n')
-        append("# layer CORE is Xray core\n")
+            .append("; XRustCore v").append(TRACE_XRUSTCORE_VERSION)
+            .append(" (Xray 26.12.22 compatibility target)\n")
+        append("# layer CORE is XRustCore\n")
         append("# mode: ").append(state.mode.value.name).append('\n')
         append("# session at snapshot: ")
         val session = lastSession
@@ -697,7 +698,7 @@ private fun StringBuilder.appendTraceRecord(record: TraceRecord) {
     append(formatTraceRecord(record)).append('\n')
 }
 
-private fun TraceLayer.traceLabel(): String = if (this == TraceLayer.CORE) "CORE(Xray)" else name
+private fun TraceLayer.traceLabel(): String = if (this == TraceLayer.CORE) "CORE(XRustCore)" else name
 
 private fun TraceKind.traceLabel(): String = when (this) {
     TraceKind.EVENT -> "event"

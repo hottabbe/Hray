@@ -54,7 +54,7 @@ import dev.xrayvpn.vpn.DownloadProbeReport
 import dev.xrayvpn.vpn.DownloadProbeStatus
 import dev.xrayvpn.vpn.LatencyProbe
 import dev.xrayvpn.vpn.LatencyReport
-import dev.xrayvpn.vpn.TRACE_XRAY_CORE_VERSION
+import dev.xrayvpn.vpn.TRACE_XRUSTCORE_VERSION
 import dev.xrayvpn.vpn.TunnelSession
 import dev.xrayvpn.vpn.TunnelStatus
 import java.text.SimpleDateFormat
@@ -369,7 +369,7 @@ internal fun SettingsListScreen(
         }
         item("footer") {
             Text(
-                "Xray-core v$TRACE_XRAY_CORE_VERSION",
+                "XRustCore v$TRACE_XRUSTCORE_VERSION",
                 Modifier.fillMaxWidth().padding(top = 4.dp, bottom = 8.dp),
                 textAlign = TextAlign.Center,
                 color = MaterialTheme.colorScheme.outline,

@@ -15,17 +15,19 @@
 
 ## Запуск стенда
 
-Скрипты находятся в [`tools/tspu-bench/`](../tools/tspu-bench/). Нужны Linux с доступными непривилегированными user/network namespaces, `ip`, `tc`, `ethtool`, `tshark`, `curl` с H2, `openssl`, Go и Python. Для A1/A2 используется [Linux-сборка Xray](../native/README.md#builds), режим `stream-one`. Требуется Nginx 1.29.7 или совместимый с HTTP/2 к upstream. Пути ниже указывают на локальные бинарники и тестовый **ECDSA**-сертификат с `SAN=DNS:localhost`: для TLS 1.2 в `nginx.conf.template` заданы только ECDSA-шифры. Собирайте `site.go` в обычном режиме Go, без `GO111MODULE=off`: маршрутам `POST /upload` и `GET /` нужен современный `ServeMux`.
+Скрипты находятся в [`tools/tspu-bench/`](../tools/tspu-bench/). Нужны Linux с доступными непривилегированными user/network namespaces, `ip`, `tc`, `ethtool`, `tshark`, `curl` с H2, `openssl`, Rust для [XRustCore](../native/README.md#xrustcore), Go для вспомогательных инструментов и Python. Для A1/A2 используется Linux-сборка `xrustcore`, режим `stream-one`. Требуется Nginx 1.29.7 или совместимый с HTTP/2 к upstream. Пути ниже указывают на локальные бинарники и тестовый **ECDSA**-сертификат с `SAN=DNS:localhost`: для TLS 1.2 в `nginx.conf.template` заданы только ECDSA-шифры. Собирайте `site.go` в обычном режиме Go, без `GO111MODULE=off`: маршрутам `POST /upload` и `GET /` нужен современный `ServeMux`.
 
 ```bash
 repo="$PWD" # корень Hray
 tools="$repo/tools/tspu-bench"
-HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh "$repo/xray"
+git clone --branch rust https://github.com/hottabbe/Xray-core.git ./xrustcore-src
+(cd ./xrustcore-src/rust && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
+install -m 0755 ./xrustcore-src/rust/target/release/xrustcore ./xrustcore
 go build -trimpath -o ./tspu-site "$tools/site.go"
 python3 -m venv ./tspu-venv
 ./tspu-venv/bin/pip install -r "$tools/requirements.txt"
 export PYTHON="$PWD/tspu-venv/bin/python" PYTHONDONTWRITEBYTECODE=1
-args=(--site ./tspu-site --xray ./xray --nginx ./nginx --cert ./cert.pem --key ./key.pem)
+args=(--site ./tspu-site --xray ./xrustcore --nginx ./nginx --cert ./cert.pem --key ./key.pem)
 
 # Для каждого профиля и сценария — по 20 независимых сессий на вариант.
 # JOBS=1 исключает конкуренцию между прогонами на одном хосте.
@@ -297,7 +299,7 @@ W2: доля в пяти бакетах `<128 / 128–4095 / 4096–16000 / 1600
 
 ### Контроль на том же стеке и сборки
 
-`HRAY_BUILD_TARGET=linux-amd64 HRAY_BUILD_SAME_STACK=1 bash native/build-hray-libxray.sh /absolute/path/to/tspu-same-stack` собирает локальный HTTP/2-мост. Обозначение `https12-same` — прямой TLS 1.2/H2 к тому же Nginx, с тем же uTLS `yandex` и приватным H2 транспортом, без VLESS/XHTTP на наблюдаемом отрезке. Сценарий HTTPX обращается к мосту по loopback h2c, за пределами захвата. Дымовая загрузка 2 МиБ прошла SHA‑256; префикс JA4 совпал с Chimera (`t13d1517h2`). Мост сохраняет сценарии нагрузки, но может менять момент отправки отдельных запросов.
+В архивной серии локальный HTTP/2-мост собирался отдельной Go-сборкой Hray с `HRAY_BUILD_SAME_STACK=1` (файл [`same-stack.go`](../tools/tspu-bench/same-stack.go)); в XRustCore этот вспомогательный стенд не входит, а сохранённые результаты остаются в JSON. Обозначение `https12-same` — прямой TLS 1.2/H2 к тому же Nginx, с тем же uTLS `yandex` и приватным H2 транспортом, без VLESS/XHTTP на наблюдаемом отрезке. Сценарий HTTPX обращается к мосту по loopback h2c, за пределами захвата. Дымовая загрузка 2 МиБ прошла SHA‑256; префикс JA4 совпал с Chimera (`t13d1517h2`). Мост сохраняет сценарии нагрузки, но может менять момент отправки отдельных запросов.
 
 ### Завершённые сравнения с контролем на том же стеке
 

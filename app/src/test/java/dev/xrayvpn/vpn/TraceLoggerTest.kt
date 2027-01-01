@@ -119,7 +119,7 @@ class TraceLoggerTest {
         assertEquals("GAP_ALERT", gap.name)
         assertTrue(gap.detail, gap.detail.contains("gap_ms=100"))
         assertTrue(gap.detail, gap.detail.contains("prev=SYS:cpu_sample"))
-        assertTrue(gap.detail, gap.detail.contains("next=CORE(Xray):xray_run"))
+        assertTrue(gap.detail, gap.detail.contains("next=CORE(XRustCore):xray_run"))
         assertTrue(gap.detail, gap.detail.contains("open_spans=1(TRANS:dial)"))
         assertTrue(gap.detail, gap.detail.contains("adjacent_sys=prev"))
         assertTrue(gap.detail, gap.detail.contains("queue_depth="))
@@ -389,15 +389,16 @@ class TraceLoggerTest {
         assertTrue(header.contains("# build: 0.9.5-test (37)"))
         assertTrue(header.contains("Xiaomi 2510DPC44G"))
         assertTrue(header.contains("Android 16 (API 36); abi arm64-v8a"))
-        assertTrue(header.contains("libXray v26.11.9"))
-        assertTrue(header.contains("Xray-core v26.12.22"))
+        assertTrue(header.contains("libXray v0.1.0"))
+        assertTrue(header.contains("XRustCore v0.1.0"))
+        assertTrue(header.contains("Xray 26.12.22 compatibility target"))
         assertTrue(header.contains("# mode: NORMAL"))
         assertTrue(header.contains("protocol=vless transport=ws network=tcp"))
         assertTrue(header.contains("no causal claims"))
     }
 
     @Test
-    fun formatterIsSingleLineAndNamesCoreAsXray() {
+    fun formatterIsSingleLineAndNamesCoreAsXRustCore() {
         val clock = Clock()
         val (store, _) = recorder(TraceMode.PROFILE_TRACE, clock)
         store.event(TraceLayer.CORE, "xray_run", "detail with\nnewline\tand tabs")
@@ -405,7 +406,7 @@ class TraceLoggerTest {
         val line = formatTraceRecord(record)
 
         assertFalse(line.contains('\n'))
-        assertTrue(line, line.contains("CORE(Xray) INFO kind=event name=xray_run"))
+        assertTrue(line, line.contains("CORE(XRustCore) INFO kind=event name=xray_run"))
         assertTrue(line, line.contains("+0ns d=+0ns dcore=na"))
         assertTrue(line, line.contains("2026-12-03T00:00:00.000000000Z"))
         assertTrue(line, line.contains("pid=4242 tid=5150"))

@@ -1,7 +1,7 @@
 package dev.xrayvpn.vpn
 
 /**
- * Revision of the embedded Xray-core, as pinned by native/README.md
- * (the trace records the same upstream release).
+ * Version of the embedded XRustCore, as pinned by native/README.md.
+ * XRustCore targets compatibility with Xray-core 26.12.22.
  */
-internal const val XRAY_CORE_VERSION = "v26.12.22"
+internal const val XRAY_CORE_VERSION = "v0.1.0"

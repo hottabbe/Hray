@@ -39,19 +39,25 @@ Nginx с `proxy_http_version 2` и тестовый ECDSA-сертификат �
 Контроль `xhttp` использует собственный `location = /xhttp/` без токена Chimera.
 
 ```bash
-# Linux-сборка Xray, контрольный мост и локальный источник:
-HRAY_BUILD_TARGET=linux-amd64 bash native/build-hray-libxray.sh /tmp/xray-chimera
-HRAY_BUILD_TARGET=linux-amd64 HRAY_BUILD_SAME_STACK=1 bash native/build-hray-libxray.sh /tmp/tspu-same-stack
+# Linux-сборка XRustCore и локальный источник:
+git clone --branch rust https://github.com/hottabbe/Xray-core.git /tmp/xray-core
+(cd /tmp/xray-core/rust && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
+install -m 0755 /tmp/xray-core/rust/target/release/xrustcore /tmp/xrustcore
 go build -o /tmp/tspu-site tools/tspu-bench/site.go
 
 # W2 Clean. Другие сценарии: --profile lte, --workload W3 или --workload W1.
 unshare -Urn python3 tools/tspu-bench/run.py \
-  --xray /tmp/xray-chimera --nginx ./nginx --site /tmp/tspu-site \
-  --cert ./cert.pem --key ./key.pem --same-stack /tmp/tspu-same-stack \
+  --xray /tmp/xrustcore --nginx ./nginx --site /tmp/tspu-site \
+  --cert ./cert.pem --key ./key.pem \
   --profile clean --workload W2-2m --rounds 5 \
-  --lanes https12 https13 https12-same https13-same xhttp chimera12 chimera13 reality \
+  --lanes https12 https13 xhttp chimera12 chimera13 reality \
   > captures.jsonl
 ```
+
+Контрольные маршруты `https12-same` и `https13-same` из сохранённых серий
+требовали отдельного Go-моста `tools/tspu-bench/same-stack.go` (сборка
+`HRAY_BUILD_SAME_STACK=1` в старой Go-версии Hray). В XRustCore этот
+вспомогательный мост не поставляется, поэтому в примере выше он не указан.
 
 Каждая строка JSONL описывает одну сессию: TCP-потоки, TLS-записи,
 открытые поля рукопожатий и результат передачи.
@@ -142,11 +148,11 @@ unshare -Urn python3 tools/tspu-bench/run.py \
 
 ## Серверный буфер Chimera
 
-В [`transport/internet/chimera/hub.go`](../native/hray-chimera-transport.patch) объект `responseConn`:
+В XRustCore [`chimera/connection.rs`](https://github.com/hottabbe/Xray-core/blob/rust/rust/crates/xrustcore-transport/src/chimera/connection.rs) объект `Frames` (бывший `responseConn` в Go-версии):
 
 - пропускает небольшие одиночные записи (`< 4096` Б) сразу, не задерживая интерактивный трафик и управляющие кадры;
-- накапливает крупные записи до `16 375` Б (`(16 << 10) - 9`), чтобы HTTP/2-сервер Xray отправлял DATA-кадр 16 375 Б, который вместе с 9-байтовым заголовком занимает полный 16-КиБ TLS-plaintext; частичный остаток сбрасывается через 1 мс или при закрытии;
-- при закрытии останавливает таймер и сбрасывает остаток. Поведение покрыто тестами [`downlink_test.go`](../native/hray-chimera-transport.patch).
+- накапливает крупные записи до `16 375` Б (`(16 << 10) - 9`), чтобы HTTP/2-сервер отправлял DATA-кадр 16 375 Б, который вместе с 9-байтовым заголовком занимает полный 16-КиБ TLS-plaintext; частичный остаток сбрасывается через 1 мс или при закрытии;
+- при закрытии останавливает таймер и сбрасывает остаток. Поведение покрыто тестами [`chimera/tests/flow.rs`](https://github.com/hottabbe/Xray-core/blob/rust/rust/crates/xrustcore-transport/src/chimera/tests/flow.rs).
 
 | Серия | Вариант | До: медиана вниз, Б / полных 16 КиБ | После: медиана вниз, Б / полных 16 КиБ | Записей вниз, до → после |
 |---|---|---:|---:|---:|

@@ -272,7 +272,7 @@ ClientHello метка вычисляется заново. Сервер мож�
 с новым телом. Уже открытый поток не переносится и его байты не повторяются.
 Потоки с номерами до границы `GOAWAY` могут завершиться на прежнем соединении.
 
-На входе Go-сервера окно приёма HTTP/2 составляет 1 МиБ на поток и 2 МиБ на
+В Go-эталоне на входе сервера окно приёма HTTP/2 составляет 1 МиБ на поток и 2 МиБ на
 соединение. Если приложение перестало читать один POST, для соседних потоков
 остаётся до 1 МиБ кредита. Две остановленные загрузки могут исчерпать общий
 лимит. Это окна сервера Chimera; на участке клиент → Nginx действуют окна Nginx.
@@ -342,21 +342,27 @@ ClientHello метка вычисляется заново. Сервер мож�
 гостевая ветка `target` диспетчера. `resume-only` — дополнительная
 конфигурация с отдельным bootstrap-входом.
 
-Сборка из корня Hray (Go 1.27.3, без внешних зависимостей). Перед проверкой
-замените в [примере конфигурации](chimera-relay/route12d.example.json)
-адреса и ключи маршрутов и сохраните файл как `route12d.json`.
-Собирайте `route12d` из той же версии репозитория, что и шаблоны:
-ранее собранный диспетчер может не знать поле `fallback_cert` или
-значение `tls13-full`. Обновление
-бинарника Xray само по себе не обновляет `route12d`.
+`route12d` входит в XRustCore отдельным бинарником
+[`xrustcore-route12d`](https://github.com/hottabbe/Xray-core/tree/rust/rust/crates/xrustcore-route12d)
+и совместим с прежним Go-диспетчером Hray. Нужны Rust 1.101+ и системный
+C-компилятор/линкер. Перед проверкой замените в
+[примере конфигурации](chimera-relay/route12d.example.json) адреса и ключи
+маршрутов и сохраните файл как `route12d.json`. Собирайте `route12d` из той
+же ревизии XRustCore, что и `xrustcore`: ранее собранный диспетчер может не
+знать поле `fallback_cert` или значение `tls13-full`. Обновление бинарника
+ядра само по себе не обновляет `route12d`.
 
 ```bash
 bin=$(mktemp -d)
+src=$(mktemp -d)
+git clone --branch rust https://github.com/hottabbe/Xray-core.git "$src"
+git -C "$src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
 (
-  cd tools/route12d
-  GO111MODULE=off go test -count=1 .
-  GO111MODULE=off go build -trimpath -o "$bin/route12d" .
+  cd "$src/rust"
+  cargo test --locked -p xrustcore-route12d --all-targets
+  cargo build --locked --release -p xrustcore-route12d --bin route12d
 )
+install -m 0755 "$src/rust/target/release/route12d" "$bin/route12d"
 "$bin/route12d" -check -config ./route12d.json
 ```
 
@@ -391,7 +397,7 @@ bin=$(mktemp -d)
 | `handshakeTimeout` | `2s` | Чтение всего `ClientHello`, включая все фрагменты |
 | `dialTimeout` | `2s` | Подключение к выбранному серверу и отдельный срок для отправки прочитанного префикса |
 | `serverHelloTimeout` | `5s` | Ожидание и передача первого ответа приватной ветки |
-| `maxRecords` | 16 | Число TLS-записей до завершения `ClientHello`, от 1 до 64 |
+| `maxRecords` | 16 | Число TLS-записей до завершения `ClientHello`, от 1 до 64. Клиент XRustCore при активном Route12 и включённом FinalMask `fragment` ограничивает `ClientHello` 16 TLS-записями даже при большем `maxSplit`; значение `maxRecords` ниже 16 может отклонить такой `ClientHello` |
 | `maxClientHelloBytes` | 86 016 | Размер прочитанного префикса с заголовками TLS-записей, от 1 024 до 1 048 576 Б |
 | `maxMessageBytes` | 65 536 | Размер сообщения `ClientHello` с заголовком handshake, от 1 024 до 1 048 576 Б |
 | `maxPending` | 256 | Одновременно обслуживаемые соединения, включая передачу данных, от 1 до 65 536 |
@@ -548,34 +554,27 @@ Bearer и VLESS UUID — три разные проверки.
 
 ## Реализация и проверки
 
-- `native/hray-chimera-transport.patch`: `Route12` в `config.proto`/`config.pb.go`,
-  `chimera.Route12`, `route12.go` (SID-MAC, браузерный и `no-1.3-offer` ClientHello,
-  SPKI-пиннинг), `tunnel13.go` (отдельный вход и подтверждение протокола),
-  `traffic.go` (пулы соединений), `companion.go` (служебный обмен),
-  `session.go` (bootstrap, лимиты и ротация билетов), проверка
-  профиля в `infra/conf/transport_chimera.go`, тесты `route12_test.go`,
-  `session_test.go`, `resume_limits_test.go` и `TestHrayRoute12ResumePolicy`.
-  `traffic_test.go`, `companion_test.go` и `lifecycle_test.go` проверяют
-  параллельное открытие, длины записей, отказ при неверном подтверждении и
-  завершение служебного соединения при остановке.
-- В [tools/route12d](../tools/route12d) команда `GO111MODULE=off go test -race .`
-  проверяет фрагментацию `ClientHello`, маршрутизацию, повторы и фильтр
-  локального `ServerHello`. [Тесты TLS 1.3](../tools/route12d/tls13_test.go)
-  охватывают выбор маршрута и отклонение несовместимых параметров.
-  [TestGuestHTTPSPassthrough](../tools/route12d/guest_test.go)
-  сравнивает сертификат, ALPN, статус и тело ответа напрямую и через `route12d`
-  для HTTP/1.1 и HTTP/2 при полном и возобновлённом рукопожатии TLS 1.2.
+- В XRustCore: `rust/crates/xrustcore-transport/src/chimera/` содержит
+  `config.rs` (включая `route12` и `tls13Tunnel`), `route12.rs` (SID-MAC,
+  браузерный и `no-1.3-offer` ClientHello, SPKI-пиннинг), `server.rs`
+  (отдельный TLS 1.3-вход и подтверждение `Chimera/1`), `traffic.rs` (пулы
+  соединений), `companion.rs` (служебный обмен), `session.rs` (bootstrap,
+  лимиты и ротация билетов), `breaker.rs` и тесты в `chimera/tests/`.
+  `crates/xrustcore-runtime/tests/vless/chimera.rs` покрывает конфигурацию и
+  жизненный цикл, `crates/xrustcore-libxray` — `probeHrayRoute12`.
+- Диспетчер: `rust/crates/xrustcore-route12d/src/` (`dispatcher.rs`, `hello.rs`,
+  `gate.rs`, `replay.rs`) и интеграционные тесты `tests/route12d.rs`,
+  `tests/journal.rs` и `tests/interop_go.rs`. Они проверяют фрагментацию
+  `ClientHello`, маршрутизацию, повторы, журнал воспроизведения, фильтр
+  локального `ServerHello`, выбор TLS 1.3 и совместимость с Go-диспетчером.
 - Android: `Route12Settings`/`ChimeraSettings`, импорт `route12` из JSON-подписки,
   генерация `chimeraSettings.route12` в `XrayConfig`, автоматическая проверка
-  16 КБ через Route12 в ядре; JVM-тест `Route12SettingsTest` и нативный
-  `TestHrayRoute12AutomaticProbe`.
-- В каталоге `core` чистой [Linux-сборки](../native/build-hray-libxray.sh) проверьте
-  бюджет открытия, отмену, тишину и прогресс соседнего потока, порядок POST и
-  потерю подтверждения. Микробенчмарк моделирует задержки установки соединения и
-  ответа на `net.Pipe`; для оценки сети требуется отдельный сквозной замер.
+  16 КБ через `probeHrayRoute12` в XRustCore; JVM-тест `Route12SettingsTest`.
+- Проверки XRustCore из корня его checkout:
 
   ```sh
-  go test -race ./transport/internet/chimera golang.org/x/net/http2/chimera
-  go test ./infra/conf -run '^TestHray'
-  go test ./transport/internet/chimera -run '^$' -bench '^BenchmarkHrayBreakerUpload$' -benchmem
+  cd rust
+  cargo test --locked -p xrustcore-transport chimera
+  cargo test --locked -p xrustcore-route12d --all-targets
+  cargo test --locked -p xrustcore-runtime --test vless chimera
   ```

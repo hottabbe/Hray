@@ -4,12 +4,12 @@
 
 # Hray
 
-**Быстрый нативный VPN-клиент для Android на Xray-core.**
+**Быстрый нативный VPN-клиент для Android на XRustCore, совместимом с Xray-core.**
 
 [![Последний релиз](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Скачивания](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
 [![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#совместимость)
-[![Xray](https://img.shields.io/badge/core-Xray%20v26.12.22-5c6bc0?style=flat-square)](https://github.com/XTLS/Xray-core)
+[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.1.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
@@ -30,7 +30,7 @@
 > [!IMPORTANT]
 > Нужен Android 8.0+ и ARM64. При первом подключении Android попросит разрешить VPN. APK из **Releases** обновляет обычный Hray с той же подписью. Для тестовой установки рядом есть отдельный пакет **Hray Preview**.
 >
-> **В ветке `main` после [v1.2.4](https://github.com/hottabbe/Hray/releases/tag/v1.2.4)** появились [профили трафика Chimera](docs/CHIMERA.md#профили-трафика) и [Route12 с TLS 1.3 без ALPN](docs/CHIMERA_TLS13_SETUP.md). Для их проверки [соберите Preview](#сборка). В APK `v1.2.4` этих функций нет.
+> **Hray 1.3.0** переходит на ядро **XRustCore** с расширениями Hray, встроенными в само ядро, и собирается только под ARM64. В нём также доступны [профили трафика Chimera](docs/CHIMERA.md#профили-трафика) и [Route12 с TLS 1.3 без ALPN](docs/CHIMERA_TLS13_SETUP.md). В APK `v1.2.4` и раньше этих функций нет.
 
 Hray импортирует подписку или отдельный узел из одного поля: `vless://`, `https://`, JSON Xray, YAML со схемой Xray и [ссылки-обёртки](docs/SUBSCRIPTION_REFRESH.md#importing-links). Формат ответа определяется по содержимому, а не по расширению.
 
@@ -40,10 +40,10 @@ Hray импортирует подписку или отдельный узел 
 - **Chimera и Route12.** Прямой выход A1 или цепочка A2, автоматический `16KB-Breaker` и выбор маршрута до `ServerHello` через `route12d`. Поддерживаются `full-or-resume`, `resume-only` с выдачей билетов и отдельный `tls13-full`.
 - **Подписки и узлы.** Автообновление, срок и остаток трафика, HWID, поиск, избранное, QR-код, сортировка по задержке внутри разделов.
 - **Правила маршрутизации.** IP и домены, режимы «прокси / напрямую / блок», готовые списки РФ-доменов, рекламы, ВК, Яндекса, Госуслуг и банков.
-- **Приложения.** Режимы «только эти / кроме этих», поиск, отдельный сервер и параметры TCP для каждого приложения. При необходимости список показывает все установленные пакеты, включая системные.
+- **Приложения.** Режимы «только эти / кроме этих», поиск, отдельный сервер и параметры TCP для каждого приложения. Кнопка авто-выбора отмечает российские приложения из белых списков: Госуслуги, банки, маркетплейсы, продуктовые магазины, доставку и другие сервисы ([список пакетов](docs/WHITELIST_APPS.md)). При необходимости список показывает все установленные пакеты, включая системные.
 - **Живой статус.** Уведомление с текущим узлом, пингом и скоростью; пинг и обновление подписки работают, не разрывая туннель.
-- **Обновления.** Фоновая проверка GitHub планируется раз в 12 часов. Hray может заранее скачать APK; установку подтверждает пользователь.
-- **Приватность.** Нет аналитики и рекламы. Для JSON-подписок экран деталей скрыт, чтобы не показывать адрес сервера. Логи Xray и экспорт диагностики включаются только вручную.
+- **Обновления.** Фоновая проверка GitHub планируется раз в 12 часов. APK заранее скачивается при зарядке и безлимитной сети; установку подтверждает пользователь.
+- **Приватность и батарея.** Нет аналитики и рекламы. Для JSON-подписок экран деталей скрыт, чтобы не показывать адрес сервера. Логи Xray и экспорт диагностики включаются только вручную. В фоне скорость не опрашивается при выключенном экране; [какие ещё проверки создают нагрузку](docs/BATTERY.md) и как их измерить.
 
 <table>
 <tr>
@@ -99,26 +99,27 @@ TLS-записей, а не ограничения на трафик прило�
 Файл Preview: `app/build/field-arm64-v8a/outputs/apk/debug/app-debug.apk`.
 Пакет `dev.xrayvpn.preview` хранит настройки отдельно. Для обновления уже
 установленного Preview понадобится та же подпись.
+AAR в `app/libs/libXray.aar` собран из XRustCore только под `arm64-v8a`;
+другие значения `fieldAbi` не поддерживаются. Пересборка библиотеки описана в
+[`native/README.md`](native/README.md#build-the-arm64-aar).
 
 ## Ядро и происхождение
 
-Ядро собрано из
-[XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
-(коммит `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) со встроенным
-[XTLS/Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
-и патчами Hray
-([`native/`](native/README.md), включая [`hray-core.patch`](native/hray-core.patch),
-строгий TLS 1.2, Chimera/HTTP/2 и `route12`).
+Hray использует [XRustCore](https://github.com/hottabbe/Xray-core/tree/rust) —
+Rust-реализацию ядра Xray с расширениями Hray. Ревизия ядра, контрольная сумма
+AAR и команды сборки закреплены в [`native/README.md`](native/README.md).
+XRustCore сохраняет совместимость с конфигами, CLI, API и протоколами
+Xray-core 26.12.22.
 
-Патч ядра добавляет пул прогретых транспортов для Telegram, агрегированные метрики
-потоков, ленивый TCP-dial, раннее отсечение Vision UDP/443, опциональный
-ICMP port-unreachable и настраиваемый бюджет dial. Подробности сборки и
-контрольные суммы AAR — в [`native/README.md`](native/README.md).
+Расширения Hray встроены в XRustCore нативно, отдельные патчи не требуются:
+Chimera и Route12 с пресетами трафика и `tls13-full`, строгий TLS 1.2 и
+отпечаток `yandex`, возобновление TLS, `hrayNoUdpMux`, ленивый и прогретый
+TCP-dial, метрики потоков, ICMP для отклонённого UDP/443, настраиваемый бюджет
+dial, ограничение отдачи, TUN и API libXray v3 с `probeHrayRoute12`.
 
-Чтобы применить патчи у себя, запустите из корня репозитория
-`bash native/install-hray-patches.sh`. В меню можно подготовить исходники
-или сразу собрать Xray для Linux либо `libXray.aar` для Android.
-[Требования и результаты сборки](native/README.md#interactive-patch-installer).
+`app/libs/libXray.aar` собран из XRustCore только для `arm64-v8a` и содержит
+Java-классы `libXray.*` и `jni/arm64-v8a/libxrustcore_libxray.so`.
+[Требования, сборка и проверки](native/README.md#build-the-arm64-aar).
 
 Сторонние компоненты и лицензии перечислены в
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
@@ -126,14 +127,14 @@ ICMP port-unreachable и настраиваемый бюджет dial. Подр�
 ## Совместимость
 
 - Android 8.0 (API 26) и новее, только `arm64-v8a`.
-- Старые VLESS-подписки в поддерживаемом формате импортируются и с Xray-core 26.12.22.
-  Hray не запускает произвольный конфиг Xray поставщика. См.
+- Поддерживаемые старые VLESS-подписки импортируются; XRustCore совместим с
+  Xray-core 26.12.22. Hray не запускает произвольный конфиг Xray поставщика. См.
   [`docs/XRAY_COMPATIBILITY.md`](docs/XRAY_COMPATIBILITY.md).
 - Hray не заменяет системный VPN и не работает без разрешения `VpnService`.
 - Расход батареи зависит от ядра, транспорта и включённых проверок пинга.
 
 ## Лицензия
 
-Hray распространяется по лицензии [GNU GPL v3](LICENSE). Xray-core
-распространяется по MPL-2.0, libXray — по MIT; тексты лицензий находятся в
-[`native/`](native/).
+Hray распространяется по лицензии [GNU GPL v3](LICENSE). XRustCore
+распространяется по MPL-2.0, совместимый API libXray — по MIT; тексты лицензий
+ядра, Rust-зависимостей и сторонних компонентов находятся в [`native/`](native/).

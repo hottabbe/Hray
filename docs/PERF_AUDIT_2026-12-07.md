@@ -124,7 +124,7 @@
 
 ЭТАП 3. Исправление
 По результатам этапа 2:
- - Если виноваты опции Hray (fastDialBudget, warm pool, TFO): исправь логику в app/src/main/java/dev/xrayvpn/vpn/ (XrayConfig.kt, CoreTrafficOptions.kt, XrayEngine.kt, патч ядра в native/) или поменяй значения по умолчанию; для Vision/REALITY не включай TFO, пока нет подтверждённых успешных TFO в /proc/net/netstat (TCPFastOpenActive).
+ - Если виноваты опции Hray (fastDialBudget, warm pool, TFO): исправь логику в app/src/main/java/dev/xrayvpn/vpn/ (XrayConfig.kt, CoreTrafficOptions.kt, XrayEngine.kt) или в расширениях XRustCore (ветка `rust` репозитория hottabbe/Xray-core) или поменяй значения по умолчанию; для Vision/REALITY не включай TFO, пока нет подтверждённых успешных TFO в /proc/net/netstat (TCPFastOpenActive).
  - Если виновата сеть/узел: добавь в клиент (a) повтор внешнего диала с коротким таймаутом (например, SYN-таймаут 300–500 мс и параллельная вторая попытка, «hedged dial») без побочных эффектов, (b) замер и отображение p50/p90 времени установления соединения через VPN, (c) рекомендации в UI.
  - Дополнительно (P1/P2 из отчёта): MTU по умолчанию 1400 с ограничением по underlay; tcpUserTimeout 10–15 с и keepAliveInterval 10–15 с по умолчанию для RAW/TCP; быстрый отказ для IPv6; поведение частного DNS Android для VPN-сети.
 Каждое изменение проверяй A/B-замером на телефоне и приводи цифры «до/после».

@@ -32,6 +32,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.ripple
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -51,7 +52,10 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -64,7 +68,9 @@ import dev.xrayvpn.vpn.AppRoutingMode
 import dev.xrayvpn.vpn.AppRoutingSettings
 import dev.xrayvpn.vpn.ConnectionTuning
 import dev.xrayvpn.vpn.RoutingApp
+import dev.xrayvpn.vpn.applyWhitelistPreset
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 private data class AppHubEntry(
@@ -115,6 +121,7 @@ internal fun UnifiedAppHubScreen(
     var selectedOnTop by rememberSaveable { mutableStateOf(false) }
     var flagsTarget by remember { mutableStateOf<FlagsTarget?>(null) }
     var exportOpen by rememberSaveable { mutableStateOf(false) }
+    var presetNotice by remember { mutableStateOf<String?>(null) }
 
     fun updateRouting(next: AppRoutingSettings) {
         if (next == draftRouting) return
@@ -186,6 +193,13 @@ internal fun UnifiedAppHubScreen(
         AppRoutingMode.EXCLUDE -> "Исключено: ${draftRouting.packages.size}"
     }
 
+    LaunchedEffect(presetNotice) {
+        if (presetNotice != null) {
+            delay(5_000)
+            presetNotice = null
+        }
+    }
+
     LazyColumn(
         Modifier.widthIn(max = 680.dp).fillMaxSize(),
         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 6.dp, bottom = 28.dp),
@@ -210,6 +224,43 @@ internal fun UnifiedAppHubScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+        }
+        if (selectable) {
+            item("app-hub-preset") {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    SheetButton(
+                        label = "Авто-выбор российских приложений",
+                        enabled = catalog != null,
+                        accent = true,
+                    ) {
+                        catalog?.let { loaded ->
+                            val installed = loaded.first.asSequence()
+                                .map { it.packageName }
+                                .filter { it in loaded.second }
+                                .toList()
+                            val result = applyWhitelistPreset(installed, draftRouting.packages)
+                            if (result.packages != draftRouting.packages) {
+                                updateRouting(draftRouting.copy(packages = result.packages))
+                            }
+                            presetNotice = result.message
+                        }
+                    }
+                    Text(
+                        "Госуслуги, банки, Яндекс, VK, MAX, маркетплейсы, продуктовые магазины, доставка и другие сервисы из белых списков Минцифры и операторов.",
+                        Modifier.padding(horizontal = 4.dp),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    presetNotice?.let { notice ->
+                        Text(
+                            notice,
+                            Modifier.padding(horizontal = 4.dp).semantics { liveRegion = LiveRegionMode.Polite },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
         }

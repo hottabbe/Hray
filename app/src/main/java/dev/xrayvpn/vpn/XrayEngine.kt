@@ -127,7 +127,7 @@ internal class XrayEngine(
     }
 
     /**
-     * Swaps the process-wide Go resolver without restarting the core. The wiring
+     * Swaps the process-wide core resolver without restarting the core. The wiring
      * stays protected; only the upstream server changes after a handoff.
      */
     override fun updateBootstrapDns(server: String) {

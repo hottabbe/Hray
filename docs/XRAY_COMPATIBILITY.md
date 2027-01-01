@@ -1,24 +1,28 @@
 # Xray compatibility on Android
 
-This guide covers the Android importer and the patched Xray-core embedded in
+This guide covers the Android importer and the XRustCore engine embedded in
 `app/libs/libXray.aar` on `main` (see the [native build](../native/README.md)).
-Chimera traffic presets and Route12 `tls13-full` were added **after**
+XRustCore targets compatibility with Xray-core 26.12.22. Chimera traffic
+presets and Route12 `tls13-full` were added **after**
 [v1.2.4](https://github.com/hottabbe/Hray/blob/v1.2.4/docs/XRAY_COMPATIBILITY.md). A
 feature in Xray-core is not automatically an Hray setting or an importable field.
 
-With Xray-core 26.12.22, Hray generates flat VLESS `settings` and, when needed,
-`settings.multiplex`. Existing subscriptions may still use `settings.vnext`
+With the Xray-core 26.12.22 compatibility target, Hray generates flat VLESS
+`settings` and, when needed, `settings.multiplex`. Existing subscriptions may still use `settings.vnext`
 and the supported subset of the old top-level `mux`. Hray normalizes either
 format after import; the client config change does not require the remote
 server to change its format or upgrade its core.
 
 ## Tested interoperability
 
-The 26.12.22 migration was checked in both directions with 26.11.9 for
-Chimera A1 and A2, Route12 and REALITY. Additional Linux tests covered TCP,
-TCP Mux, XUDP, TLS Vision, WebSocket, gRPC, HTTPUpgrade, mKCP, XHTTP
-and Route12 `resume-only`. These results cover the tested configurations,
-not every older kernel or server deployment.
+The earlier Go-core 26.12.22 migration was checked in both directions with
+26.11.9 for Chimera A1 and A2, Route12 and REALITY. Additional Linux tests
+covered TCP, TCP Mux, XUDP, TLS Vision, WebSocket, gRPC, HTTPUpgrade, mKCP,
+XHTTP and Route12 `resume-only`. XRustCore keeps the 26.12.22 target; its
+compatibility corpus and boundaries are documented in
+[XRustCore COMPATIBILITY.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md).
+These results cover the tested configurations, not every older kernel or
+server deployment.
 
 ## What Hray can import
 
@@ -85,7 +89,7 @@ Subscription DNS: up to 16 numeric IPv4 UDP resolvers, optional split rules, que
 
 Portable inbound sniffing: matching `routeOnly` policies from loopback HTTP/SOCKS listeners can be represented on the app's existing TUN without opening any of the provider's listeners. The supported sniff targets are `http`, `tls`, and `quic`. Conflicting inbound policies, destination rewrites, and transparent HTTP are not imported.
 
-Provider routing import supports `AsIs`, `IPIfNonMatch`, and `IPOnDemand`, bounded plain/keyword selectors, literal anchored RE2 patterns (for example `\.test$`), and sniffed protocol matches. Legacy `domainMatcher: hybrid` and `linear` are accepted but are not emitted: the pinned router no longer exposes that selector. Android DNS interception rules remain first; input rules preserve their order. `geosite:category-ru` uses the bundled, documented category data; arbitrary GeoData groups and filenames are not accepted.
+Provider routing import supports `AsIs`, `IPIfNonMatch`, and `IPOnDemand`, bounded plain/keyword selectors, literal anchored RE2 patterns (for example `\.test$`), and sniffed protocol matches. Legacy `domainMatcher: hybrid` and `linear` are accepted but are not emitted: the pinned core router no longer exposes that selector. Android DNS interception rules remain first; input rules preserve their order. `geosite:category-ru` uses the bundled, documented category data; arbitrary GeoData groups and filenames are not accepted.
 
 Imported `freedom` routes are applied automatically; they use protected sockets and apply only to the provider's matching rules. Balancers target only validated VLESS nodes, not direct/block/DNS endpoints. Burst probing is limited to scoped targets, bounded intervals and sample counts, and the probe destination is dialed through the selected outbound. The supported least-load fields are expected count, baselines, maximum RTT, and tolerance; unsupported fields are rejected.
 
@@ -93,9 +97,9 @@ TCP FinalMask import recognizes the older `interval` spelling as an explicit com
 
 XHTTP note: `extra` is a full replacement for the top-level `xhttpSettings` object in the pinned core, while `host`, `path`, and `mode` are restored from the top level afterwards. Hray models that rule, rejects unknown keys instead of dropping them, and never forwards `headers`, `serverMaxHeaderBytes`, `downloadSettings`, or `h2Params`. XHTTP padding, session/sequence placement, POST pacing, and `xmux` limits are supported fields, not arbitrary pass-through. `maxConcurrency` and `maxConnections` are mutually exclusive; the app clears the imported value when the other limit is overridden.
 
-mKCP source support: six effective fields from the pinned `KCPConfig.Build` have typed imports and individual primary-node overrides. The Android dial path uses protected UDP; TCP keepalive and fragmentation do not apply. The pinned dialer supports plaintext and Go TLS, not REALITY or fingerprint overrides. Legacy `header` and `seed` are rejected instead of being silently ignored; UDP FinalMask is separate work. Advanced fields cannot be exported in a standard VLESS link.
+mKCP source support: six effective fields from the pinned `KCPConfig.Build` have typed imports and individual primary-node overrides. The Android dial path uses protected UDP; TCP keepalive and fragmentation do not apply. The pinned dialer supports plaintext and TLS, not REALITY or fingerprint overrides. Legacy `header` and `seed` are rejected instead of being silently ignored; UDP FinalMask is separate work. Advanced fields cannot be exported in a standard VLESS link.
 
 Settings that change the core configuration apply on the next connection.
-For contributors, check the pinned config schema and the actual dial path,
-then verify import and generated native config with synthetic fixtures.
+For contributors, check the pinned XRustCore config schema and the actual dial
+path, then verify import and generated native config with synthetic fixtures.
 Hray never passes downloaded provider JSON directly to `runXray` or `testXray`.

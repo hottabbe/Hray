@@ -1,10 +1,9 @@
 # Size-optimized field builds only (-PhrayMinify=true). The normal debug variant
 # is not minified, so instrumentation keeps stable class and method names.
 
-# libXray is a Go mobile JNI library: every class and native entry point is
+# libXray is the XRustCore JNI facade: every class and native entry point is
 # resolved from native code, so names and members must survive R8.
 -keep class libXray.** { *; }
--keep class go.** { *; }
 -keepclasseswithmembernames,includedescriptorclasses class * {
     native <methods>;
 }

@@ -4,13 +4,13 @@
 
 # Hray
 
-**A fast native Android VPN client built on Xray-core.**
+**A fast native Android VPN client powered by XRustCore, compatible with Xray-core.**
 One subscription, typed Xray controls, no extra noise.
 
 [![Latest release](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
 [![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#compatibility)
-[![Xray](https://img.shields.io/badge/core-Xray%20v26.12.22-5c6bc0?style=flat-square)](https://github.com/XTLS/Xray-core)
+[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.1.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
@@ -31,7 +31,7 @@ One subscription, typed Xray controls, no extra noise.
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Android asks for VPN permission on the first connection. APKs from **Releases** update Hray installations with the same signing key. **Hray Preview** uses a separate package so it can be installed alongside Hray.
 >
-> **Added to `main` after [v1.2.4](https://github.com/hottabbe/Hray/releases/tag/v1.2.4):** [Chimera traffic presets](docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) and [Route12 over TLS 1.3 without ALPN](docs/CHIMERA_TLS13_SETUP.md). [Build Preview](#build) to try them. The `v1.2.4` APK does not include them.
+> **Hray 1.3.0** moves to the **XRustCore** engine with Hray extensions built into the core itself, and ships for ARM64 only. It also includes [Chimera traffic presets](docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) and [Route12 over TLS 1.3 without ALPN](docs/CHIMERA_TLS13_SETUP.md). The `v1.2.4` APK and older releases do not include them.
 
 Hray imports a subscription or a single node from one field: `vless://`, `https://`, Xray JSON, YAML using the Xray schema, and [link wrappers](docs/SUBSCRIPTION_REFRESH.md#importing-links). The response format is detected from the content, not the file extension.
 
@@ -41,10 +41,10 @@ Hray imports a subscription or a single node from one field: `vless://`, `https:
 - **Chimera and Route12.** Direct egress (A1) or a two-hop chain (A2), automatic `16KB-Breaker` and routing before `ServerHello` via `route12d`. Route policies include `full-or-resume`, `resume-only` with ticket bootstrap and a dedicated `tls13-full` listener.
 - **Subscriptions and nodes.** Auto-refresh, expiry and traffic usage, HWID, search, favorites, QR, latency sorting inside sections.
 - **Routing rules.** IP and domains with proxy / direct / block actions, plus ready-made lists for Russian domains, ads, VK, Yandex, government services and banks.
-- **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. The list can optionally include every installed package, system apps too.
+- **Apps.** Include/exclude modes, search, a dedicated server and TCP options per application. An auto-select button marks Russian apps from the mobile whitelists: government services, banks, marketplaces, grocery stores, delivery and other services ([package list](docs/WHITELIST_APPS.md), Russian). The list can optionally include every installed package, system apps too.
 - **Live status.** Ongoing notification with the current node, ping and speed; ping and subscription refresh work without dropping the tunnel.
-- **Updates.** Background GitHub checks are scheduled every 12 hours. Hray can download the APK in advance; you confirm installation.
-- **Privacy.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only.
+- **Updates.** Background GitHub checks are scheduled every 12 hours. Hray prefetches the APK only while charging on an unmetered network; you confirm installation.
+- **Privacy and battery.** No analytics or ads. Server details are hidden for JSON subscriptions. Xray logs and diagnostic export are opt-in only. Background speed sampling stops while the screen is off; [other periodic checks and how to measure them](docs/BATTERY.md) (Russian).
 
 <table>
 <tr>
@@ -100,6 +100,9 @@ Requires JDK 21, Android SDK 36 and the Gradle wrapper from the repository.
 Preview output: `app/build/field-arm64-v8a/outputs/apk/debug/app-debug.apk`.
 The `dev.xrayvpn.preview` package stores settings separately. Updates to an
 existing Preview installation require the same signing key.
+The checked-in `app/libs/libXray.aar` is built from XRustCore for `arm64-v8a`
+only; other `fieldAbi` values are rejected. See
+[`native/README.md`](native/README.md#build-the-arm64-aar) to rebuild the library.
 
 The release build reads the signing key from `HRAY_KEYSTORE`,
 `HRAY_KEYSTORE_PASSWORD`, `HRAY_KEY_ALIAS` and `HRAY_KEY_PASSWORD`. Without
@@ -107,22 +110,22 @@ them the APK is left unsigned.
 
 ## Core and provenance
 
-Hray is a standalone application. The engine is built from [XTLS/libXray v26.11.9](https://github.com/XTLS/libXray/releases/tag/v26.11.9)
-(commit `5a0f7d8d1c28b34afb5727b04b26a10f6dbac7e3`) with embedded
-[XTLS/Xray-core v26.12.22](https://github.com/XTLS/Xray-core/releases/tag/v26.12.22)
-and the Hray patches
-([`native/`](native/README.md), including [`hray-core.patch`](native/hray-core.patch),
-strict TLS 1.2, Chimera/HTTP/2 and `route12`).
+Hray uses [XRustCore](https://github.com/hottabbe/Xray-core/tree/rust), a Rust
+implementation of the Xray core with Hray extensions. The pinned core revision,
+AAR checksum and build commands are in [`native/README.md`](native/README.md).
+XRustCore stays compatible with Xray-core 26.12.22 configs, CLI, API and
+protocols.
 
-The core patch adds a warm transport pool for Telegram, aggregated per-flow metrics,
-lazy TCP dialing, early rejection of Vision UDP/443, optional ICMP
-port-unreachable and a configurable dial budget. Build details and AAR
-checksums are in [`native/README.md`](native/README.md).
+Hray extensions are built into XRustCore; no separate patches are required:
+Chimera and Route12 with traffic presets and `tls13-full`, strict TLS 1.2 and
+the `yandex` fingerprint, TLS resumption, `hrayNoUdpMux`, lazy and warm TCP
+dialing, per-flow metrics, ICMP for rejected UDP/443, a configurable dial
+budget, aggregate uplink pacing, TUN and the libXray v3 API with
+`probeHrayRoute12`.
 
-To apply the patches yourself, run `bash native/install-hray-patches.sh` from
-the repository root. The menu can prepare patched sources or build Xray for
-Linux or `libXray.aar` for Android.
-[Requirements and outputs](native/README.md#interactive-patch-installer).
+`app/libs/libXray.aar` is built from XRustCore for `arm64-v8a` only and contains
+the `libXray.*` Java classes and `jni/arm64-v8a/libxrustcore_libxray.so`.
+[Requirements, build and checks](native/README.md#build-the-arm64-aar).
 
 Third-party components and licenses are listed in
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
@@ -130,12 +133,14 @@ Third-party components and licenses are listed in
 ## Compatibility
 
 - Android 8.0 (API 26) or newer, `arm64-v8a` only.
-- Hray still imports supported legacy VLESS subscriptions with Xray-core 26.12.22.
-  It does not run arbitrary provider configs. See the [compatibility guide](docs/XRAY_COMPATIBILITY.md).
+- Supported legacy VLESS subscriptions are still imported; XRustCore is
+  compatible with Xray-core 26.12.22. Hray does not run arbitrary provider
+  configs. See the [compatibility guide](docs/XRAY_COMPATIBILITY.md).
 - Hray does not replace the system VPN and cannot run without `VpnService` permission.
 - Battery usage depends on the core, transport and enabled ping checks.
 
 ## License
 
-Hray is distributed under the [GNU GPL v3](LICENSE). Xray-core is licensed under
-MPL-2.0 and libXray under MIT; the license texts live in [`native/`](native/).
+Hray is distributed under the [GNU GPL v3](LICENSE). XRustCore is licensed
+under MPL-2.0 and the compatible libXray API under MIT; core, Rust dependency
+and third-party license texts live in [`native/`](native/).

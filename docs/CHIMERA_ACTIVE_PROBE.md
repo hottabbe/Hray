@@ -90,7 +90,7 @@ SNI, сертификат и непустой токен. После TLS 1.3 б�
   `target`. Для приватной ветки используйте профиль Hray, соответствующий
   выбранному маршруту: [TLS 1.2](CHIMERA_ROUTE12.md#клиентская-метка)
   или [TLS 1.3](CHIMERA_TLS13_SETUP.md#4-проверьте-и-запустите).
-- [Тесты ядра](../native/README.md#native-checks) в `transport/internet/chimera`
+- [Тесты ядра](../native/README.md#checks) и `xrustcore-transport` (`chimera`)
   проверяют статические файлы, редирект, ALPN, авторизацию и совместную работу
   основного пути, диагностики и режима 16 КБ.
 - Гостевую ветку Route12 проверяет [TestGuestHTTPSPassthrough](../tools/route12d/guest_test.go)

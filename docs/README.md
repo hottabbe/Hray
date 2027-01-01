@@ -1,6 +1,7 @@
 # Документация Hray
 
-Эти инструкции относятся к `main`. Для APK **v1.2.4** откройте
+Эти инструкции относятся к `main`. Начиная с Hray **1.3.0** приложение
+использует ядро XRustCore. Для APK **v1.2.4** откройте
 [документацию тега](https://github.com/hottabbe/Hray/tree/v1.2.4/docs).
 Профили трафика Chimera и `tls13-full` добавлены после этого выпуска.
 
@@ -18,6 +19,8 @@
 - [Подписки, ссылки, HWID и обновление](SUBSCRIPTION_REFRESH.md) (англ.)
 - [Совместимость импорта Xray](XRAY_COMPATIBILITY.md) (англ.)
 - [Настройки трафика](TRAFFIC_SETTINGS.md), [настройки для Telegram](MTPROTO_TUNING.md)
+- [Авто-выбор российских приложений из белых списков](WHITELIST_APPS.md)
+- [Батарея и фоновая активность](BATTERY.md)
 - [Сетевые ограничения и диагностика](NETWORK_COMPATIBILITY.md)
 
 ## Chimera и сервер
@@ -27,7 +30,7 @@
 - [Служебное соединение](CHIMERA_ROUTE12.md#служебное-соединение) и [результаты проверок A1/A2](CHIMERA.md#проверки-и-отчёты)
 - [Серверные и клиентские шаблоны](chimera-relay/README.md)
 - [16KB-Breaker](CHIMERA_16KB.md) и [проверка HTTP-ответов](CHIMERA_ACTIVE_PROBE.md)
-- [Установщик патчей, сборка и состав ядра](../native/README.md) (англ.)
+- [Ядро XRustCore, сборка AAR и проверки](../native/README.md) (англ.)
 
 ## Архив проверок
 

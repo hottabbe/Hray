@@ -5,7 +5,9 @@ plugins {
 
 val fieldAbi = providers.gradleProperty("fieldAbi").orNull
 if (fieldAbi != null) {
-    require(fieldAbi in setOf("arm64-v8a", "x86_64"))
+    require(fieldAbi == "arm64-v8a") {
+        "Only arm64-v8a is supported: libXray.aar ships the XRustCore arm64-v8a library only"
+    }
     layout.buildDirectory.set(layout.projectDirectory.dir("build/field-$fieldAbi"))
 }
 
@@ -66,8 +68,8 @@ android {
 
     packaging {
         jniLibs {
-            // Store libgojni.so compressed and let the installer extract it. This cuts the
-            // field APK by roughly 20 MB; the extracted ELF keeps its 16 KB segment alignment.
+            // Store the XRustCore JNI library compressed and let the installer extract it.
+            // The extracted ELF keeps its 16 KB segment alignment.
             useLegacyPackaging = hrayCompressNativeLibs
         }
     }
@@ -89,12 +91,11 @@ android {
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 67
-        versionName = "1.2.5"
+        versionCode = 69
+        versionName = "1.3.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // A universal build would package every ABI from libXray.aar and approach 250 MB.
-        // Default to the phone ABI; the emulator build explicitly requests x86_64.
-        ndk.abiFilters += fieldAbi ?: "arm64-v8a"
+        // The checked-in XRustCore libXray AAR contains only arm64-v8a.
+        ndk.abiFilters += "arm64-v8a"
     }
 
     buildFeatures {
@@ -124,7 +125,7 @@ androidComponents.onVariants { variant ->
     val copyNotices = tasks.register<NativeNotices>("copy${variant.name.replaceFirstChar { it.uppercaseChar() }}NativeNotices") {
         notices.from(rootProject.fileTree(".") {
             include("LICENSE", "THIRD_PARTY_NOTICES.md")
-            include("native/LICENSE-*", "native/README.md", "native/hray-*.patch")
+            include("native/LICENSE-*", "native/README.md")
         })
     }
     variant.sources.assets?.addGeneratedSourceDirectory(copyNotices, NativeNotices::output)

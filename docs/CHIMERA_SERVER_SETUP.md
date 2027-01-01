@@ -39,23 +39,28 @@ fallback-профили. В обоих случаях Nginx проверяет B
 
 ## 2. Соберите ядро
 
-Из корня Hray с Go **1.27.3** запустите
-`bash native/install-hray-patches.sh` и выберите **2** для Linux amd64 или **3**
-для Linux arm64. Установщик положит `xray-chimera` в выбранный каталог.
-Чтобы продолжить по инструкции, укажите этот каталог в `work`
-(по умолчанию `$PWD/hray-patched`):
+Hray использует [XRustCore](https://github.com/hottabbe/Xray-core/tree/rust) —
+Rust-ядро с встроенными расширениями Hray. Go и `protoc` не нужны. Установите
+[Rust 1.101+ и системный C-компилятор/линкер](https://github.com/hottabbe/Xray-core/blob/rust/rust/README.md#сборка-и-упаковка),
+затем из корня Hray выполните:
 
 ```sh
 repo="$PWD"
-work="$PWD/hray-patched"
-sudo install -m 0755 "$work/xray-chimera" /usr/local/bin/xray-chimera
-XRAY=/usr/local/bin/xray-chimera
+work="$PWD/hray-xrustcore"
+mkdir -p "$work"
+git clone --branch rust https://github.com/hottabbe/Xray-core.git "$work/src"
+git -C "$work/src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+(cd "$work/src/rust" && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
+sudo install -m 0755 "$work/src/rust/target/release/xrustcore" /usr/local/bin/xrustcore
+XRAY=/usr/local/bin/xrustcore
 ```
 
-Для автоматизации доступны [команды сборки без меню](../native/README.md#builds).
-Штатный Xray не регистрирует `network: "chimera"`.
-Если `run -test` сообщает `unknown transport protocol: chimera`, проверьте
-путь к бинарнику, включая путь в конфигурации службы.
+Для Linux arm64 соберите нативной ARM64-машине или кросс-компиляцией по
+[инструкции XRustCore](https://github.com/hottabbe/Xray-core/blob/rust/rust/README.md#сборка-и-упаковка).
+Ревизия `aaea6f26` соответствует AAR в [`native/README.md`](../native/README.md).
+Штатный upstream Xray-core не регистрирует `network: "chimera"`.
+Если `run -test` сообщает `unknown transport protocol: chimera` или похожую
+ошибку, проверьте путь к бинарнику, включая путь в конфигурации службы.
 
 Нужен Nginx с `http_ssl`, `http_v2` и **`proxy_http_version 2` для upstream**.
 Обычная поддержка HTTP/2 на внешнем порту недостаточна. Проверено на 1.29.7.

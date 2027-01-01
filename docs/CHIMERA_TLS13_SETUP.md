@@ -13,9 +13,12 @@
 | Нужны TLS 1.3 без ALPN и обмен 46/32 Б | Поднимите вход по инструкции ниже и импортируйте новый клиентский JSON. Существующий вход можно оставить для старых клиентов. |
 | Уже развёрнут `tls13-full` из предыдущего Preview | Обновите Xray на ретрансляторе и клиент. Совместимый `route12d`, конфиги, сертификаты и порт подходят прежние. Повторно генерировать секреты не нужно. |
 
-Проверяйте версию патчей Hray: одинаковый номер **Xray-core 26.12.22** у
-двух сборок ещё не означает одинаковую поддержку Chimera. APK `v1.2.4`
-предшествует этим изменениям. [Как собрать Preview](../README.md#сборка).
+Проверяйте ревизию ядра: XRustCore сохраняет совместимость с
+**Xray-core 26.12.22**, но одинаковый номер совместимости у разных сборок
+ещё не означает одинаковую поддержку Chimera. Используйте XRustCore из ветки
+`rust` (закреплённая ревизия — в [`native/README.md`](../native/README.md)).
+APK `v1.2.4` и более ранние предшествуют этим изменениям;
+[как собрать текущую версию](../README.md#сборка).
 
 ## 1. Подготовьте новый вход
 
@@ -30,9 +33,11 @@
 SNI. Он должен отличаться от адреса, на котором слушает диспетчер.
 
 Выполните из корня репозитория в Bash на Linux `amd64` или `arm64`.
-Нужны [зависимости сборки](../native/README.md#builds), `jq`, `envsubst`
-из gettext и OpenSSL. Если оба бинарника уже собраны, положите их в
-`$work` под именами `xray` и `route12d` и пропустите две команды сборки.
+Нужны Rust 1.101+ с системным C-компилятором/линкером (см.
+[сборку XRustCore](https://github.com/hottabbe/Xray-core/blob/rust/rust/README.md#сборка-и-упаковка)),
+`jq`, `envsubst` из gettext и OpenSSL. Если оба бинарника уже собраны,
+положите их в `$work` под именами `xrustcore` и `route12d` и пропустите
+блок сборки.
 
 ```bash
 set -euo pipefail
@@ -40,9 +45,12 @@ umask 077
 work=$(mktemp -d "$HOME/hray-tls13.XXXXXXXX")
 config="$work/config"
 mkdir "$config"
-TMPDIR="$work" HRAY_BUILD_TARGET="linux-$(go env GOARCH)" \
-  bash native/build-hray-libxray.sh "$work/xray"
-GO111MODULE=off CGO_ENABLED=0 go build -trimpath -o "$work/route12d" ./tools/route12d
+git clone --branch rust https://github.com/hottabbe/Xray-core.git "$work/src"
+git -C "$work/src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+(cd "$work/src/rust" && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
+(cd "$work/src/rust" && cargo build --locked --release -p xrustcore-route12d --bin route12d)
+install -m 0755 "$work/src/rust/target/release/xrustcore" "$work/xrustcore"
+install -m 0755 "$work/src/rust/target/release/route12d" "$work/route12d"
 ```
 
 ## 2. Заполните переменные
@@ -62,7 +70,7 @@ export CHIMERA_KEY=/etc/letsencrypt/live/relay.example.net/privkey.pem
 export CHIMERA_PATH=/api/stream/ CHIMERA_ROUTE_PINS=''
 export CHIMERA_ROUTE_KEY="$(openssl rand -hex 32)"
 export CHIMERA_HTTP_TOKEN="$(openssl rand -hex 32)"
-export CHIMERA_RELAY_UUID="$("$work/xray" uuid)"
+export CHIMERA_RELAY_UUID="$("$work/xrustcore" uuid)"
 ```
 
 Для **A2** задайте также параметры уже работающего TCP/REALITY без Vision.
@@ -103,14 +111,14 @@ fi
 
 ```bash
 "$work/route12d" -check -config "$config/route12d.json"
-"$work/xray" run -test -config "$config/relay.json"
+"$work/xrustcore" run -test -config "$config/relay.json"
 jq -e '.outbounds[] | select(.streamSettings.network == "chimera") |
   .streamSettings.chimeraSettings.route12.direct == "tls13-full"' "$config/hray.json" >/dev/null
 printf 'Каталог запуска: %s\n' "$work"
 ```
 
 Из выведенного каталога запустите в двух терминалах сначала
-`./xray run -config config/relay.json`, затем `./route12d -config config/route12d.json`.
+`./xrustcore run -config config/relay.json`, затем `./route12d -config config/route12d.json`.
 В Hray передайте по защищённому каналу **только `config/hray.json`**.
 `outer.json` и `inbound.json` — промежуточные файлы. Все JSON содержат секреты.
 
