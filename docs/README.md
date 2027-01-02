@@ -1,7 +1,9 @@
 # Документация Hray
 
 Эти инструкции относятся к `main`. Начиная с Hray **1.3.0** приложение
-использует ядро XRustCore. Для APK **v1.2.4** откройте
+использует ядро XRustCore; в Hray **1.3.1** — XRustCore 0.2.0 с
+расширениями [XRustCore v1](XRAY_COMPATIBILITY.md#xrustcore-v1-on-mux-carriers)
+и zero-copy оптимизациями Chimera. Для APK **v1.2.4** откройте
 [документацию тега](https://github.com/hottabbe/Hray/tree/v1.2.4/docs).
 Профили трафика Chimera и `tls13-full` добавлены после этого выпуска.
 

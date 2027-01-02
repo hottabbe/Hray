@@ -9,7 +9,7 @@
 [![Последний релиз](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Скачивания](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
 [![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#совместимость)
-[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.1.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
+[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.2.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
@@ -30,7 +30,7 @@
 > [!IMPORTANT]
 > Нужен Android 8.0+ и ARM64. При первом подключении Android попросит разрешить VPN. APK из **Releases** обновляет обычный Hray с той же подписью. Для тестовой установки рядом есть отдельный пакет **Hray Preview**.
 >
-> **Hray 1.3.0** переходит на ядро **XRustCore** с расширениями Hray, встроенными в само ядро, и собирается только под ARM64. В нём также доступны [профили трафика Chimera](docs/CHIMERA.md#профили-трафика) и [Route12 с TLS 1.3 без ALPN](docs/CHIMERA_TLS13_SETUP.md). В APK `v1.2.4` и раньше этих функций нет.
+> **Hray 1.3.1** обновляет ядро до **XRustCore 0.2.0**: добавлены расширения XRustCore v1 (согласование `MUX_LIMIT` на защищённых Mux-соединениях с безопасным fallback для Go/Hray) и zero-copy оптимизации Chimera без изменения wire-формата. Hray 1.3.0 перешёл на XRustCore, собирается только под ARM64 и включает [профили трафика Chimera](docs/CHIMERA.md#профили-трафика) и [Route12 с TLS 1.3 без ALPN](docs/CHIMERA_TLS13_SETUP.md). В APK `v1.2.4` и раньше этих функций нет.
 
 Hray импортирует подписку или отдельный узел из одного поля: `vless://`, `https://`, JSON Xray, YAML со схемой Xray и [ссылки-обёртки](docs/SUBSCRIPTION_REFRESH.md#importing-links). Формат ответа определяется по содержимому, а не по расширению.
 
@@ -116,6 +116,16 @@ Chimera и Route12 с пресетами трафика и `tls13-full`, стр�
 отпечаток `yandex`, возобновление TLS, `hrayNoUdpMux`, ленивый и прогретый
 TCP-dial, метрики потоков, ICMP для отклонённого UDP/443, настраиваемый бюджет
 dial, ограничение отдачи, TUN и API libXray v3 с `probeHrayRoute12`.
+
+XRustCore 0.2.0 добавляет версионируемые расширения
+[XRustCore v1](https://github.com/hottabbe/Xray-core/blob/rust/rust/XRUSTCORE_V1.md):
+capability-маркер в VLESS `Addons` согласуется на каждое защищённое
+Mux-соединение (raw TCP с TLS/REALITY/VLESS Encryption или Chimera с внешним
+TLS). Сейчас реализован `MUX_LIMIT` — сервер может ограничить число потоков
+Mux-носителя; Go Xray/Hray игнорирует маркер и остаётся на legacy wire.
+Chimera дополнительно получила локальные zero-copy оптимизации без изменения
+протокола: в парном локальном бенчмарке медиана скорости bulk выросла на 6,1%,
+CPU снизился на 7,0%, выигрыш TTFB не подтверждён.
 
 `app/libs/libXray.aar` собран из XRustCore только для `arm64-v8a` и содержит
 Java-классы `libXray.*` и `jni/arm64-v8a/libxrustcore_libxray.so`.

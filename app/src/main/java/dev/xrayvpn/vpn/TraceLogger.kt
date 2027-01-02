@@ -35,8 +35,8 @@ internal const val MIN_TRACE_GAP_MILLIS = 10
 internal const val MAX_TRACE_GAP_MILLIS = 5000
 
 // Pinned core versions from native/README.md. The header must stay truthful if they change.
-internal const val TRACE_LIBXRAY_VERSION = "0.1.0"
-internal const val TRACE_XRUSTCORE_VERSION = "0.1.0"
+internal const val TRACE_LIBXRAY_VERSION = "0.2.0"
+internal const val TRACE_XRUSTCORE_VERSION = "0.2.0"
 
 internal data class TraceEnvironment(
     val buildVersionName: String,

@@ -2,8 +2,8 @@
 
 This guide covers the Android importer and the XRustCore engine embedded in
 `app/libs/libXray.aar` on `main` (see the [native build](../native/README.md)).
-XRustCore targets compatibility with Xray-core 26.12.22. Chimera traffic
-presets and Route12 `tls13-full` were added **after**
+Hray 1.3.1 embeds XRustCore 0.2.0, which targets compatibility with Xray-core
+26.12.22. Chimera traffic presets and Route12 `tls13-full` were added **after**
 [v1.2.4](https://github.com/hottabbe/Hray/blob/v1.2.4/docs/XRAY_COMPATIBILITY.md). A
 feature in Xray-core is not automatically an Hray setting or an importable field.
 
@@ -18,11 +18,41 @@ server to change its format or upgrade its core.
 The earlier Go-core 26.12.22 migration was checked in both directions with
 26.11.9 for Chimera A1 and A2, Route12 and REALITY. Additional Linux tests
 covered TCP, TCP Mux, XUDP, TLS Vision, WebSocket, gRPC, HTTPUpgrade, mKCP,
-XHTTP and Route12 `resume-only`. XRustCore keeps the 26.12.22 target; its
-compatibility corpus and boundaries are documented in
-[XRustCore COMPATIBILITY.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md).
+XHTTP and Route12 `resume-only`. XRustCore 0.2.0 keeps the 26.12.22 target and
+adds XRustCore v1 negotiation on eligible Mux carriers; its compatibility
+corpus and boundaries are documented in
+[XRustCore COMPATIBILITY.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md)
+and the wire contract in
+[XRUSTCORE_V1.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/XRUSTCORE_V1.md).
 These results cover the tested configurations, not every older kernel or
 server deployment.
+
+## XRustCore v1 on Mux carriers
+
+XRustCore 0.2.0 can negotiate a versioned capability marker as an unknown
+VLESS `Addons` protobuf field (`50001`) inside an already protected stream.
+Hray needs no new setting: the existing `settings.multiplex` enables it when
+the connection carries a forward Mux pool and uses an eligible transport.
+
+- Allowed: `raw` TCP with TLS/REALITY or VLESS Encryption (no custom RAW
+  header or PROXY protocol) and `chimera` with outer TLS (`stream-one`,
+  including TLS 1.2/1.3 and Route12/route12d). FinalMask must be empty, IP
+  `filter` only, or a single `tlshello` `fragment` plan.
+- Legacy wire: XHTTP, WebSocket, gRPC, mKCP, Hysteria, XDrive, MASQUE,
+  plaintext RAW/Chimera, Vision, reverse/fallback, `chimera-16kb` breaker,
+  probe and companion paths, and other transforming FinalMask chains.
+- The implemented capability is `MUX_LIMIT`. Hray keeps offering
+  `maxInnerConns: 128` for TCP Mux; an XRustCore 0.2.0 server accepts the
+  minimum of that offer and its local Mux limit and applies it to future
+  streams on that carrier. Existing streams are not closed.
+- Go Xray/Hray servers ignore field `50001` and return the legacy empty
+  response; absent, malformed or mismatched replies keep the legacy path.
+  The marker adds no round trip and never changes routing, firewall,
+  TLS/REALITY or authentication.
+- On Chimera TLS the marker is part of the VLESS header inside the existing
+  HTTP/2 POST body. HTTP headers, HPACK, SETTINGS, ClientHello, Fragment/Vision
+  boundaries and Route12 routing are unchanged, but the first VLESS
+  request/response and its first DATA/TLS record grow by several tens of bytes.
 
 ## What Hray can import
 

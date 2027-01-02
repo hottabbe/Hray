@@ -91,8 +91,8 @@ android {
         manifestPlaceholders["launcherLabel"] = "@string/app_name"
         minSdk = 26
         targetSdk = 36
-        versionCode = 69
-        versionName = "1.3.0"
+        versionCode = 70
+        versionName = "1.3.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         // The checked-in XRustCore libXray AAR contains only arm64-v8a.
         ndk.abiFilters += "arm64-v8a"

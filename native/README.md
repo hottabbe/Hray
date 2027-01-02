@@ -2,9 +2,11 @@
 
 Gradle packages **[`app/libs/libXray.aar`](../app/libs/libXray.aar)** directly.
 Starting with Hray 1.3.0 the engine is **XRustCore**, a Rust implementation of
-the Xray core with Hray extensions built in. Android and Linux use the same
-engine, and the Linux binary serves both client and server roles for
-`network: "chimera"`. Separate Hray patches are no longer needed.
+the Xray core with Hray extensions built in. Hray 1.3.1 ships XRustCore 0.2.0
+with the XRustCore v1 capability layer and Chimera zero-copy improvements.
+Android and Linux use the same engine, and the Linux binary serves both client
+and server roles for `network: "chimera"`. Separate Hray patches are no longer
+needed.
 
 The checked-in AAR contains only the `arm64-v8a` native library. The app's
 minimum API and packaged ABI are set in [Gradle](../app/build.gradle.kts).
@@ -12,11 +14,13 @@ minimum API and packaged ABI are set in [Gradle](../app/build.gradle.kts).
 ## XRustCore
 
 - Source: [hottabbe/Xray-core](https://github.com/hottabbe/Xray-core/tree/rust),
-  branch `rust`, pinned revision
-  `aaea6f26b544dfd565297df45ad4db09eb2f85d2`.
+  branch `rust`, version `0.2.0`, pinned revision
+  `0c7f062199ce9a018f5c182747ad8c9bb35b46f9`.
 - Compatibility target: Xray-core 26.12.22, including its configs, CLI, gRPC
-  API, protocols and the Hray extensions. Compatibility boundaries and the
-  verification corpus live in
+  API, protocols and the Hray extensions. Compatibility boundaries, the
+  XRustCore v1 wire contract and the verification corpus live in
+  [rust/XRUSTCORE_V1.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/XRUSTCORE_V1.md)
+  and
   [rust/COMPATIBILITY.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md).
 - libXray: the Rust `xrustcore-libxray` and `xrustcore-libxray-ffi` crates
   provide the Java API v3 surface used by Hray. Method names, parameter types
@@ -37,7 +41,7 @@ Requirements: a full Xray-core checkout of the `rust` branch, Rust 1.101.0
 ```sh
 git clone --branch rust https://github.com/hottabbe/Xray-core.git /path/to/Xray-core
 cd /path/to/Xray-core
-git checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+git checkout 0c7f062199ce9a018f5c182747ad8c9bb35b46f9
 rustup target add aarch64-linux-android
 
 export ANDROID_NDK_HOME=/path/to/android-ndk/29.0.14206865
@@ -62,9 +66,10 @@ The release APK is built from this checked-in AAR with
 
 | Artifact | Value |
 | --- | --- |
-| XRustCore source revision | `aaea6f26b544dfd565297df45ad4db09eb2f85d2` |
-| **Hray `app/libs/libXray.aar` SHA-256** | `eab34f8c1b33ac26c5c030354c2fe3db021f6c4efc1fbc8c4c88836500782f41` |
-| Hray `app/libs/libXray.aar` size | `12976023` bytes |
+| XRustCore version | `0.2.0` |
+| XRustCore source revision | `0c7f062199ce9a018f5c182747ad8c9bb35b46f9` |
+| **Hray `app/libs/libXray.aar` SHA-256** | `0dc3b87cbc2e8a3883c6b60eafc9ff1deeb696d53c1be39e539b542311aeca45` |
+| Hray `app/libs/libXray.aar` size | `12993863` bytes |
 | AAR `minSdk` | 21 |
 | AAR ABIs | `arm64-v8a` only |
 
@@ -79,13 +84,41 @@ patch step:
 | Transport defaults | Quieter 120/60 s TCP keepalive default unless explicitly configured, reuse of up to four idle TCP DNS connections for 30 s, and no default XHTTP HTTP/2 or QUIC keepalive probes. |
 | TLS | Explicit TLS 1.2-only bounds, the measured `yandex` uTLS `HelloChrome_155` preset and TLS session-ticket reuse for normal TLS resumption. |
 | Chimera and Route12 | `network: "chimera"` and `chimeraSettings`: traffic presets (`standard`, `max-chat`, `max-feed`), breaker / `chimera-16kb`, session handling, Route12 (`full-or-resume`, `resume-only`, `tls13-full`) and the dedicated `tls13Tunnel` listener without ALPN. Preset checks use an independent TLS socket with a negotiated exporter-bound exchange or HTTP/2 PING. Under Route12, FinalMask `fragment` caps the ClientHello at 16 TLS records (route12d default `maxRecords`) even when `maxSplit` is larger; outside Route12 `maxSplit` is preserved. |
-| Multiplex | Preserves explicit UDP mux opt-out (`hrayNoUdpMux`) and UDP/443 policy, and starts the XUDP cleanup timer only after an XUDP route is registered. |
+| XRustCore v1 | Versioned capability marker in VLESS `Addons` field `50001` (envelope `XRC!`, major 1, OFFER/ACCEPT, `MUX_LIMIT`). Enabled per connection only with a forward Mux pool on protected `raw` TCP (TLS/REALITY or VLESS Encryption) or outer-TLS Chimera (`stream-one`/Route12, TLS 1.2/1.3), with safe FinalMask (`filter` or `tlshello` fragment). Go Xray/Hray ignores the field and stays on legacy wire; malformed or mismatched markers fall back. Negotiation is per carrier and never changes routing, TLS/REALITY or authentication. |
+| Multiplex | Preserves explicit UDP mux opt-out (`hrayNoUdpMux`) and UDP/443 policy, and starts the XUDP cleanup timer only after an XUDP route is registered. With XRustCore 0.2.0 peers, `MUX_LIMIT` can lower a Mux carrier's stream limit to the server's local limit; existing streams stay open. |
 | libXray | API v3 JSON methods, dialer/listener/process callbacks, `setDNS`/`resetDNS`, `xray.tun.fd`, `hray.*` environment flags and `probeHrayRoute12`. Bounded debug diagnostics cover resolve, protectFd, socket options, connect, TLS/REALITY, Chimera/Route12, VLESS and retry stages without credentials or headers. |
 | Server | `xrustcore` serves the same Chimera and Route12 listeners; `route12d` is built from the `xrustcore-route12d` crate. |
 
 The [Chimera profile reference](../docs/CHIMERA.md),
 [16 KiB mode](../docs/CHIMERA_16KB.md) and
 [Route12](../docs/CHIMERA_ROUTE12.md) describe the client and server behavior.
+The full XRustCore v1 wire contract, transport guards and compatibility rules
+are in
+[rust/XRUSTCORE_V1.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/XRUSTCORE_V1.md).
+
+### XRustCore v1 and Chimera zero-copy
+
+XRustCore 0.2.0 adds a versioned capability marker without changing VLESS
+version `0`, UUID, command, address, Flow/Seed, VLESS Encryption, Mux.cool,
+XUDP or transport handshakes. On eligible Mux carriers with a configured
+forward pool, Hray's existing `settings.multiplex` enables negotiation
+automatically; no Android configuration field is required. The server returns
+the intersection of the offered and local `MUX_LIMIT`, and Go Xray/Hray
+servers simply ignore the unknown Addons field and return the legacy `00 00`
+response.
+
+In Chimera TLS the marker sits in the VLESS header of the existing HTTP/2 POST
+body. HTTP headers, HPACK, SETTINGS, ClientHello, Fragment/Vision boundaries
+and Route12/route12d routing stay unchanged, but the first VLESS
+request/response and therefore the first DATA/TLS record grow by several tens
+of bytes. Breaker chunks, probes, greetings and companion frames stay on the
+legacy wire. Chimera also includes local zero-copy H2 staging and buffer
+ownership improvements with no wire-format change: in the documented paired
+local bulk benchmark median throughput rose 6.1% and CPU fell 7.0%, while TTFB
+improvement was not confirmed. See
+[COMPATIBILITY.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/COMPATIBILITY.md)
+and
+[crates/xrustcore-bench/README.md](https://github.com/hottabbe/Xray-core/blob/rust/rust/crates/xrustcore-bench/README.md).
 
 ### Connection lifetime
 
@@ -121,6 +154,8 @@ scripts/test-libxray-jni.sh
   cargo test --locked -p xrustcore-libxray
   cargo test --locked -p xrustcore-libxray-ffi
   cargo test --locked -p xrustcore-transport chimera
+  cargo test --locked -p xrustcore-proxy --test vless_mux xrc
+  cargo test --locked -p xrustcore-runtime --test vless chimera
   cargo test --locked -p xrustcore-route12d --all-targets
 )
 ```

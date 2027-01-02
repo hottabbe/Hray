@@ -356,7 +356,7 @@ C-компилятор/линкер. Перед проверкой замени�
 bin=$(mktemp -d)
 src=$(mktemp -d)
 git clone --branch rust https://github.com/hottabbe/Xray-core.git "$src"
-git -C "$src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+git -C "$src" checkout 0c7f062199ce9a018f5c182747ad8c9bb35b46f9
 (
   cd "$src/rust"
   cargo test --locked -p xrustcore-route12d --all-targets
@@ -551,6 +551,14 @@ Bearer и VLESS UUID — три разные проверки.
 - Размеры и интервалы TLS-записей зависят от режима Chimera, нагрузки,
   буферизации и HTTP/2 flow control. По размеру записи нельзя однозначно
   определить тип зашифрованного кадра HTTP/2.
+- В XRustCore 0.2.0 при включённом Mux обычный Chimera `stream-one` (включая
+  Route12 `full-or-resume`, `resume-only` и TLS 1.2/1.3) может добавить
+  маркер XRustCore v1 в VLESS-заголовок внутри существующего HTTP/2 POST.
+  Первая VLESS-запись и первый DATA/TLS-record увеличиваются на несколько
+  десятков байт, но ClientHello, маршрутизация Route12/route12d, HTTP/2
+  заголовки, HPACK и SETTINGS не меняются; `chimera-16kb` и служебные пути
+  остаются на legacy wire. Go Xray/Hray игнорирует маркер. См.
+  [таблицу совместимости](XRAY_COMPATIBILITY.md#xrustcore-v1-on-mux-carriers).
 
 ## Реализация и проверки
 

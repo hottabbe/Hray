@@ -46,7 +46,7 @@ work=$(mktemp -d "$HOME/hray-tls13.XXXXXXXX")
 config="$work/config"
 mkdir "$config"
 git clone --branch rust https://github.com/hottabbe/Xray-core.git "$work/src"
-git -C "$work/src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+git -C "$work/src" checkout 0c7f062199ce9a018f5c182747ad8c9bb35b46f9
 (cd "$work/src/rust" && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
 (cd "$work/src/rust" && cargo build --locked --release -p xrustcore-route12d --bin route12d)
 install -m 0755 "$work/src/rust/target/release/xrustcore" "$work/xrustcore"

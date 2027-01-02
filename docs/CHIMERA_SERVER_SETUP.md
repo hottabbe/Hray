@@ -49,7 +49,7 @@ repo="$PWD"
 work="$PWD/hray-xrustcore"
 mkdir -p "$work"
 git clone --branch rust https://github.com/hottabbe/Xray-core.git "$work/src"
-git -C "$work/src" checkout aaea6f26b544dfd565297df45ad4db09eb2f85d2
+git -C "$work/src" checkout 0c7f062199ce9a018f5c182747ad8c9bb35b46f9
 (cd "$work/src/rust" && cargo build --locked --release -p xrustcore-cli --bin xrustcore)
 sudo install -m 0755 "$work/src/rust/target/release/xrustcore" /usr/local/bin/xrustcore
 XRAY=/usr/local/bin/xrustcore
@@ -57,7 +57,7 @@ XRAY=/usr/local/bin/xrustcore
 
 Для Linux arm64 соберите нативной ARM64-машине или кросс-компиляцией по
 [инструкции XRustCore](https://github.com/hottabbe/Xray-core/blob/rust/rust/README.md#сборка-и-упаковка).
-Ревизия `aaea6f26` соответствует AAR в [`native/README.md`](../native/README.md).
+Ревизия `0c7f0621` (XRustCore 0.2.0) соответствует AAR в [`native/README.md`](../native/README.md).
 Штатный upstream Xray-core не регистрирует `network: "chimera"`.
 Если `run -test` сообщает `unknown transport protocol: chimera` или похожую
 ошибку, проверьте путь к бинарнику, включая путь в конфигурации службы.

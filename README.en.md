@@ -10,7 +10,7 @@ One subscription, typed Xray controls, no extra noise.
 [![Latest release](https://img.shields.io/github/v/release/hottabbe/Hray?style=flat-square&label=release)](https://github.com/hottabbe/Hray/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/hottabbe/Hray/total?style=flat-square)](https://github.com/hottabbe/Hray/releases)
 [![Android](https://img.shields.io/badge/Android-8%2B-3ddc84?style=flat-square&logo=android&logoColor=white)](#compatibility)
-[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.1.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
+[![XRustCore](https://img.shields.io/badge/core-XRustCore%20v0.2.0-5c6bc0?style=flat-square)](https://github.com/hottabbe/Xray-core)
 [![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](LICENSE)
 
 [![RU](https://img.shields.io/badge/RU-Русский-2f81f7?style=flat-square)](README.md)
@@ -31,7 +31,7 @@ One subscription, typed Xray controls, no extra noise.
 > [!IMPORTANT]
 > Requires Android 8.0+ and ARM64. Android asks for VPN permission on the first connection. APKs from **Releases** update Hray installations with the same signing key. **Hray Preview** uses a separate package so it can be installed alongside Hray.
 >
-> **Hray 1.3.0** moves to the **XRustCore** engine with Hray extensions built into the core itself, and ships for ARM64 only. It also includes [Chimera traffic presets](docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) and [Route12 over TLS 1.3 without ALPN](docs/CHIMERA_TLS13_SETUP.md). The `v1.2.4` APK and older releases do not include them.
+> **Hray 1.3.1** updates the engine to **XRustCore 0.2.0**, adding XRustCore v1 capability negotiation (`MUX_LIMIT` on eligible protected Mux carriers with safe fallback for Go/Hray) and Chimera zero-copy optimizations with no wire-format change. Hray 1.3.0 moved to XRustCore, ships for ARM64 only and includes [Chimera traffic presets](docs/XRAY_COMPATIBILITY.md#chimera-traffic-presets) and [Route12 over TLS 1.3 without ALPN](docs/CHIMERA_TLS13_SETUP.md). The `v1.2.4` APK and older releases do not include them.
 
 Hray imports a subscription or a single node from one field: `vless://`, `https://`, Xray JSON, YAML using the Xray schema, and [link wrappers](docs/SUBSCRIPTION_REFRESH.md#importing-links). The response format is detected from the content, not the file extension.
 
@@ -122,6 +122,16 @@ the `yandex` fingerprint, TLS resumption, `hrayNoUdpMux`, lazy and warm TCP
 dialing, per-flow metrics, ICMP for rejected UDP/443, a configurable dial
 budget, aggregate uplink pacing, TUN and the libXray v3 API with
 `probeHrayRoute12`.
+
+XRustCore 0.2.0 adds the versioned
+[XRustCore v1](https://github.com/hottabbe/Xray-core/blob/rust/rust/XRUSTCORE_V1.md)
+extensions: a capability marker in VLESS `Addons` is negotiated per protected
+Mux carrier (raw TCP with TLS/REALITY/VLESS Encryption or outer-TLS Chimera).
+The current capability is `MUX_LIMIT`, which lets the server lower the Mux
+carrier's stream limit; Go Xray/Hray ignores the marker and stays on the
+legacy wire. Chimera also gained local zero-copy optimizations without a
+protocol change: in the paired local bulk benchmark median throughput rose
+6.1% and CPU fell 7.0%, while TTFB improvement was not confirmed.
 
 `app/libs/libXray.aar` is built from XRustCore for `arm64-v8a` only and contains
 the `libXray.*` Java classes and `jni/arm64-v8a/libxrustcore_libxray.so`.
